@@ -8,9 +8,10 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Lädt optionale lokale `.env` ohne externe Abhängigkeiten
-const envPath = path.join(__dirname, '.env');
-if (fs.existsSync(envPath)) {
+// Lädt lokale `.env.local` (Neon CLI) und `.env` ohne externe Abhängigkeiten
+for (const envFile of ['.env.local', '.env']) {
+  const envPath = path.join(__dirname, envFile);
+  if (!fs.existsSync(envPath)) continue;
   for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
     if (m && process.env[m[1]] === undefined) {

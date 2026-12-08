@@ -4,19 +4,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { getDeployContext, isNetlifyRuntime } from './env.mjs';
 
 export const MAX_IMAGE_BYTES = 4.2 * 1024 * 1024; // Sicher unter Netlify 6 MB Function-Payload-Grenze
 const BLOBS_REGION = 'eu-central-1'; // Konsistente EU-Region für site-weite Blobs-Stores
 
+function getLocalBaseDir() {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidate = path.resolve(dir, '..', '..');
+    if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+  } catch (_) {
+    // fallback to cwd
+  }
+  return process.cwd();
+}
+
 function getLocalUploadsDir() {
-  const dir = path.join(process.cwd(), 'data', 'local-uploads');
+  const dir = path.join(getLocalBaseDir(), 'data', 'local-uploads');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function getLocalTransitCacheDir() {
-  const dir = path.join(process.cwd(), 'data', 'transit-cache');
+  const dir = path.join(getLocalBaseDir(), 'data', 'transit-cache');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

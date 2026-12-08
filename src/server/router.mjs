@@ -542,7 +542,7 @@ export async function handleApiRequest(req, context = null) {
     return jsonResponse({ error: 'Endpunkt nicht gefunden.' }, 404);
   } catch (err) {
     const status = err && err.statusCode ? err.statusCode : 500;
-    if (status >= 500) console.error('[SPRAYMAP API Error]', err);
-    return jsonResponse({ error: status >= 500 ? 'Interner Serverfehler.' : err.message }, status);
+    if (status === 500) console.error('[SPRAYMAP API Error]', err);
+    return jsonResponse({ error: status === 500 ? 'Interner Serverfehler.' : err.message }, status);
   }
 }

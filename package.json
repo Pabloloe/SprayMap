@@ -4,15 +4,19 @@
   "private": true,
   "description": "SPRAYMAP — Geobasiertes Street-Art-Archiv, Wand-Historie, ÖPNV-Train-Tracking & anonyme Community",
   "engines": {
-    "node": ">=20.12.2"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "start": "node server.js",
     "dev": "netlify dev",
+    "db:migrate": "node scripts/migrate-db.mjs",
     "transit:sync": "node scripts/prefetch-transit.js",
-    "check": "node --check server.js && node --check public/app.js && node --check src/server/router.mjs"
+    "check": "node --check server.js && node --check public/app.js && node --check src/server/router.mjs && node --check src/server/db/postgres-store.mjs && node --check scripts/migrate-db.mjs"
   },
   "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21",
+    "@neondatabase/serverless": "^1.2.2",
     "@netlify/blobs": "^11.1.12",
     "@netlify/functions": "^6.2.0",
     "pg": "^8.23.1"

@@ -1,18 +1,23 @@
 /**
- * SPRAYMAP — Production PostgreSQL Store (Standard `pg` driver via `DATABASE_URL`)
- * Läuft mit jedem PostgreSQL (Neon, Supabase, Railway, RDS, lokal) auf jedem Netlify Plan (inkl. Free).
- * Initialisiert beim ersten Request automatisch idempotent Schema + die 14 echten Graffiti-Shops.
+ * SPRAYMAP — Neon Serverless PostgreSQL Store (`@neondatabase/serverless`)
+ * Folgt den offiziellen Neon Agent Skill Best Practices für Netlify Functions:
+ * - HTTP-Transport (`neon()`) über den Pooled-Endpoint (`DATABASE_URL`) für schnelle One-Shot-Queries ohne TCP-Cold-Start.
+ * - WebSocket-`Pool` für mehrstufige Transaktionen (`createArtwork`).
+ * - Explizite Spaltenlisten statt `SELECT *` zur Egress-Minimierung.
  */
-import pg from 'pg';
-import { INITIAL_SCHEMA_SQL } from './schema-sql.mjs';
-import { VERIFIED_STORES } from '../stores-data.mjs';
+import { neon, Pool } from '@neondatabase/serverless';
 import {
   distanceMeters,
   randomId,
   sanitizePublicUser
 } from '../security.mjs';
 
-const { Pool } = pg;
+const ARTWORK_COLUMNS = `
+  id, uploader_id, spot_id, transit_line_id, train_meta, artist_id,
+  image_url, thumbnail_url, title, description, captured_at, status,
+  style, surface, tags, rating_avg, rating_count, exif_stripped,
+  panorama_confirmed, anonymous_upload, comments_disabled, created_at
+`;
 
 function toIsoDate(val) {
   if (!val) return '';
@@ -56,54 +61,15 @@ function formatArtworkRow(row, viewerId) {
   };
 }
 
-function needsSsl(connectionString) {
-  const lower = String(connectionString || '').toLowerCase();
-  if (lower.includes('sslmode=disable')) return false;
-  if (lower.includes('localhost') || lower.includes('127.0.0.1')) return false;
-  return true;
-}
-
 export class PostgresStore {
   constructor(connectionString) {
-    this.pool = new Pool({
-      connectionString,
-      max: 4,
-      idleTimeoutMillis: 15000,
-      connectionTimeoutMillis: 10000,
-      ssl: needsSsl(connectionString) ? { rejectUnauthorized: false } : undefined
-    });
-    this.schemaReadyPromise = null;
-  }
-
-  async ensureSchema() {
-    if (!this.schemaReadyPromise) {
-      this.schemaReadyPromise = (async () => {
-        const client = await this.pool.connect();
-        try {
-          await client.query(INITIAL_SCHEMA_SQL);
-          for (const st of VERIFIED_STORES) {
-            await client.query(
-              `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
-               ON CONFLICT (id) DO NOTHING`,
-              [st.id, st.name, st.city, st.address, st.lat, st.lng, st.hours, JSON.stringify(st.brands), st.description]
-            );
-          }
-        } finally {
-          client.release();
-        }
-      })().catch((err) => {
-        this.schemaReadyPromise = null;
-        throw err;
-      });
-    }
-    return this.schemaReadyPromise;
+    this.connectionString = connectionString;
+    // HTTP driver for fast, connectionless serverless queries over Neon's pooled URL
+    this.sql = neon(connectionString);
   }
 
   async q(text, params = []) {
-    await this.ensureSchema();
-    const res = await this.pool.query(text, params);
-    return res.rows;
+    return this.sql.query(text, params);
   }
 
   async isBlockedBetween(userA, userB) {
@@ -120,7 +86,8 @@ export class PostgresStore {
 
   async getUserBySessionTokenHash(tokenHash) {
     const rows = await this.q(
-      `SELECT u.*
+      `SELECT u.id, u.username, u.username_lower, u.password_hash, u.bio,
+              u.avatar_color, u.avatar_text, u.avatar_initials, u.role, u.allow_dms, u.created_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = $1
@@ -143,12 +110,22 @@ export class PostgresStore {
   }
 
   async getUserByUsernameLower(lower) {
-    const rows = await this.q(`SELECT * FROM users WHERE username_lower = $1 LIMIT 1`, [lower]);
+    const rows = await this.q(
+      `SELECT id, username, username_lower, password_hash, bio,
+              avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at
+       FROM users WHERE username_lower = $1 LIMIT 1`,
+      [lower]
+    );
     return rows[0] || null;
   }
 
   async getUserById(id) {
-    const rows = await this.q(`SELECT * FROM users WHERE id = $1 LIMIT 1`, [id]);
+    const rows = await this.q(
+      `SELECT id, username, username_lower, password_hash, bio,
+              avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at
+       FROM users WHERE id = $1 LIMIT 1`,
+      [id]
+    );
     return rows[0] || null;
   }
 
@@ -157,7 +134,7 @@ export class PostgresStore {
     const [row] = await this.q(
       `INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL')
-       RETURNING *`,
+       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at`,
       [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials]
     );
     return row;
@@ -174,7 +151,7 @@ export class PostgresStore {
            allow_dms = $5,
            password_hash = $6
        WHERE id = $1
-       RETURNING *`,
+       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at`,
       [
         userId,
         bio !== undefined ? bio : current.bio,
@@ -197,12 +174,12 @@ export class PostgresStore {
       await Promise.all([
         this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users ORDER BY created_at DESC LIMIT 500`),
         this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
-        this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC`),
-        this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines`),
+        this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
+        this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
         this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`),
-        this.q(`SELECT * FROM artworks ORDER BY created_at DESC LIMIT 1000`),
+        this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings`),
-        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC`)
+        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`)
       ]);
 
     const currentUserRow = viewerId ? usersRows.find((u) => u.id === viewerId) || (await this.getUserById(viewerId)) : null;
@@ -227,7 +204,7 @@ export class PostgresStore {
         myReportsRows
       ] = await Promise.all([
         this.q(
-          `SELECT cp.conversation_id, cp.user_id, cp.is_muted, cp.deleted_at, c.created_at
+          `SELECT cp.conversation_id, cp.user_id, cp.is_muted, c.created_at
            FROM conversation_participants cp
            JOIN conversations c ON c.id = cp.conversation_id
            WHERE cp.conversation_id IN (
@@ -425,7 +402,7 @@ export class PostgresStore {
       const dist = distanceMeters(lat, lng, Number(s.lat), Number(s.lng));
       if (dist > radiusM) continue;
       const awRows = await this.q(
-        `SELECT * FROM artworks WHERE spot_id = $1 ORDER BY captured_at DESC, created_at DESC`,
+        `SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE spot_id = $1 ORDER BY captured_at DESC, created_at DESC`,
         [s.id]
       );
       const latest = awRows.find((a) => a.status === 'ACTIVE') || awRows[0] || null;
@@ -540,8 +517,9 @@ export class PostgresStore {
   }
 
   async createArtwork(userId, input) {
-    await this.ensureSchema();
-    const client = await this.pool.connect();
+    // WebSocket Pool scoped to transaction so BEGIN/COMMIT run atomically on the same session
+    const pool = new Pool({ connectionString: this.connectionString });
+    const client = await pool.connect();
     try {
       await client.query('BEGIN');
 
@@ -653,7 +631,7 @@ export class PostgresStore {
           $1, $2, $3, $4, $5::jsonb, $6,
           $7, $8, $9, $10, $11, $12,
           $13, $14, $15::jsonb, TRUE, TRUE, $16, $17
-        ) RETURNING *`,
+        ) RETURNING ${ARTWORK_COLUMNS}`,
         [
           artworkId,
           userId,
@@ -682,6 +660,7 @@ export class PostgresStore {
       throw err;
     } finally {
       client.release();
+      await pool.end().catch(() => {});
     }
   }
 
@@ -702,18 +681,19 @@ export class PostgresStore {
   }
 
   async updateArtworkStatus(userId, artworkId, { status, reason }) {
-    const rows = await this.q(`SELECT * FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+    const rows = await this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     const aw = rows[0];
 
     if (aw.uploader_id === userId) {
-      const [updated] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING *`, [artworkId, status]);
+      const [updated] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`, [artworkId, status]);
       await this.q(`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = $1 AND state = 'PENDING'`, [artworkId]);
       return { statusCode: 200, pending_approval: false, artwork: formatArtworkRow(updated, userId) };
     }
 
     const existing = await this.q(
-      `SELECT * FROM status_requests WHERE artwork_id = $1 AND state = 'PENDING' AND proposed_status = $2 LIMIT 1`,
+      `SELECT id, artwork_id, requester_id, proposed_status, reason, state, created_at
+       FROM status_requests WHERE artwork_id = $1 AND state = 'PENDING' AND proposed_status = $2 LIMIT 1`,
       [artworkId, status]
     );
     if (existing.length > 0) {
@@ -724,28 +704,34 @@ export class PostgresStore {
     const [reqRow] = await this.q(
       `INSERT INTO status_requests (id, artwork_id, requester_id, proposed_status, reason, state)
        VALUES ($1, $2, $3, $4, $5, 'PENDING')
-       RETURNING *`,
+       RETURNING id, artwork_id, requester_id, proposed_status, reason, state, created_at`,
       [reqId, artworkId, userId, status, reason || 'Status-Änderung vorgeschlagen']
     );
     return { statusCode: 202, pending_approval: true, status_request: reqRow };
   }
 
   async resolveStatusRequest(userId, requestId, action) {
-    const reqRows = await this.q(`SELECT * FROM status_requests WHERE id = $1 LIMIT 1`, [requestId]);
+    const reqRows = await this.q(
+      `SELECT id, artwork_id, requester_id, proposed_status, reason, state, created_at FROM status_requests WHERE id = $1 LIMIT 1`,
+      [requestId]
+    );
     if (reqRows.length === 0) throw Object.assign(new Error('Änderungsvorschlag nicht gefunden.'), { statusCode: 404 });
     const sr = reqRows[0];
 
-    const awRows = await this.q(`SELECT * FROM artworks WHERE id = $1 LIMIT 1`, [sr.artwork_id]);
+    const awRows = await this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE id = $1 LIMIT 1`, [sr.artwork_id]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (awRows[0].uploader_id !== userId) {
       throw Object.assign(new Error('Nur der ursprüngliche Uploader kann diese Status-Änderung freigeben.'), { statusCode: 403 });
     }
 
     const nextState = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
-    const [updatedSr] = await this.q(`UPDATE status_requests SET state = $2 WHERE id = $1 RETURNING *`, [requestId, nextState]);
+    const [updatedSr] = await this.q(
+      `UPDATE status_requests SET state = $2 WHERE id = $1 RETURNING id, artwork_id, requester_id, proposed_status, reason, state, created_at`,
+      [requestId, nextState]
+    );
     let updatedAw = awRows[0];
     if (action === 'APPROVE') {
-      const [aw] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING *`, [sr.artwork_id, sr.proposed_status]);
+      const [aw] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`, [sr.artwork_id, sr.proposed_status]);
       updatedAw = aw;
     }
     return { status_request: updatedSr, artwork: formatArtworkRow(updatedAw, userId) };
@@ -768,7 +754,7 @@ export class PostgresStore {
       [artworkId]
     );
     const [updated] = await this.q(
-      `UPDATE artworks SET rating_count = $2, rating_avg = $3 WHERE id = $1 RETURNING *`,
+      `UPDATE artworks SET rating_count = $2, rating_avg = $3 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`,
       [artworkId, agg.cnt || 0, agg.avg || 0]
     );
     return formatArtworkRow(updated, userId);
@@ -788,7 +774,7 @@ export class PostgresStore {
     const [row] = await this.q(
       `INSERT INTO comments (id, artwork_id, user_id, parent_comment_id, content)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
+       RETURNING id, artwork_id, user_id, parent_comment_id, content, created_at`,
       [id, artworkId, userId, parentCommentId || null, content]
     );
     return row;
@@ -796,7 +782,7 @@ export class PostgresStore {
 
   async toggleSaveArtwork(userId, { artworkId, listName, forceSave, remove }) {
     const existing = await this.q(
-      `SELECT * FROM saved_artworks WHERE user_id = $1 AND artwork_id = $2 LIMIT 1`,
+      `SELECT list_name FROM saved_artworks WHERE user_id = $1 AND artwork_id = $2 LIMIT 1`,
       [userId, artworkId]
     );
     if (existing.length > 0 && (remove || (!forceSave && existing[0].list_name === listName))) {
@@ -865,7 +851,7 @@ export class PostgresStore {
     const [msg] = await this.q(
       `INSERT INTO messages (id, conversation_id, sender_id, body, shared_artwork_id)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
+       RETURNING id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at`,
       [msgId, convId, senderId, body, sharedArtworkId || null]
     );
     return { message: msg, conversation_id: convId };
@@ -919,7 +905,7 @@ export class PostgresStore {
     const [row] = await this.q(
       `INSERT INTO reports (id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status)
        VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN')
-       RETURNING *`,
+       RETURNING id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status, created_at`,
       [id, targetType, artworkId || null, reportedUserId || null, reporterId, reason, details || '']
     );
     return row;
