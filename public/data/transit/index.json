@@ -1,0 +1,437 @@
+{
+  "updated_at": "2026-12-05T14:57:53.963Z",
+  "cities": [
+    {
+      "key": "berlin",
+      "label": "Berlin",
+      "center": [
+        13.405,
+        52.512
+      ],
+      "count": 34
+    },
+    {
+      "key": "hamburg",
+      "label": "Hamburg",
+      "center": [
+        9.993,
+        53.555
+      ],
+      "count": 18
+    },
+    {
+      "key": "muenchen",
+      "label": "München",
+      "center": [
+        11.565,
+        48.14
+      ],
+      "count": 17
+    },
+    {
+      "key": "koeln",
+      "label": "Köln",
+      "center": [
+        6.955,
+        50.945
+      ],
+      "count": 9
+    },
+    {
+      "key": "duesseldorf",
+      "label": "Düsseldorf",
+      "center": [
+        6.782,
+        51.225
+      ],
+      "count": 28
+    },
+    {
+      "key": "frankfurt",
+      "label": "Frankfurt",
+      "center": [
+        8.68,
+        50.112
+      ],
+      "count": 22
+    },
+    {
+      "key": "stuttgart",
+      "label": "Stuttgart",
+      "center": [
+        9.18,
+        48.778
+      ],
+      "count": 27
+    },
+    {
+      "key": "dortmund",
+      "label": "Dortmund",
+      "center": [
+        7.46,
+        51.515
+      ],
+      "count": 12
+    },
+    {
+      "key": "essen",
+      "label": "Essen / Bochum",
+      "center": [
+        7.09,
+        51.46
+      ],
+      "count": 15
+    },
+    {
+      "key": "leipzig",
+      "label": "Leipzig",
+      "center": [
+        12.378,
+        51.335
+      ],
+      "count": 12
+    },
+    {
+      "key": "dresden",
+      "label": "Dresden",
+      "center": [
+        13.745,
+        51.058
+      ],
+      "count": 5
+    },
+    {
+      "key": "nuernberg",
+      "label": "Nürnberg",
+      "center": [
+        11.072,
+        49.45
+      ],
+      "count": 11
+    },
+    {
+      "key": "hannover",
+      "label": "Hannover",
+      "center": [
+        9.735,
+        52.376
+      ],
+      "count": 30
+    },
+    {
+      "key": "bremen",
+      "label": "Bremen",
+      "center": [
+        8.807,
+        53.08
+      ],
+      "count": 11
+    },
+    {
+      "key": "bonn",
+      "label": "Bonn",
+      "center": [
+        7.098,
+        50.735
+      ],
+      "count": 5
+    },
+    {
+      "key": "karlsruhe",
+      "label": "Karlsruhe",
+      "center": [
+        8.404,
+        49.009
+      ],
+      "count": 27
+    },
+    {
+      "key": "mannheim",
+      "label": "Mannheim / Ludwigshafen",
+      "center": [
+        8.466,
+        49.487
+      ],
+      "count": 16
+    },
+    {
+      "key": "wuppertal",
+      "label": "Wuppertal",
+      "center": [
+        7.15,
+        51.256
+      ],
+      "count": 10
+    },
+    {
+      "key": "amsterdam",
+      "label": "Amsterdam",
+      "center": [
+        4.895,
+        52.37
+      ],
+      "count": 5
+    },
+    {
+      "key": "athen",
+      "label": "Athen",
+      "center": [
+        23.728,
+        37.984
+      ],
+      "count": 4
+    },
+    {
+      "key": "belgrad",
+      "label": "Belgrad",
+      "center": [
+        20.457,
+        44.812
+      ],
+      "count": 18
+    },
+    {
+      "key": "bern",
+      "label": "Bern",
+      "center": [
+        7.447,
+        46.948
+      ],
+      "count": 27
+    },
+    {
+      "key": "bratislava",
+      "label": "Bratislava",
+      "center": [
+        17.108,
+        48.149
+      ],
+      "count": 12
+    },
+    {
+      "key": "bruessel",
+      "label": "Brüssel",
+      "center": [
+        4.352,
+        50.847
+      ],
+      "count": 14
+    },
+    {
+      "key": "budapest",
+      "label": "Budapest",
+      "center": [
+        19.04,
+        47.498
+      ],
+      "count": 31
+    },
+    {
+      "key": "bukarest",
+      "label": "Bukarest",
+      "center": [
+        26.103,
+        44.427
+      ],
+      "count": 6
+    },
+    {
+      "key": "dublin",
+      "label": "Dublin",
+      "center": [
+        -6.26,
+        53.349
+      ],
+      "count": 2
+    },
+    {
+      "key": "helsinki",
+      "label": "Helsinki",
+      "center": [
+        24.938,
+        60.17
+      ],
+      "count": 4
+    },
+    {
+      "key": "kiew",
+      "label": "Kiew",
+      "center": [
+        30.523,
+        50.45
+      ],
+      "count": 8
+    },
+    {
+      "key": "kopenhagen",
+      "label": "Kopenhagen",
+      "center": [
+        12.568,
+        55.676
+      ],
+      "count": 13
+    },
+    {
+      "key": "lissabon",
+      "label": "Lissabon",
+      "center": [
+        -9.139,
+        38.722
+      ],
+      "count": 7
+    },
+    {
+      "key": "ljubljana",
+      "label": "Ljubljana",
+      "center": [
+        14.506,
+        46.057
+      ],
+      "count": 0
+    },
+    {
+      "key": "london",
+      "label": "London",
+      "center": [
+        -0.128,
+        51.507
+      ],
+      "count": 22
+    },
+    {
+      "key": "luxemburg",
+      "label": "Luxemburg",
+      "center": [
+        6.132,
+        49.612
+      ],
+      "count": 1
+    },
+    {
+      "key": "madrid",
+      "label": "Madrid",
+      "center": [
+        -3.704,
+        40.417
+      ],
+      "count": 31
+    },
+    {
+      "key": "oslo",
+      "label": "Oslo",
+      "center": [
+        10.752,
+        59.914
+      ],
+      "count": 21
+    },
+    {
+      "key": "paris",
+      "label": "Paris",
+      "center": [
+        2.352,
+        48.857
+      ],
+      "count": 52
+    },
+    {
+      "key": "prag",
+      "label": "Prag",
+      "center": [
+        14.438,
+        50.076
+      ],
+      "count": 38
+    },
+    {
+      "key": "reykjavik",
+      "label": "Reykjavík",
+      "center": [
+        -21.943,
+        64.147
+      ],
+      "count": 0
+    },
+    {
+      "key": "riga",
+      "label": "Riga",
+      "center": [
+        24.105,
+        56.949
+      ],
+      "count": 26
+    },
+    {
+      "key": "rom",
+      "label": "Rom",
+      "center": [
+        12.496,
+        41.903
+      ],
+      "count": 18
+    },
+    {
+      "key": "sofia",
+      "label": "Sofia",
+      "center": [
+        23.322,
+        42.698
+      ],
+      "count": 4
+    },
+    {
+      "key": "stockholm",
+      "label": "Stockholm",
+      "center": [
+        18.069,
+        59.329
+      ],
+      "count": 11
+    },
+    {
+      "key": "tallinn",
+      "label": "Tallinn",
+      "center": [
+        24.754,
+        59.437
+      ],
+      "count": 9
+    },
+    {
+      "key": "vilnius",
+      "label": "Vilnius",
+      "center": [
+        25.279,
+        54.687
+      ],
+      "count": 17
+    },
+    {
+      "key": "warschau",
+      "label": "Warschau",
+      "center": [
+        21.012,
+        52.23
+      ],
+      "count": 27
+    },
+    {
+      "key": "wien",
+      "label": "Wien",
+      "center": [
+        16.374,
+        48.208
+      ],
+      "count": 19
+    },
+    {
+      "key": "zagreb",
+      "label": "Zagreb",
+      "center": [
+        15.982,
+        45.815
+      ],
+      "count": 19
+    }
+  ]
+}

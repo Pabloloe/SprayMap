@@ -1,0 +1,42 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  publish = "public"
+  command = "echo 'SPRAYMAP static assets & Netlify Functions ready'"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+[dev]
+  publish = "public"
+  port = 8888
+  autoLaunch = false
+
+# Security Headers für statische Dateien (API-Header werden direkt in der Function gesetzt)
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(self)"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+
+# HTML immer frisch prüfen, damit Deploy-Updates sofort greifen
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+# Vorgefertigte lokale ÖPNV-Netze (46 Städte) aggressiv im Netlify Edge CDN cachen
+[[headers]]
+  for = "/data/transit/*"
+  [headers.values]
+    Cache-Control = "public, max-age=604800, stale-while-revalidate=86400"
+
+# SPA-Fallback (statische Dateien und /api/* Functions haben automatisch Vorrang)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

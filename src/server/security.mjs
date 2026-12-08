@@ -1,0 +1,215 @@
+/**
+ * SPRAYMAP — Cryptography, Sessions, Rate Limiting & Security Helpers
+ */
+import crypto from 'node:crypto';
+import { getEnv, isProductionContext } from './env.mjs';
+
+export const SESSION_COOKIE_NAME = 'spraymap_sid';
+export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 Tage
+
+export const AVATAR_PALETTE = [
+  { bg: '#30a46c', text: '#ffffff' },
+  { bg: '#0091ff', text: '#ffffff' },
+  { bg: '#e58e26', text: '#101215' },
+  { bg: '#e5484d', text: '#ffffff' },
+  { bg: '#8e4ec6', text: '#ffffff' },
+  { bg: '#06b6d4', text: '#101215' },
+  { bg: '#c8f53b', text: '#101215' },
+  { bg: '#ec4899', text: '#ffffff' }
+];
+
+// Scrypt password hashing (native Node.js crypto, zero native add-on risk)
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password, storedHash) {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 });
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+export function generateSessionToken() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+export function hashSessionToken(rawToken) {
+  const pepper = getEnv('SESSION_SECRET', 'spraymap-local-dev-pepper-change-in-prod');
+  return crypto.createHmac('sha256', pepper).update(String(rawToken)).digest('hex');
+}
+
+export function parseCookies(req) {
+  const header = req.headers.get('cookie') || '';
+  const map = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch (_) {
+        map[k] = v;
+      }
+    }
+  }
+  return map;
+}
+
+export function shouldUseSecureCookie(req) {
+  if (isProductionContext()) return true;
+  const proto = req.headers.get('x-forwarded-proto') || '';
+  if (proto.toLowerCase() === 'https') return true;
+  try {
+    return new URL(req.url).protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
+}
+
+export function buildSetSessionCookie(rawToken, req, maxAgeSeconds = SESSION_TTL_SECONDS) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`
+  ];
+  if (shouldUseSecureCookie(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+export function buildClearSessionCookie(req) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0'
+  ];
+  if (shouldUseSecureCookie(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+export function getClientIp(req, context = null) {
+  if (context?.ip) return String(context.ip);
+  const forwarded = req.headers.get('x-nf-client-connection-ip') || req.headers.get('x-forwarded-for') || '';
+  return forwarded.split(',')[0].trim() || 'local';
+}
+
+// Lightweight sliding-window rate limiter per container instance
+const rateBuckets = new Map();
+export function checkRateLimit(key, maxCount, windowMs) {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  let arr = rateBuckets.get(key);
+  if (!arr) {
+    arr = [];
+    rateBuckets.set(key, arr);
+  }
+  while (arr.length > 0 && arr[0] < cutoff) arr.shift();
+  if (arr.length >= maxCount) return false;
+  arr.push(now);
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.length === 0 || v[v.length - 1] < cutoff) rateBuckets.delete(k);
+    }
+  }
+  return true;
+}
+
+export function validateUsername(raw) {
+  const clean = String(raw || '').trim().replace(/^@+/, '');
+  if (clean.length < 3 || clean.length > 24) {
+    return { ok: false, error: 'Nutzername muss zwischen 3 und 24 Zeichen lang sein.' };
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*[a-zA-Z0-9]$/.test(clean)) {
+    return { ok: false, error: 'Erlaubt sind Buchstaben, Zahlen, _, . und - (ohne Sonderzeichen am Rand).' };
+  }
+  const reserved = new Set(['admin', 'moderator', 'system', 'support', 'spraymap', 'anonymous', 'anonym', 'null', 'root']);
+  if (reserved.has(clean.toLowerCase())) {
+    return { ok: false, error: 'Dieser Nutzername ist reserviert.' };
+  }
+  return { ok: true, username: clean, lower: clean.toLowerCase() };
+}
+
+export function validatePassword(raw) {
+  const pw = String(raw || '');
+  if (pw.length < 8) return { ok: false, error: 'Passwort muss mindestens 8 Zeichen lang sein.' };
+  if (pw.length > 128) return { ok: false, error: 'Passwort ist zu lang (max. 128 Zeichen).' };
+  return { ok: true, password: pw };
+}
+
+export function sanitizeText(raw, maxLen = 500) {
+  return String(raw ?? '').replace(/\r\n/g, '\n').trim().slice(0, maxLen);
+}
+
+export function sanitizeHexColor(raw, fallback = '#30a46c') {
+  const s = String(raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
+}
+
+export function getContrastingTextColor(hex) {
+  const clean = sanitizeHexColor(hex, '#30a46c').slice(1);
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum > 0.62 ? '#101215' : '#ffffff';
+}
+
+export function makeInitials(username) {
+  const clean = String(username || 'SP').replace(/[^a-zA-Z0-9]/g, '');
+  if (clean.length >= 2) return clean.slice(0, 2).toUpperCase();
+  return (clean || 'SP').toUpperCase();
+}
+
+export function randomId(prefix) {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function distanceMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function sanitizePublicUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    username: u.username,
+    bio: u.bio || '',
+    avatar_color: u.avatar_color || '#30a46c',
+    avatar_text: u.avatar_text || '#ffffff',
+    avatar_initials: u.avatar_initials || makeInitials(u.username),
+    role: u.role || 'USER',
+    allow_dms: u.allow_dms || 'ALL',
+    created_at: typeof u.created_at === 'string' ? u.created_at.slice(0, 10) : new Date(u.created_at).toISOString().slice(0, 10)
+  };
+}
+
+export function jsonResponse(data, status = 200, extraHeaders = {}) {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    ...extraHeaders
+  });
+  return new Response(JSON.stringify(data), { status, headers });
+}

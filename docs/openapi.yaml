@@ -1,0 +1,934 @@
+openapi: 3.1.0
+info:
+  title: SPRAYMAP API
+  version: 1.0.0
+  summary: Geobasiertes Street-Art-Archiv, Wand-Historie, ÖPNV-Train-Tracking und Community-API
+  description: |
+    REST-API für **SPRAYMAP** (prototypisch implementiert in `server.js` unter `http://localhost:3456`
+    und ausgelegt auf die Zielarchitektur mit PostgreSQL/PostGIS, Redis, S3/CDN und Meilisearch).
+
+    ### Wichtige Designprinzipien
+    - **Trennung Spot vs. Artwork**: Physische Wände (`Spot`) tragen beliebig viele zeitlich geordnete Werke (`Artwork`).
+    - **Trennung Uploader vs. Artist**: Nutzer (`User`) bleiben strikt pseudonym; Künstler/Crews (`Artist`) existieren auch ohne Account.
+    - **Bewegte Züge**: Train-Artworks verknüpfen sich mit einer ÖPNV-Strecke (`TransitLine`) statt einem starren GPS-Punkt.
+    - **Schutz vor versehentlicher/böswilliger Änderung**: Statusänderungen durch Dritte erzeugen eine `StatusRequest` (`202 Accepted`), die erst vom ursprünglichen Uploader freigegeben werden muss.
+  contact:
+    name: SPRAYMAP Team
+
+servers:
+  - url: http://localhost:3456
+    description: Lokaler Prototyp-Server (Node.js)
+  - url: https://api.spraymap.app/v1
+    description: Produktions-API (Zielarchitektur)
+
+tags:
+  - name: Bootstrap
+    description: Initialer Client-Zustand und Facetten
+  - name: Spots & Geo
+    description: Räumliche Abfragen (15 m Spot-Matching / PostGIS ST_DWithin)
+  - name: Search
+    description: Multi-Index-Suche über Profile, Linien, Shops, Kategorien und Werke
+  - name: Artworks
+    description: Hochladen, Bewerten, Kommentieren und Status-Historie
+  - name: Status Approvals
+    description: Freigabe-Workflow für Statusänderungen durch Dritte
+  - name: Saves
+    description: Persönliche Merklisten im Profil
+  - name: Direct Messages
+    description: Private Chats, Teilen von Beiträgen und Chat-Einstellungen
+  - name: Safety & Moderation
+    description: Blockieren, Stummschalten, Privatsphäre und DSA-Meldungen
+  - name: System
+    description: Hilfs- und Demo-Endpunkte
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Für die Produktions-API (Argon2id + JWT / HttpOnly-Session-Cookie).
+        Im lokalen Prototyp wird stattdessen `userId` / `user_id` übergeben.
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: Titel ist erforderlich.
+
+    ArtworkStatus:
+      type: string
+      enum: [ACTIVE, OVERPAINTED, REMOVED, FADED, ROLLING, BUFFED]
+
+    AllowDmsSetting:
+      type: string
+      enum: [ALL, NONE]
+
+    PublicUser:
+      type: object
+      description: Strikt anonymisiertes öffentliches Nutzerprofil (keine Klarnamen, keine E-Mail-Adressen).
+      required: [id, username, role, allow_dms, created_at]
+      properties:
+        id: { type: string, example: usr_demo }
+        username: { type: string, example: spotter_404 }
+        bio: { type: string }
+        avatar_color: { type: string, example: "#c8f53b" }
+        avatar_text: { type: string, example: "#101215" }
+        avatar_initials: { type: string, example: S4 }
+        role: { type: string, enum: [USER, MODERATOR, ADMIN] }
+        allow_dms: { $ref: "#/components/schemas/AllowDmsSetting" }
+        created_at: { type: string, format: date }
+
+    Artist:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, example: art_kobra }
+        name: { type: string, example: KOBRA }
+        crew: { type: [string, "null"], example: CYBER LINES }
+        linked_user_id: { type: [string, "null"], example: usr_kobra }
+        bio: { type: string }
+
+    Spot:
+      type: object
+      required: [id, lat, lng, address_label, district, created_at]
+      properties:
+        id: { type: string, example: spot_raw }
+        lat: { type: number, format: double, example: 52.50744 }
+        lng: { type: number, format: double, example: 13.45425 }
+        address_label: { type: string, example: "RAW-Gelände Nordwand, Revaler Str. 99" }
+        district: { type: string, example: Friedrichshain }
+        description: { type: string }
+        created_at: { type: string, format: date }
+
+    TransitLine:
+      type: object
+      required: [id, code, name, operator, color]
+      properties:
+        id: { type: string, example: line_ber_ring }
+        city: { type: string, example: Berlin }
+        code: { type: string, example: S41 / S42 }
+        match_refs:
+          type: array
+          items: { type: string }
+          example: ["S41", "S42"]
+        name: { type: string, example: Berliner Ringbahn (S41 / S42) }
+        operator: { type: string, example: S-Bahn Berlin }
+        color: { type: string, example: "#A23A1E" }
+        description: { type: string }
+        stations:
+          type: array
+          items: { type: string }
+        coordinates:
+          type: array
+          description: GeoJSON-Koordinatenpaare `[lng, lat]`
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items: { type: number }
+
+    Store:
+      type: object
+      required: [id, name, city, address, lat, lng]
+      properties:
+        id: { type: string, example: store_ber_legacy }
+        name: { type: string, example: Legacy BLN (ehem. Downstairs) }
+        city: { type: string, example: Berlin }
+        address: { type: string, example: "Yorckstraße 53, 10965 Berlin" }
+        lat: { type: number, format: double, example: 52.49265 }
+        lng: { type: number, format: double, example: 13.37026 }
+        hours: { type: string, example: "Mo–Fr 11:00–19:00 • Sa 11:00–18:00" }
+        brands:
+          type: array
+          items: { type: string }
+        description: { type: string }
+
+    TrainMeta:
+      type: object
+      properties:
+        rolling_stock: { type: string, example: BR 481 }
+        format: { type: string, example: Wholecar }
+        sighting_station: { type: string, example: Ostkreuz }
+
+    Artwork:
+      type: object
+      required: [id, uploader_id, image_url, title, captured_at, created_at, status, style, surface]
+      properties:
+        id: { type: string, example: aw_raw_2026 }
+        uploader_id: { type: string, example: usr_kobra }
+        spot_id: { type: [string, "null"], example: spot_raw }
+        transit_line_id: { type: [string, "null"], example: null }
+        train_meta:
+          oneOf:
+            - $ref: "#/components/schemas/TrainMeta"
+            - type: "null"
+        artist_id: { type: [string, "null"], example: art_kobra }
+        image_url: { type: string, example: /images/raw-2026.jpg }
+        thumbnail_url: { type: string, example: /images/raw-2026.jpg }
+        title: { type: string, example: "NEON CIRCUITRY // 26" }
+        description: { type: string }
+        captured_at: { type: string, format: date }
+        created_at: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/ArtworkStatus" }
+        style: { type: string, example: Wildstyle }
+        surface: { type: string, example: Betonwand }
+        tags:
+          type: array
+          items: { type: string }
+        rating_avg: { type: number, format: float, example: 4.8 }
+        rating_count: { type: integer, example: 4 }
+        exif_stripped: { type: boolean, example: true }
+        panorama_confirmed: { type: boolean, example: true }
+        anonymous_upload: { type: boolean, example: false }
+        comments_disabled: { type: boolean, example: false }
+
+    Rating:
+      type: object
+      required: [user_id, artwork_id, score, created_at]
+      properties:
+        user_id: { type: string }
+        artwork_id: { type: string }
+        score: { type: integer, minimum: 1, maximum: 5 }
+        created_at: { type: string, format: date }
+
+    Comment:
+      type: object
+      required: [id, artwork_id, user_id, content, created_at]
+      properties:
+        id: { type: string, example: cmt_1a2b3c4d }
+        artwork_id: { type: string }
+        user_id: { type: string }
+        parent_comment_id: { type: [string, "null"] }
+        content: { type: string }
+        created_at: { type: string, format: date-time }
+
+    StatusRequest:
+      type: object
+      required: [id, artwork_id, requester_id, proposed_status, state, created_at]
+      properties:
+        id: { type: string, example: sreq_9a8b7c6d }
+        artwork_id: { type: string }
+        requester_id: { type: string }
+        proposed_status: { $ref: "#/components/schemas/ArtworkStatus" }
+        reason: { type: string }
+        state: { type: string, enum: [PENDING, APPROVED, REJECTED] }
+        created_at: { type: string, format: date-time }
+
+    SavedArtwork:
+      type: object
+      required: [user_id, artwork_id, list_name, created_at]
+      properties:
+        user_id: { type: string }
+        artwork_id: { type: string }
+        list_name: { type: string, example: Favoriten }
+        created_at: { type: string, format: date-time }
+
+    Conversation:
+      type: object
+      required: [id, participant_ids, created_at]
+      properties:
+        id: { type: string, example: conv_1 }
+        participant_ids:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Message:
+      type: object
+      required: [id, conversation_id, sender_id, body, created_at]
+      properties:
+        id: { type: string, example: msg_1 }
+        conversation_id: { type: string }
+        sender_id: { type: string }
+        body: { type: string }
+        shared_artwork_id: { type: [string, "null"] }
+        read_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+
+    Report:
+      type: object
+      required: [id, target_type, reporter_id, reason, status, created_at]
+      properties:
+        id: { type: string, example: rep_12ab34cd }
+        target_type: { type: string, enum: [ARTWORK, USER] }
+        artwork_id: { type: [string, "null"] }
+        reported_user_id: { type: [string, "null"] }
+        reporter_id: { type: string }
+        reason: { type: string, example: DOXXING_PRIVATSPHAERE }
+        details: { type: string }
+        status: { type: string, enum: [OPEN, REVIEWED, RESOLVED] }
+        created_at: { type: string, format: date-time }
+
+    SafetyState:
+      type: object
+      properties:
+        blocked_ids: { type: array, items: { type: string } }
+        blocked_by_ids: { type: array, items: { type: string } }
+        muted_ids: { type: array, items: { type: string } }
+
+    BootstrapState:
+      type: object
+      properties:
+        currentUser: { $ref: "#/components/schemas/PublicUser" }
+        users: { type: array, items: { $ref: "#/components/schemas/PublicUser" } }
+        artists: { type: array, items: { $ref: "#/components/schemas/Artist" } }
+        spots: { type: array, items: { $ref: "#/components/schemas/Spot" } }
+        transit_lines: { type: array, items: { $ref: "#/components/schemas/TransitLine" } }
+        stores: { type: array, items: { $ref: "#/components/schemas/Store" } }
+        artworks: { type: array, items: { $ref: "#/components/schemas/Artwork" } }
+        ratings: { type: array, items: { $ref: "#/components/schemas/Rating" } }
+        comments: { type: array, items: { $ref: "#/components/schemas/Comment" } }
+        conversations: { type: array, items: { $ref: "#/components/schemas/Conversation" } }
+        messages: { type: array, items: { $ref: "#/components/schemas/Message" } }
+        status_requests: { type: array, items: { $ref: "#/components/schemas/StatusRequest" } }
+        reports: { type: array, items: { $ref: "#/components/schemas/Report" } }
+        saved_artworks: { type: array, items: { $ref: "#/components/schemas/SavedArtwork" } }
+        muted_conversation_ids: { type: array, items: { type: string } }
+        safety: { $ref: "#/components/schemas/SafetyState" }
+        facets:
+          type: object
+          properties:
+            styles: { type: array, items: { type: string } }
+            surfaces: { type: array, items: { type: string } }
+            statuses: { type: array, items: { $ref: "#/components/schemas/ArtworkStatus" } }
+
+paths:
+  /api/bootstrap:
+    get:
+      tags: [Bootstrap]
+      summary: Vollständigen Client-Zustand laden
+      parameters:
+        - name: userId
+          in: query
+          schema: { type: string, default: usr_demo }
+      responses:
+        "200":
+          description: Aktueller Zustand für den angemeldeten Nutzer
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/spots/nearby:
+    get:
+      tags: [Spots & Geo]
+      summary: Umkreissuche für Spot-Matching (PostGIS ST_DWithin / Haversine)
+      description: Prüft beim Upload, ob im Umkreis (Standard 15 m) bereits eine kartierte Wand existiert.
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema: { type: number, format: double, example: 52.50744 }
+        - name: lng
+          in: query
+          required: true
+          schema: { type: number, format: double, example: 13.45425 }
+        - name: radius
+          in: query
+          schema: { type: number, default: 15, description: Suchradius in Metern }
+      responses:
+        "200":
+          description: Gefundene Spots nach Entfernung sortiert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  radius_m: { type: number }
+                  query:
+                    type: object
+                    properties:
+                      lat: { type: number }
+                      lng: { type: number }
+                  matches:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        spot: { $ref: "#/components/schemas/Spot" }
+                        distance_m: { type: number }
+                        artwork_count: { type: integer }
+                        latest_artwork:
+                          oneOf:
+                            - $ref: "#/components/schemas/Artwork"
+                            - type: "null"
+        "400":
+          description: Ungültige Koordinaten
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/search:
+    get:
+      tags: [Search]
+      summary: Globale Multi-Index-Suche
+      description: Durchsucht gleichzeitig Nutzerprofile, ÖPNV-Linien, Graffiti-Shops, Künstler/Styles/Untergründe/Tags und Werke unter Berücksichtigung von Blockierungen.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, example: wildstyle }
+        - name: userId
+          in: query
+          schema: { type: string, default: usr_demo }
+      responses:
+        "200":
+          description: Gebündelte Suchergebnisse
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  query: { type: string }
+                  users: { type: array, items: { $ref: "#/components/schemas/PublicUser" } }
+                  lines: { type: array, items: { $ref: "#/components/schemas/TransitLine" } }
+                  stores: { type: array, items: { $ref: "#/components/schemas/Store" } }
+                  categories:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        type: { type: string, enum: [ARTIST, STYLE, SURFACE, TAG] }
+                        id: { type: string }
+                        label: { type: string }
+                        sublabel: { type: string }
+                        count: { type: integer }
+                  artworks: { type: array, items: { $ref: "#/components/schemas/Artwork" } }
+
+  /api/artworks:
+    post:
+      tags: [Artworks]
+      summary: Neues Graffiti-Foto hochladen (Wand-Spot oder ÖPNV-Linie)
+      description: |
+        Führt Magic-Byte-Validierung (JPEG, PNG, WebP, GIF) durch, entfernt EXIF-Metadaten,
+        prüft die Panoramafreiheit (§ 59 UrhG) und verknüpft das Werk entweder mit einem bestehenden/neuen `Spot`
+        oder einer (auch dynamisch aus OpenStreetMap übernommenen) `TransitLine`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, panorama_confirmed]
+              properties:
+                uploader_id: { type: string, default: usr_demo }
+                target_type: { type: string, enum: [SPOT, TRANSIT], default: SPOT }
+                image_data_url: { type: [string, "null"], description: Base64 Data-URL des Bildes }
+                sample_image_url: { type: string }
+                spot_id: { type: [string, "null"], description: Vorhandener Spot bei < 15 m Match }
+                mark_previous_overpainted: { type: boolean, default: true }
+                lat: { type: number, format: double }
+                lng: { type: number, format: double }
+                address_label: { type: string }
+                district: { type: string }
+                transit_line_id: { type: [string, "null"] }
+                osm_line:
+                  description: Optionales Live-OSM-Linienobjekt, falls die Linie noch nicht im Backend gespeichert ist
+                  oneOf:
+                    - $ref: "#/components/schemas/TransitLine"
+                    - type: "null"
+                rolling_stock: { type: [string, "null"] }
+                train_format: { type: [string, "null"] }
+                sighting_station: { type: [string, "null"] }
+                title: { type: string }
+                style: { type: string }
+                surface: { type: string }
+                artist_name: { type: string }
+                crew: { type: string }
+                is_own_artwork: { type: boolean, default: false }
+                anonymous_upload: { type: boolean, default: false }
+                comments_disabled: { type: boolean, default: false }
+                tags: { type: string, description: Kommagetrennte Tags }
+                description: { type: string }
+                captured_at: { type: string, format: date }
+                panorama_confirmed: { type: boolean }
+      responses:
+        "201":
+          description: Kunstwerk erfolgreich angelegt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  artwork: { $ref: "#/components/schemas/Artwork" }
+                  spot:
+                    oneOf:
+                      - $ref: "#/components/schemas/Spot"
+                      - type: "null"
+                  transit_line:
+                    oneOf:
+                      - $ref: "#/components/schemas/TransitLine"
+                      - type: "null"
+                  pipeline:
+                    type: object
+                    properties:
+                      magic_bytes: { type: string }
+                      exif_stripped: { type: boolean }
+                      variants: { type: array, items: { type: string } }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "400":
+          description: Validierungsfehler (fehlender Titel, § 59 UrhG oder Magic-Bytes)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/artworks/{artworkId}/status:
+    patch:
+      tags: [Artworks, Status Approvals]
+      summary: Werkstatus ändern oder Änderung vorschlagen
+      description: |
+        - Ist `user_id` der ursprüngliche Uploader, wird der Status sofort aktualisiert (`200 OK`).
+        - Ist `user_id` ein anderer Nutzer, wird eine `StatusRequest` im Status `PENDING` erzeugt (`202 Accepted`),
+          die vom Uploader freigegeben werden muss.
+      parameters:
+        - name: artworkId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                user_id: { type: string }
+                status: { $ref: "#/components/schemas/ArtworkStatus" }
+                reason: { type: string }
+      responses:
+        "200":
+          description: Status direkt geändert (oder identischer Vorschlag bereits offen)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pending_approval: { type: boolean }
+                  artwork: { $ref: "#/components/schemas/Artwork" }
+                  status_request: { $ref: "#/components/schemas/StatusRequest" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "202":
+          description: Änderungsvorschlag erstellt und wartet auf Uploader-Freigabe
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pending_approval: { type: boolean, example: true }
+                  status_request: { $ref: "#/components/schemas/StatusRequest" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "404":
+          description: Kunstwerk nicht gefunden
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/status-requests/{requestId}/resolve:
+    post:
+      tags: [Status Approvals]
+      summary: Offenen Status-Änderungsvorschlag freigeben oder ablehnen
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                user_id: { type: string }
+                action: { type: string, enum: [APPROVE, REJECT] }
+      responses:
+        "200":
+          description: Entscheidung gespeichert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status_request: { $ref: "#/components/schemas/StatusRequest" }
+                  artwork: { $ref: "#/components/schemas/Artwork" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "403":
+          description: Nur der ursprüngliche Uploader darf entscheiden
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/artworks/{artworkId}/rate:
+    post:
+      tags: [Artworks]
+      summary: Kunstwerk bewerten (1–5 Sterne, Upsert)
+      parameters:
+        - name: artworkId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [score]
+              properties:
+                user_id: { type: string }
+                score: { type: integer, minimum: 1, maximum: 5 }
+      responses:
+        "200":
+          description: Bewertung gespeichert und Durchschnitt neu berechnet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  artwork: { $ref: "#/components/schemas/Artwork" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/artworks/{artworkId}/comments:
+    post:
+      tags: [Artworks]
+      summary: Kommentar oder Antwort schreiben
+      parameters:
+        - name: artworkId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                user_id: { type: string }
+                parent_comment_id: { type: [string, "null"] }
+                content: { type: string }
+      responses:
+        "201":
+          description: Kommentar angelegt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  comment: { $ref: "#/components/schemas/Comment" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "403":
+          description: Kommentare deaktiviert oder Nutzer blockiert
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/saves/toggle:
+    post:
+      tags: [Saves]
+      summary: Werk in einer Profilliste speichern, verschieben oder entfernen
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [artwork_id]
+              properties:
+                user_id: { type: string }
+                artwork_id: { type: string }
+                list_name: { type: string, default: Favoriten }
+                force_save: { type: boolean, default: false }
+                remove: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Speicherstatus aktualisiert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  saved: { type: boolean }
+                  list_name: { type: string }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/messages:
+    post:
+      tags: [Direct Messages]
+      summary: Direktnachricht senden oder Werk privat teilen
+      description: Prüft gegenseitige Blockierungen und die `allow_dms`-Privatsphäreeinstellung des Empfängers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sender_id: { type: string }
+                recipient_id: { type: string }
+                conversation_id: { type: string }
+                body: { type: string }
+                shared_artwork_id: { type: [string, "null"] }
+      responses:
+        "201":
+          description: Nachricht gesendet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: "#/components/schemas/Message" }
+                  conversation_id: { type: string }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+        "403":
+          description: Blockiert oder DMs beim Empfänger deaktiviert
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/conversations/read:
+    post:
+      tags: [Direct Messages]
+      summary: Konversation als gelesen markieren
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversation_id]
+              properties:
+                user_id: { type: string }
+                conversation_id: { type: string }
+      responses:
+        "200":
+          description: Lesestatus aktualisiert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/conversations/mute:
+    post:
+      tags: [Direct Messages]
+      summary: Einzelnen Chat stummschalten oder Stummschaltung aufheben
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversation_id, muted]
+              properties:
+                user_id: { type: string }
+                conversation_id: { type: string }
+                muted: { type: boolean }
+      responses:
+        "200":
+          description: Stummschaltung gespeichert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/conversations/delete:
+    post:
+      tags: [Direct Messages]
+      summary: Chat und enthaltene Nachrichten löschen
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversation_id]
+              properties:
+                user_id: { type: string }
+                conversation_id: { type: string }
+      responses:
+        "200":
+          description: Chat entfernt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/safety/block:
+    post:
+      tags: [Safety & Moderation]
+      summary: Nutzer blockieren (beidseitige Interaktionssperre)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_user_id]
+              properties:
+                user_id: { type: string }
+                target_user_id: { type: string }
+      responses:
+        "200":
+          description: Nutzer blockiert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/safety/unblock:
+    post:
+      tags: [Safety & Moderation]
+      summary: Blockierung eines Nutzers aufheben
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_user_id]
+              properties:
+                user_id: { type: string }
+                target_user_id: { type: string }
+      responses:
+        "200":
+          description: Blockierung aufgehoben
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/safety/mute:
+    post:
+      tags: [Safety & Moderation]
+      summary: Nutzer stummschalten (Inhalte ausblenden ohne Benachrichtigung)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_user_id]
+              properties:
+                user_id: { type: string }
+                target_user_id: { type: string }
+      responses:
+        "200":
+          description: Nutzer stummgeschaltet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/safety/unmute:
+    post:
+      tags: [Safety & Moderation]
+      summary: Stummschaltung eines Nutzers aufheben
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_user_id]
+              properties:
+                user_id: { type: string }
+                target_user_id: { type: string }
+      responses:
+        "200":
+          description: Stummschaltung aufgehoben
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/users/privacy:
+    patch:
+      tags: [Safety & Moderation]
+      summary: Direktnachrichten-Privatsphäre aktualisieren
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allow_dms]
+              properties:
+                user_id: { type: string }
+                allow_dms: { $ref: "#/components/schemas/AllowDmsSetting" }
+      responses:
+        "200":
+          description: Einstellung gespeichert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/reports:
+    post:
+      tags: [Safety & Moderation]
+      summary: Beitrag oder Nutzer melden (DSA / Datenschutz / Urheberrecht)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_type, reason]
+              properties:
+                target_type: { type: string, enum: [ARTWORK, USER] }
+                artwork_id: { type: [string, "null"] }
+                reported_user_id: { type: [string, "null"] }
+                reporter_id: { type: string }
+                reason: { type: string }
+                details: { type: string }
+      responses:
+        "201":
+          description: Meldung angelegt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  report: { $ref: "#/components/schemas/Report" }
+                  state: { $ref: "#/components/schemas/BootstrapState" }
+
+  /api/reset:
+    post:
+      tags: [System]
+      summary: Lokale Prototyp-Datenbank auf Seed-Zustand zurücksetzen
+      responses:
+        "200":
+          description: Seed-Daten wiederhergestellt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  state: { $ref: "#/components/schemas/BootstrapState" }

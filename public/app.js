@@ -1,0 +1,4403 @@
+/* ==========================================================================
+   SPRAYMAP — Street-Art Karte, Wand-Historie, ÖPNV-Linien & Community
+   ========================================================================== */
+
+const TRANSIT_MIN_ZOOM = 8.8;
+const OSM_FETCH_MIN_ZOOM = 9.2;
+const STORES_MIN_ZOOM = 11.5;
+const OSM_CACHE_KEY = 'spraymap_osm_transit_v3';
+const OSM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const CITY_VIEWS = {
+  // Übersicht
+  germany: { label: 'Deutschland', center: [10.45, 51.16], zoom: 5.5, isOverview: true },
+  europe: { label: 'Europa', center: [10.5, 50.2], zoom: 4.1, isOverview: true },
+
+  // Deutschland
+  berlin: { label: 'Berlin', center: [13.405, 52.512], zoom: 12.2 },
+  hamburg: { label: 'Hamburg', center: [9.993, 53.555], zoom: 12.2 },
+  muenchen: { label: 'München', center: [11.565, 48.140], zoom: 12.3 },
+  koeln: { label: 'Köln', center: [6.955, 50.945], zoom: 12.2 },
+  duesseldorf: { label: 'Düsseldorf', center: [6.782, 51.225], zoom: 12.2 },
+  frankfurt: { label: 'Frankfurt', center: [8.680, 50.112], zoom: 12.3 },
+  stuttgart: { label: 'Stuttgart', center: [9.180, 48.778], zoom: 12.3 },
+  dortmund: { label: 'Dortmund', center: [7.460, 51.515], zoom: 12.1 },
+  essen: { label: 'Essen / Bochum', center: [7.090, 51.460], zoom: 11.9 },
+  leipzig: { label: 'Leipzig', center: [12.378, 51.335], zoom: 12.2 },
+  dresden: { label: 'Dresden', center: [13.745, 51.058], zoom: 12.3 },
+  nuernberg: { label: 'Nürnberg', center: [11.072, 49.450], zoom: 12.3 },
+  hannover: { label: 'Hannover', center: [9.735, 52.376], zoom: 12.2 },
+  bremen: { label: 'Bremen', center: [8.807, 53.080], zoom: 12.1 },
+  bonn: { label: 'Bonn', center: [7.098, 50.735], zoom: 12.4 },
+  karlsruhe: { label: 'Karlsruhe', center: [8.404, 49.009], zoom: 12.3 },
+  mannheim: { label: 'Mannheim / Ludwigshafen', center: [8.466, 49.487], zoom: 12.2 },
+  wuppertal: { label: 'Wuppertal', center: [7.150, 51.256], zoom: 12.4 },
+
+  // Europäische Hauptstädte
+  amsterdam: { label: 'Amsterdam', center: [4.895, 52.370], zoom: 12.2 },
+  athen: { label: 'Athen', center: [23.728, 37.984], zoom: 12.1 },
+  belgrad: { label: 'Belgrad', center: [20.457, 44.812], zoom: 12.2 },
+  bern: { label: 'Bern', center: [7.447, 46.948], zoom: 12.4 },
+  bratislava: { label: 'Bratislava', center: [17.108, 48.149], zoom: 12.3 },
+  bruessel: { label: 'Brüssel', center: [4.352, 50.847], zoom: 12.2 },
+  budapest: { label: 'Budapest', center: [19.040, 47.498], zoom: 12.1 },
+  bukarest: { label: 'Bukarest', center: [26.103, 44.427], zoom: 12.0 },
+  dublin: { label: 'Dublin', center: [-6.260, 53.349], zoom: 12.1 },
+  helsinki: { label: 'Helsinki', center: [24.938, 60.170], zoom: 12.1 },
+  kiew: { label: 'Kiew', center: [30.523, 50.450], zoom: 11.8 },
+  kopenhagen: { label: 'Kopenhagen', center: [12.568, 55.676], zoom: 12.1 },
+  lissabon: { label: 'Lissabon', center: [-9.139, 38.722], zoom: 12.2 },
+  ljubljana: { label: 'Ljubljana', center: [14.506, 46.057], zoom: 12.5 },
+  london: { label: 'London', center: [-0.128, 51.507], zoom: 11.6 },
+  luxemburg: { label: 'Luxemburg', center: [6.132, 49.612], zoom: 12.6 },
+  madrid: { label: 'Madrid', center: [-3.704, 40.417], zoom: 11.9 },
+  oslo: { label: 'Oslo', center: [10.752, 59.914], zoom: 12.1 },
+  paris: { label: 'Paris', center: [2.352, 48.857], zoom: 11.9 },
+  prag: { label: 'Prag', center: [14.438, 50.076], zoom: 12.1 },
+  reykjavik: { label: 'Reykjavík', center: [-21.943, 64.147], zoom: 12.3 },
+  riga: { label: 'Riga', center: [24.105, 56.949], zoom: 12.3 },
+  rom: { label: 'Rom', center: [12.496, 41.903], zoom: 11.9 },
+  sofia: { label: 'Sofia', center: [23.322, 42.698], zoom: 12.1 },
+  stockholm: { label: 'Stockholm', center: [18.069, 59.329], zoom: 12.0 },
+  tallinn: { label: 'Tallinn', center: [24.754, 59.437], zoom: 12.4 },
+  vilnius: { label: 'Vilnius', center: [25.279, 54.687], zoom: 12.3 },
+  warschau: { label: 'Warschau', center: [21.012, 52.230], zoom: 12.0 },
+  wien: { label: 'Wien', center: [16.374, 48.208], zoom: 12.1 },
+  zagreb: { label: 'Zagreb', center: [15.982, 45.815], zoom: 12.3 }
+};
+
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+];
+
+const SVG = {
+  bookmark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+  bookmarkFilled: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>',
+  share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+  flag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>',
+  more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="15 18 9 12 15 6"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>'
+};
+
+const state = {
+  activeUserId: null,
+  currentUser: null,
+  users: [],
+  artists: [],
+  spots: [],
+  transitLines: [],
+  osmTransitLines: new Map(),
+  osmFetchedCells: new Set(),
+  osmActiveFetches: 0,
+  osmLoading: false,
+  osmLoadingCity: '',
+  focusedCityCenter: null,
+  stores: [],
+  artworks: [],
+  ratings: [],
+  comments: [],
+  conversations: [],
+  messages: [],
+  statusRequests: [],
+  reports: [],
+  savedArtworks: [],
+  mutedConversationIds: [],
+  safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
+  facets: { styles: [], surfaces: [], statuses: [] },
+
+  activeView: 'map',
+  drawerMode: null, // 'SPOT' | 'TRANSIT' | 'STORE' | null
+  selectedSpotId: null,
+  selectedTransitLineId: null,
+  selectedStoreId: null,
+  selectedArtworkId: null,
+  compareMode: false,
+  comparePercent: 50,
+  replyingToCommentId: null,
+
+  pickingOnMainMap: false,
+  lightbox: { open: false, items: [], index: 0 },
+
+  mapFilters: {
+    style: 'ALL',
+    status: 'ALL',
+    historyOnly: false,
+    showStores: true
+  },
+  mapZoom: 12.2,
+
+  exploreFilters: {
+    query: '',
+    style: 'ALL',
+    surface: 'ALL',
+    status: 'ALL',
+    minRating: 0,
+    artistId: null,
+    tag: null,
+    sort: 'newest'
+  },
+
+  activeConversationId: null,
+  mobileThreadOpen: false,
+  dmInfoOpen: false,
+
+  profileUserId: null,
+  profileTab: 'found',
+  savedListFilter: 'ALL',
+
+  upload: {
+    targetMode: 'SPOT',
+    imageDataUrl: null,
+    thumbnailDataUrl: null,
+    imageMetaText: '',
+    nearbyMatches: [],
+    selectedMatchedSpotId: null,
+    attachToMatched: true,
+    markPreviousOverpainted: true
+  },
+  miniMap: null,
+  miniMapMarker: null,
+
+  map: null,
+  mapStyleLoaded: false,
+  mapMarkers: [],
+  useFallbackMap: false
+};
+
+const AVATAR_SWATCHES = ['#30a46c', '#0091ff', '#e58e26', '#e5484d', '#8e4ec6', '#06b6d4', '#c8f53b', '#ec4899'];
+
+// ==================== HELPERS ====================
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function byId(id) { return document.getElementById(id); }
+function isMobile() { return window.innerWidth < 900; }
+function getUser(id) { return state.users.find((u) => u.id === id); }
+function getArtist(id) { return state.artists.find((a) => a.id === id); }
+function getSpot(id) { return state.spots.find((s) => s.id === id); }
+function getStore(id) { return state.stores.find((s) => s.id === id); }
+function getArtwork(id) { return state.artworks.find((a) => a.id === id); }
+
+function getLineCenterCoord(line) {
+  const pts = line.coordinates && line.coordinates.length ? line.coordinates : (line.multiCoordinates && line.multiCoordinates[0]) || [];
+  if (!pts.length) return null;
+  return pts[Math.floor(pts.length / 2)];
+}
+
+function isSeedCoveredByLiveOsm(seedLine) {
+  if (!seedLine || state.osmTransitLines.size === 0) return false;
+  const seedCenter = getLineCenterCoord(seedLine);
+  if (!seedCenter) return false;
+  const matchRefs = (seedLine.match_refs || []).map((r) => r.toUpperCase());
+
+  let nearbyOsmCount = 0;
+  for (const osmLine of state.osmTransitLines.values()) {
+    const c = osmLine.center || getLineCenterCoord(osmLine);
+    if (!c) continue;
+    const dLat = Math.abs(c[1] - seedCenter[1]);
+    const dLng = Math.abs(c[0] - seedCenter[0]);
+    if (dLat < 0.28 && dLng < 0.36) {
+      nearbyOsmCount++;
+      const osmRef = (osmLine.canonical_ref || osmLine.code || '').replace(/\s+/g, '').toUpperCase();
+      if (matchRefs.includes(osmRef)) return true;
+    }
+  }
+  // If 4+ real OSM lines have already loaded in this metro area, suppress coarse seed lines so nothing renders twice!
+  return nearbyOsmCount >= 4;
+}
+
+function getAllTransitLines() {
+  const result = [];
+  const seenIds = new Set();
+
+  // 1. Live OpenStreetMap lines first (exact tracks, deduplicated per city+line)
+  for (const osmLine of state.osmTransitLines.values()) {
+    result.push(osmLine);
+    seenIds.add(osmLine.id);
+    if (osmLine.alias_seed_id) seenIds.add(osmLine.alias_seed_id);
+  }
+
+  // 2. Built-in / backend lines ONLY if not already covered by live OSM tracks in the same city!
+  for (const seedLine of state.transitLines) {
+    if (seenIds.has(seedLine.id)) continue;
+    if (isSeedCoveredByLiveOsm(seedLine)) continue;
+    result.push(seedLine);
+    seenIds.add(seedLine.id);
+  }
+
+  return result;
+}
+
+function getNearestCityEntry(center) {
+  if (!center) return null;
+  let bestKey = null;
+  let bestCity = null;
+  let bestDist = Infinity;
+  for (const [key, city] of Object.entries(CITY_VIEWS)) {
+    if (city.isOverview) continue;
+    const dLat = Math.abs(city.center[1] - center.lat);
+    const dLng = Math.abs(city.center[0] - center.lng);
+    const dist = Math.hypot(dLat, dLng * 0.65);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestKey = key;
+      bestCity = city;
+    }
+  }
+  if (bestDist <= 0.42) return { key: bestKey, ...bestCity };
+  return null;
+}
+
+function getFocusedTransitLines() {
+  if (!state.map || state.useFallbackMap) return getAllTransitLines();
+  const zoom = state.map.getZoom();
+  if (zoom < TRANSIT_MIN_ZOOM && !state.focusedCityCenter) return [];
+
+  const focusCenter = state.focusedCityCenter || state.map.getCenter();
+  const maxLatDelta = 0.42;
+  const maxLngDelta = 0.65;
+
+  return getAllTransitLines().filter((line) => {
+    if (
+      state.drawerMode === 'TRANSIT' &&
+      (state.selectedTransitLineId === line.id || (line.alias_seed_id && state.selectedTransitLineId === line.alias_seed_id))
+    ) {
+      return true;
+    }
+    const c = line.center || getLineCenterCoord(line);
+    if (!c) return false;
+    return Math.abs(c[1] - focusCenter.lat) <= maxLatDelta && Math.abs(c[0] - focusCenter.lng) <= maxLngDelta;
+  });
+}
+
+function syncCityDropdownToViewport() {
+  const select = byId('mapCityJump');
+  if (!select || !state.map || state.useFallbackMap) return;
+  const zoom = state.map.getZoom();
+  if (zoom < 6.5) {
+    select.value = zoom < 4.9 ? 'europe' : 'germany';
+    return;
+  }
+  const nearest = getNearestCityEntry(state.map.getCenter());
+  if (nearest && select.querySelector(`option[value="${nearest.key}"]`)) {
+    select.value = nearest.key;
+  }
+}
+
+function getTransitLine(id) {
+  // Prefer upgraded live OSM geometry if an OSM line aliases this seed line!
+  for (const osmLine of state.osmTransitLines.values()) {
+    if (osmLine.id === id || osmLine.alias_seed_id === id) return osmLine;
+  }
+  return state.transitLines.find((l) => l.id === id) || null;
+}
+
+function getSavedRecord(artworkId) {
+  return state.savedArtworks.find((s) => s.artwork_id === artworkId) || null;
+}
+
+function isUserBlocked(userId) {
+  if (!userId || userId === state.activeUserId) return false;
+  return state.safety.blocked_ids.includes(userId) || state.safety.blocked_by_ids.includes(userId);
+}
+function isUserBlockedByMe(userId) { return state.safety.blocked_ids.includes(userId); }
+function isUserMuted(userId) { return state.safety.muted_ids.includes(userId); }
+function isConversationMuted(convId) { return state.mutedConversationIds.includes(convId); }
+
+function isArtworkHiddenBySafety(aw) {
+  if (!aw) return true;
+  if (aw.uploader_id === state.activeUserId) return false;
+  return isUserBlocked(aw.uploader_id) || isUserMuted(aw.uploader_id);
+}
+
+function getSpotArtworks(spotId) {
+  return state.artworks
+    .filter((a) => a.spot_id === spotId && !isArtworkHiddenBySafety(a))
+    .sort((a, b) => b.captured_at.localeCompare(a.captured_at) || b.created_at.localeCompare(a.created_at));
+}
+
+function getTransitLineArtworks(lineId) {
+  const line = getTransitLine(lineId);
+  const ids = new Set([lineId]);
+  if (line) {
+    ids.add(line.id);
+    if (line.alias_seed_id) ids.add(line.alias_seed_id);
+  }
+  return state.artworks
+    .filter((a) => a.transit_line_id && ids.has(a.transit_line_id) && !isArtworkHiddenBySafety(a))
+    .sort((a, b) => b.captured_at.localeCompare(a.captured_at) || b.created_at.localeCompare(a.created_at));
+}
+
+function getPendingRequestsForArtwork(artworkId) {
+  return state.statusRequests.filter((sr) => sr.artwork_id === artworkId && sr.state === 'PENDING');
+}
+
+function getMyPendingApprovals() {
+  return state.statusRequests.filter((sr) => {
+    if (sr.state !== 'PENDING') return false;
+    const aw = getArtwork(sr.artwork_id);
+    return aw && aw.uploader_id === state.activeUserId;
+  });
+}
+
+function isOwnArtwork(artwork, userId) {
+  if (!artwork || artwork.uploader_id !== userId) return false;
+  if (artwork.anonymous_upload && userId !== state.activeUserId) return false;
+  const artist = getArtist(artwork.artist_id);
+  return Boolean(artist && artist.linked_user_id === userId);
+}
+
+function statusLabel(status) {
+  const map = {
+    ACTIVE: 'Aktiv',
+    OVERPAINTED: 'Übermalt',
+    FADED: 'Verblasst',
+    REMOVED: 'Entfernt',
+    ROLLING: 'Rollt',
+    BUFFED: 'Gebufft'
+  };
+  return map[status] || status;
+}
+
+function formatDateDE(iso) {
+  if (!iso) return '';
+  const d = new Date(iso.length === 10 ? iso + 'T12:00:00Z' : iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
+function formatTimeShort(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+}
+
+function avatarHtml(user, sizeClass = '') {
+  if (!user) return `<span class="avatar-circle ${sizeClass}" style="background:#262d3d;color:#939db0">?</span>`;
+  return `<span class="avatar-circle ${sizeClass}" style="background:${esc(user.avatar_color)};color:${esc(user.avatar_text || '#101215')}">${esc(user.avatar_initials)}</span>`;
+}
+
+function getMapPadding() {
+  const drawerOpen = Boolean(state.drawerMode);
+  if (isMobile()) {
+    return {
+      top: 100,
+      bottom: drawerOpen ? Math.round(window.innerHeight * 0.56) : 70,
+      left: 24,
+      right: 24
+    };
+  }
+  return {
+    top: 76,
+    bottom: 70,
+    left: 36,
+    right: drawerOpen ? 460 : 36
+  };
+}
+
+function toast(message, isError = false) {
+  const stack = byId('toastStack');
+  const el = document.createElement('div');
+  el.className = `toast${isError ? ' error' : ''}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s';
+    setTimeout(() => el.remove(), 220);
+  }, 3200);
+}
+
+async function api(url, options = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function isSignedIn() {
+  return Boolean(state.currentUser && state.activeUserId);
+}
+
+function requireSignedIn(hintText = 'Melde dich an oder erstelle ein anonymes Konto, um fortzufahren.') {
+  if (isSignedIn()) return true;
+  openAuthModal('register', hintText);
+  return false;
+}
+
+function applyBootstrap(data) {
+  state.currentUser = data.currentUser || null;
+  state.activeUserId = data.currentUser ? data.currentUser.id : null;
+  state.users = data.users || [];
+  state.artists = data.artists || [];
+  state.spots = data.spots || [];
+  state.transitLines = data.transit_lines || [];
+  state.stores = data.stores || [];
+  state.artworks = data.artworks || [];
+  state.ratings = data.ratings || [];
+  state.comments = data.comments || [];
+  state.conversations = data.conversations || [];
+  state.messages = data.messages || [];
+  state.statusRequests = data.status_requests || [];
+  state.reports = data.reports || [];
+  state.savedArtworks = data.saved_artworks || [];
+  state.mutedConversationIds = data.muted_conversation_ids || [];
+  state.safety = data.safety || { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
+  state.facets = data.facets || { styles: [], surfaces: [], statuses: [] };
+
+  renderTopbar();
+  renderMapFilters();
+  updateTransitMapLayers();
+  renderMapPins();
+  renderMapSpotStrip();
+  if (state.drawerMode) renderActiveDrawer();
+  if (state.lightbox.open) renderLightbox();
+  renderExplore();
+  renderMessages();
+  renderProfile();
+}
+
+// ==================== INIT ====================
+async function init() {
+  loadOsmCacheFromStorage();
+  bindStaticEvents();
+  try {
+    const data = await api('/api/bootstrap');
+    applyBootstrap(data);
+    initMap();
+
+    // Optionaler Deep-Link ?profile=username
+    const params = new URLSearchParams(window.location.search);
+    const profName = params.get('profile');
+    if (profName) {
+      const target = state.users.find((u) => u.username.toLowerCase() === profName.toLowerCase());
+      if (target) openUserProfile(target.id);
+    }
+  } catch (err) {
+    toast(`Verbindungsfehler: ${err.message}`, true);
+  }
+}
+
+// ==================== LIVE OPENSTREETMAP (OVERPASS API) S-/U-BAHN (DESKTOP & MOBILE) ====================
+function loadOsmCacheFromStorage() {
+  try {
+    const raw = window.localStorage.getItem(OSM_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.savedAt || Date.now() - parsed.savedAt > OSM_CACHE_TTL_MS) {
+      window.localStorage.removeItem(OSM_CACHE_KEY);
+      return;
+    }
+    if (Array.isArray(parsed.cells)) {
+      for (const c of parsed.cells) state.osmFetchedCells.add(c);
+    }
+    if (Array.isArray(parsed.lines)) {
+      for (const line of parsed.lines) {
+        if (line && line.id) state.osmTransitLines.set(line.id, line);
+      }
+    }
+  } catch (_) {}
+}
+
+let osmCacheSaveTimer = null;
+function scheduleSaveOsmCache() {
+  clearTimeout(osmCacheSaveTimer);
+  osmCacheSaveTimer = setTimeout(() => {
+    try {
+      const allLines = Array.from(state.osmTransitLines.values());
+      const payload = {
+        savedAt: Date.now(),
+        cells: Array.from(state.osmFetchedCells).slice(-80),
+        lines: allLines.slice(-180)
+      };
+      window.localStorage.setItem(OSM_CACHE_KEY, JSON.stringify(payload));
+    } catch (_) {
+      try {
+        const allLines = Array.from(state.osmTransitLines.values()).slice(-80);
+        window.localStorage.setItem(
+          OSM_CACHE_KEY,
+          JSON.stringify({ savedAt: Date.now(), cells: Array.from(state.osmFetchedCells).slice(-30), lines: allLines })
+        );
+      } catch (__) {}
+    }
+  }, 400);
+}
+
+function simplifyWayCoords(geometry) {
+  const out = [];
+  let prevLon = null;
+  let prevLat = null;
+  const lastIdx = geometry.length - 1;
+  for (let i = 0; i <= lastIdx; i++) {
+    const pt = geometry[i];
+    if (typeof pt.lon !== 'number' || typeof pt.lat !== 'number') continue;
+    const lon = Math.round(pt.lon * 10000) / 10000;
+    const lat = Math.round(pt.lat * 10000) / 10000;
+    if (i === 0 || i === lastIdx || Math.abs(lon - prevLon) >= 0.0003 || Math.abs(lat - prevLat) >= 0.0003) {
+      out.push([lon, lat]);
+      prevLon = lon;
+      prevLat = lat;
+    }
+  }
+  return out;
+}
+
+let activeOsmControllers = [];
+let activeOsmRequestSeq = 0;
+
+function abortActiveOsmFetches() {
+  activeOsmRequestSeq++;
+  for (const c of activeOsmControllers) {
+    try { c.abort(); } catch (_) {}
+  }
+  activeOsmControllers = [];
+  state.osmActiveFetches = 0;
+  state.osmLoading = false;
+  state.osmLoadingCity = '';
+}
+
+async function fetchOverpassFastest(query, seq) {
+  const controllers = OVERPASS_ENDPOINTS.map(() => new AbortController());
+  activeOsmControllers.push(...controllers);
+  const timers = controllers.map((c) => setTimeout(() => c.abort(), 14000));
+  const body = 'data=' + encodeURIComponent(query);
+
+  const attempts = OVERPASS_ENDPOINTS.map((endpoint, idx) =>
+    fetch(endpoint, {
+      method: 'POST',
+      body,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      signal: controllers[idx].signal
+    }).then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (!json || !Array.isArray(json.elements)) throw new Error('Invalid Overpass payload');
+      // Cancel all slower mirrors as soon as the fastest mirror responds
+      controllers.forEach((c, i) => {
+        if (i !== idx) c.abort();
+      });
+      if (seq !== activeOsmRequestSeq) throw new Error('Stale city request');
+      return json;
+    })
+  );
+
+  try {
+    return await Promise.any(attempts);
+  } finally {
+    timers.forEach((t) => clearTimeout(t));
+    activeOsmControllers = activeOsmControllers.filter((c) => !controllers.includes(c));
+  }
+}
+
+let osmDebounce = null;
+function scheduleOsmTransitFetch(immediate = false, overrideCenter = null, overrideLabel = '', overrideCityKey = '') {
+  if (!state.map || !state.mapStyleLoaded || state.useFallbackMap) return;
+  if (!overrideCenter && state.map.getZoom() < OSM_FETCH_MIN_ZOOM) {
+    clearTimeout(osmDebounce);
+    if (state.osmLoading) {
+      abortActiveOsmFetches();
+      updateMapHintPill();
+    }
+    return;
+  }
+  if (state.mapFilters.style !== 'ALL' && state.mapFilters.style !== 'Train') return;
+
+  clearTimeout(osmDebounce);
+  if (immediate) {
+    fetchOsmTransitForViewport(overrideCenter, overrideLabel, overrideCityKey);
+  } else {
+    osmDebounce = setTimeout(() => fetchOsmTransitForViewport(overrideCenter, overrideLabel, overrideCityKey), 120);
+  }
+}
+
+function mergeParsedLinesIntoState(lines) {
+  let count = 0;
+  for (const line of lines || []) {
+    if (!line || !line.id) continue;
+    const prev = state.osmTransitLines.get(line.id);
+    if (!prev || (line.wayCount || 0) >= (prev.wayCount || 0)) {
+      state.osmTransitLines.set(line.id, line);
+    }
+    count++;
+  }
+  return count;
+}
+
+async function fetchOsmTransitForViewport(overrideCenter = null, overrideLabel = '', overrideCityKey = '') {
+  if (!state.map) return;
+  if (!overrideCenter && state.map.getZoom() < OSM_FETCH_MIN_ZOOM) return;
+
+  // Always clamp around the currently focused city center so only THIS city's network loads
+  const center = overrideCenter || state.map.getCenter();
+  let halfLat = 0.16;
+  let halfLng = 0.24;
+  if (!overrideCenter) {
+    const b = state.map.getBounds();
+    halfLat = Math.min(Math.max((b.getNorth() - b.getSouth()) / 2, 0.08), 0.19);
+    halfLng = Math.min(Math.max((b.getEast() - b.getWest()) / 2, 0.12), 0.28);
+  }
+
+  const s = +(center.lat - halfLat).toFixed(3);
+  const n = +(center.lat + halfLat).toFixed(3);
+  const w = +(center.lng - halfLng).toFixed(3);
+  const e = +(center.lng + halfLng).toFixed(3);
+
+  // Snap cache key to ~14km grid cells so panning within the same city stays instant
+  const cellKey = `${Math.round(center.lat * 8)},${Math.round(center.lng * 5)}`;
+  if (state.osmFetchedCells.has(cellKey)) {
+    updateTransitMapLayers();
+    renderMapPins();
+    renderMapSpotStrip();
+    return;
+  }
+
+  // Cancel any in-flight Overpass request from a previously viewed city!
+  abortActiveOsmFetches();
+  const reqSeq = activeOsmRequestSeq;
+  state.osmFetchedCells.add(cellKey);
+
+  const nearest = getNearestCityEntry(center);
+  const cityKey = overrideCityKey || (nearest ? nearest.key : '');
+  const cityLabel = overrideLabel || (nearest ? nearest.label : '');
+
+  // STEP 1A: Static CDN Transit Pack (/data/transit/<city>.json — 0 ms cold start, Netlify Edge CDN!)
+  if (cityKey) {
+    try {
+      const staticRes = await fetch(`/data/transit/${encodeURIComponent(cityKey)}.json`).then((r) => (r.ok ? r.json() : null));
+      if (reqSeq !== activeOsmRequestSeq) {
+        state.osmFetchedCells.delete(cellKey);
+        return;
+      }
+      if (staticRes && Array.isArray(staticRes.lines)) {
+        mergeParsedLinesIntoState(staticRes.lines);
+        updateMapHintPill();
+        updateTransitMapLayers();
+        renderMapPins();
+        renderMapSpotStrip();
+        return;
+      }
+    } catch (_) {}
+  }
+
+  // STEP 1B: Dynamic Server / Netlify Blobs Cache for previously visited towns outside the 46 CDN cities
+  try {
+    const localRes = await fetch(`/api/transit?cell=${encodeURIComponent(cellKey)}`).then((r) => (r.ok ? r.json() : null));
+    if (reqSeq !== activeOsmRequestSeq) {
+      state.osmFetchedCells.delete(cellKey);
+      return;
+    }
+    if (localRes && localRes.cached) {
+      mergeParsedLinesIntoState(localRes.lines);
+      updateMapHintPill();
+      updateTransitMapLayers();
+      renderMapPins();
+      renderMapSpotStrip();
+      return;
+    }
+  } catch (_) {}
+
+  // STEP 2: Fallback to live Overpass ONLY for unknown towns outside the 48 pre-fetched local cities,
+  // then persist result permanently to the local server disk cache!
+  const bbox = `${s},${w},${n},${e}`;
+  const query = `[out:json][timeout:15];
+(
+  relation["route"~"^(subway|light_rail|monorail)$"](${bbox});
+  relation["route"="train"]["ref"~"^(S|RS|C-?|FL|SKM|RER|R)[0-9A-E]{1,2}[a-z]?$",i](${bbox});
+  relation["route"="train"]["network"~"RER|Transilien|Overground|Elizabeth|TfL|S-tog|Pendeltåg|Cercan|DART|S-Bahn|HÉV|Rodalies",i](${bbox});
+);
+out geom;`;
+
+  state.osmActiveFetches = 1;
+  state.osmLoading = true;
+  state.osmLoadingCity = cityLabel;
+  updateMapHintPill();
+
+  let succeeded = false;
+  let freshlyParsedLines = [];
+  try {
+    const json = await fetchOverpassFastest(query, reqSeq);
+    if (reqSeq !== activeOsmRequestSeq) {
+      state.osmFetchedCells.delete(cellKey);
+      return;
+    }
+    freshlyParsedLines = parseOsmTransitResponse(json, cityLabel);
+
+    // Fallback for cities whose main urban rail network is Tram
+    if (freshlyParsedLines.length === 0 && reqSeq === activeOsmRequestSeq) {
+      const tramQuery = `[out:json][timeout:12];
+(
+  relation["route"="tram"](${bbox});
+);
+out geom;`;
+      try {
+        const tramJson = await fetchOverpassFastest(tramQuery, reqSeq);
+        if (reqSeq === activeOsmRequestSeq) {
+          freshlyParsedLines = parseOsmTransitResponse(tramJson, cityLabel);
+        }
+      } catch (_) {}
+    }
+
+    succeeded = true;
+    scheduleSaveOsmCache();
+
+    // Persist permanently to local server disk cache so this town is instant (< 2 ms) forever!
+    fetch('/api/transit/cache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cell_key: cellKey, city: cityLabel, lines: freshlyParsedLines })
+    }).catch(() => {});
+  } catch (_) {}
+
+  if (reqSeq !== activeOsmRequestSeq) {
+    if (!succeeded) state.osmFetchedCells.delete(cellKey);
+    return;
+  }
+
+  if (!succeeded) {
+    state.osmFetchedCells.delete(cellKey);
+  }
+
+  state.osmActiveFetches = 0;
+  state.osmLoading = false;
+  state.osmLoadingCity = '';
+  updateMapHintPill();
+  updateTransitMapLayers();
+  renderMapPins();
+  renderMapSpotStrip();
+}
+
+function normalizeTransitRef(rawRef) {
+  let clean = String(rawRef || '').trim().replace(/\s+/g, '').toUpperCase();
+  // Merge Berlin Ringbahn S41 & S42 into a single route so it is never drawn twice
+  if (clean === 'S42') clean = 'S41';
+  return clean;
+}
+
+function findMatchingSeedLine(canonicalRef, centerCoord) {
+  if (!centerCoord) return null;
+  for (const seed of state.transitLines) {
+    const sc = getLineCenterCoord(seed);
+    if (!sc) continue;
+    const dLat = Math.abs(sc[1] - centerCoord[1]);
+    const dLng = Math.abs(sc[0] - centerCoord[0]);
+    if (dLat < 0.35 && dLng < 0.45) {
+      const refs = (seed.match_refs || []).map((r) => r.toUpperCase());
+      if (refs.includes(canonicalRef)) return seed;
+    }
+  }
+  return null;
+}
+
+function parseOsmTransitResponse(json, fallbackCity = '') {
+  if (!json || !Array.isArray(json.elements)) return [];
+
+  const palette = ['#30a46c', '#0091ff', '#e58e26', '#e5484d', '#8e4ec6', '#eab308', '#06b6d4', '#ec4899'];
+
+  // Collect best (longest) single direction per (metroRegion, canonicalRef) -> ZERO double-drawn tracks!
+  const candidates = new Map();
+
+  for (const rel of json.elements) {
+    if (rel.type !== 'relation' || !Array.isArray(rel.members)) continue;
+    const tags = rel.tags || {};
+    const routeType = (tags.route || '').toLowerCase();
+    if (!['subway', 'light_rail', 'train', 'monorail', 'tram'].includes(routeType)) continue;
+
+    let rawRef = (tags.ref || '').trim();
+    if (!rawRef) {
+      // Support named lines without numeric ref (e.g. London Underground: Victoria, Piccadilly, Elizabeth, DLR)
+      const shortName = (tags.short_name || tags.name || '')
+        .replace(/^(London\s+Underground|Metro|Métro|U-Bahn|S-Bahn|RER|DLR|Tram|Line|Linie)\s*[-:]?\s*/i, '')
+        .split(/[:(–—>-]|=>/)[0]
+        .trim();
+      if (!shortName) continue;
+      rawRef = shortName.slice(0, 14);
+    }
+
+    const canonicalRef = normalizeTransitRef(rawRef);
+    const seenWayIds = new Set();
+    const segments = [];
+    let totalPoints = 0;
+    let sumLat = 0;
+    let sumLng = 0;
+
+    for (const m of rel.members) {
+      if (m.type !== 'way' || !Array.isArray(m.geometry) || m.geometry.length < 2) continue;
+      const role = (m.role || '').toLowerCase();
+      // Exclude station platforms and stop areas so only clean railway tracks are drawn!
+      if (role.includes('platform') || role.includes('stop')) continue;
+      if (seenWayIds.has(m.ref)) continue;
+      seenWayIds.add(m.ref);
+
+      const coords = simplifyWayCoords(m.geometry);
+      for (let i = 0; i < coords.length; i++) {
+        sumLng += coords[i][0];
+        sumLat += coords[i][1];
+        totalPoints++;
+      }
+      if (coords.length >= 2) segments.push(coords);
+    }
+
+    if (segments.length === 0 || totalPoints === 0) continue;
+
+    const centerCoord = [sumLng / totalPoints, sumLat / totalPoints];
+    const metroBucket = `${Math.round(centerCoord[1] * 2)},${Math.round(centerCoord[0] * 2)}`;
+    const uniqueKey = `${metroBucket}::${canonicalRef}`;
+
+    // Keep ONLY the single longest/most complete direction relation for this line in this metro area!
+    const existing = candidates.get(uniqueKey);
+    if (existing && existing.wayCount >= segments.length) continue;
+
+    const typeLabel =
+      routeType === 'subway'
+        ? 'Metro / U-Bahn'
+        : routeType === 'monorail'
+        ? 'Schwebebahn'
+        : routeType === 'tram'
+        ? 'Tram'
+        : 'S-Bahn / Vorortbahn';
+    const operator = (tags.operator || tags.network || typeLabel).trim();
+    const colorHash = canonicalRef.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const rawColour = (tags.colour || '').trim();
+    const validHex = /^#[0-9a-fA-F]{3,6}$/.test(rawColour) ? rawColour : palette[colorHash % palette.length];
+
+    const displayCode = canonicalRef === 'S41' && Math.abs(centerCoord[1] - 52.51) < 0.3 ? 'S41 / S42' : rawRef;
+    const matchedSeed = findMatchingSeedLine(canonicalRef, centerCoord);
+
+    const lineObj = {
+      id: `osm_${uniqueKey.replace(/[^a-zA-Z0-9_]/g, '_')}`,
+      alias_seed_id: matchedSeed ? matchedSeed.id : null,
+      osm_relation_id: rel.id,
+      canonical_ref: canonicalRef,
+      city: matchedSeed ? matchedSeed.city : fallbackCity || (tags.network ? tags.network.replace(/S-Bahn\s*/i, '').trim() : ''),
+      code: displayCode.length > 14 ? displayCode.slice(0, 14) : displayCode,
+      name: (tags.name || `${displayCode} (${operator})`).replace(/\s*=>\s*/g, ' – '),
+      operator,
+      color: validHex,
+      is_osm_live: true,
+      description: `${typeLabel} · ${operator}`,
+      stations: matchedSeed && matchedSeed.stations && matchedSeed.stations.length ? matchedSeed.stations : [tags.from, tags.to].filter(Boolean),
+      center: centerCoord,
+      wayCount: segments.length,
+      multiCoordinates: segments,
+      coordinates: segments[Math.floor(segments.length / 2)]
+    };
+
+    candidates.set(uniqueKey, lineObj);
+  }
+
+  // Merge into persistent session map — never overwrite a longer already-cached line with a shorter clipped fragment!
+  const parsedList = Array.from(candidates.values());
+  mergeParsedLinesIntoState(parsedList);
+  return parsedList;
+}
+
+// ==================== MAP ENGINE ====================
+function initMap() {
+  const mapEl = byId('mapCanvas');
+  if (typeof window.maplibregl === 'undefined') {
+    activateFallbackMap();
+    return;
+  }
+
+  try {
+    const map = new window.maplibregl.Map({
+      container: mapEl,
+      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      center: CITY_VIEWS.berlin.center,
+      zoom: CITY_VIEWS.berlin.zoom,
+      attributionControl: true
+    });
+
+    map.addControl(new window.maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+
+    map.on('load', () => {
+      state.mapStyleLoaded = true;
+      setupTransitMapLayers();
+      renderMapPins();
+      scheduleOsmTransitFetch(true);
+    });
+
+    map.on('click', (e) => {
+      if (!state.pickingOnMainMap) return;
+      const { lat, lng } = e.lngLat;
+      setMainMapPickingMode(false);
+      openUploadModal({ presetCoords: { lat, lng } });
+    });
+
+    let renderRaf = null;
+    const onViewChanged = () => {
+      state.mapZoom = map.getZoom();
+      state.focusedCityCenter = null;
+      syncCityDropdownToViewport();
+      if (renderRaf) cancelAnimationFrame(renderRaf);
+      renderRaf = requestAnimationFrame(() => {
+        updateTransitMapLayers();
+        renderMapPins();
+        renderMapSpotStrip();
+        updateMapHintPill();
+      });
+      scheduleOsmTransitFetch();
+    };
+
+    map.on('zoomend', onViewChanged);
+    map.on('moveend', onViewChanged);
+
+    map.on('error', () => {
+      if (!state.mapStyleLoaded) activateFallbackMap();
+    });
+
+    setTimeout(() => {
+      if (!state.mapStyleLoaded) activateFallbackMap();
+    }, 4500);
+
+    state.map = map;
+  } catch (err) {
+    activateFallbackMap();
+  }
+}
+
+function updateMapHintPill() {
+  const pill = byId('mapHintPill');
+  if (!pill) return;
+  if (state.osmLoading) {
+    pill.textContent = state.osmLoadingCity
+      ? `Lade ÖPNV-Netz (${state.osmLoadingCity})…`
+      : 'Lade ÖPNV-Netz…';
+    pill.classList.remove('hidden');
+  } else if (state.mapFilters.style === 'Train' && state.mapZoom < TRANSIT_MIN_ZOOM) {
+    pill.textContent = 'In eine Stadt zoomen, um das ÖPNV-Netz zu sehen';
+    pill.classList.remove('hidden');
+  } else {
+    pill.classList.add('hidden');
+  }
+}
+
+function setMainMapPickingMode(enabled) {
+  if (enabled && !requireSignedIn('Erstelle ein anonymes Konto oder melde dich an, um einen neuen Spot zu markieren.')) {
+    return;
+  }
+  state.pickingOnMainMap = enabled;
+  byId('mapPickBanner').classList.toggle('hidden', !enabled);
+  byId('pickOnMainMapBtn').classList.toggle('active', enabled);
+  document.querySelector('.map-container-wrap')?.classList.toggle('picking-mode', enabled);
+  if (enabled && state.activeView !== 'map') switchView('map');
+}
+
+function buildTransitGeoJson() {
+  const isTrainFocus = state.mapFilters.style === 'Train';
+  const features = [];
+
+  // Render ONLY the transit network of the currently focused / zoomed city!
+  for (const line of getFocusedTransitLines()) {
+    const selected = state.drawerMode === 'TRANSIT' && state.selectedTransitLineId === line.id ? 1 : 0;
+    const geometry =
+      line.multiCoordinates && line.multiCoordinates.length > 0
+        ? { type: 'MultiLineString', coordinates: line.multiCoordinates }
+        : { type: 'LineString', coordinates: line.coordinates || [] };
+
+    if (!geometry.coordinates || geometry.coordinates.length === 0) continue;
+
+    features.push({
+      type: 'Feature',
+      properties: {
+        id: line.id,
+        code: line.code,
+        name: line.name,
+        color: line.color,
+        selected,
+        emphasized: isTrainFocus ? 1 : 0
+      },
+      geometry
+    });
+  }
+
+  return { type: 'FeatureCollection', features };
+}
+
+function setupTransitMapLayers() {
+  if (!state.map || !state.mapStyleLoaded) return;
+  if (state.map.getSource('transit-lines')) {
+    updateTransitMapLayers();
+    return;
+  }
+
+  state.map.addSource('transit-lines', { type: 'geojson', data: buildTransitGeoJson() });
+
+  state.map.addLayer({
+    id: 'transit-lines-core',
+    type: 'line',
+    source: 'transit-lines',
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: {
+      'line-color': ['get', 'color'],
+      'line-width': [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        8.8, ['case', ['==', ['get', 'selected'], 1], 3.4, ['==', ['get', 'emphasized'], 1], 2.2, 1.4],
+        12.5, ['case', ['==', ['get', 'selected'], 1], 5.0, ['==', ['get', 'emphasized'], 1], 3.5, 2.3],
+        15.0, ['case', ['==', ['get', 'selected'], 1], 6.0, ['==', ['get', 'emphasized'], 1], 4.2, 3.0]
+      ],
+      'line-opacity': ['case', ['==', ['get', 'selected'], 1], 1, ['==', ['get', 'emphasized'], 1], 0.92, 0.65]
+    }
+  });
+
+  state.map.addLayer({
+    id: 'transit-lines-hit',
+    type: 'line',
+    source: 'transit-lines',
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: { 'line-color': '#ffffff', 'line-width': 20, 'line-opacity': 0.001 }
+  });
+
+  state.map.on('mouseenter', 'transit-lines-hit', () => {
+    if (!state.pickingOnMainMap) state.map.getCanvas().style.cursor = 'pointer';
+  });
+  state.map.on('mouseleave', 'transit-lines-hit', () => {
+    if (!state.pickingOnMainMap) state.map.getCanvas().style.cursor = '';
+  });
+  state.map.on('click', 'transit-lines-hit', (e) => {
+    if (state.pickingOnMainMap) return;
+    const feat = e.features && e.features[0];
+    if (feat && feat.properties && feat.properties.id) {
+      openTransitLineDrawer(feat.properties.id);
+    }
+  });
+
+  updateTransitMapLayers();
+}
+
+function updateTransitMapLayers() {
+  if (!state.map || !state.mapStyleLoaded) return;
+  const src = state.map.getSource('transit-lines');
+  if (!src) return;
+  src.setData(buildTransitGeoJson());
+
+  const zoom = state.map.getZoom();
+  const showLines =
+    zoom >= TRANSIT_MIN_ZOOM &&
+    (state.mapFilters.style === 'ALL' || state.mapFilters.style === 'Train');
+  const vis = showLines ? 'visible' : 'none';
+
+  ['transit-lines-core', 'transit-lines-hit'].forEach((layerId) => {
+    if (state.map.getLayer(layerId)) state.map.setLayoutProperty(layerId, 'visibility', vis);
+  });
+}
+
+function activateFallbackMap() {
+  if (state.useFallbackMap) return;
+  state.useFallbackMap = true;
+  byId('mapCanvas').classList.add('hidden');
+  byId('fallbackMap').classList.remove('hidden');
+  renderMapPins();
+}
+
+function getFilteredSpotsForMap() {
+  const { style, status, historyOnly } = state.mapFilters;
+  if (style === 'Train') return [];
+
+  return state.spots
+    .map((spot) => {
+      const allArtworks = getSpotArtworks(spot.id);
+      const matching = allArtworks.filter((aw) => {
+        if (style !== 'ALL' && aw.style !== style) return false;
+        if (status !== 'ALL' && aw.status !== status) return false;
+        return true;
+      });
+      if (historyOnly && allArtworks.length < 2) return null;
+      if (matching.length === 0) return null;
+      const displayArtwork = matching.find((a) => a.status === 'ACTIVE') || matching[0];
+      return { spot, allArtworks, displayArtwork };
+    })
+    .filter(Boolean);
+}
+
+function clusterSpotItems(items) {
+  if (!state.map || state.useFallbackMap) return items.map((item) => ({ type: 'SINGLE', item }));
+  const zoom = state.map.getZoom();
+  if (zoom >= 12.15) return items.map((item) => ({ type: 'SINGLE', item }));
+
+  const pixelRadius = zoom < 8 ? 78 : zoom < 10.5 ? 155 : zoom < 11.4 ? 115 : 84;
+  const projected = items.map((item) => ({ item, pt: state.map.project([item.spot.lng, item.spot.lat]) }));
+
+  const used = new Set();
+  const output = [];
+
+  for (let i = 0; i < projected.length; i++) {
+    if (used.has(i)) continue;
+    used.add(i);
+    const group = [projected[i]];
+    for (let j = i + 1; j < projected.length; j++) {
+      if (used.has(j)) continue;
+      if (Math.hypot(projected[i].pt.x - projected[j].pt.x, projected[i].pt.y - projected[j].pt.y) <= pixelRadius) {
+        used.add(j);
+        group.push(projected[j]);
+      }
+    }
+    if (group.length === 1 && zoom >= 11.0) {
+      output.push({ type: 'SINGLE', item: group[0].item });
+    } else {
+      const groupItems = group.map((g) => g.item);
+      output.push({
+        type: 'CLUSTER',
+        lat: groupItems.reduce((s, x) => s + x.spot.lat, 0) / groupItems.length,
+        lng: groupItems.reduce((s, x) => s + x.spot.lng, 0) / groupItems.length,
+        items: groupItems,
+        spotCount: groupItems.length,
+        artworkCount: groupItems.reduce((s, x) => s + x.allArtworks.length, 0)
+      });
+    }
+  }
+  return output;
+}
+
+function renderMapPins() {
+  const filtered = getFilteredSpotsForMap();
+  if (state.useFallbackMap) {
+    renderFallbackMapPins(filtered);
+    return;
+  }
+  if (!state.map) return;
+
+  for (const m of state.mapMarkers) m.remove();
+  state.mapMarkers = [];
+
+  const zoom = state.map.getZoom();
+
+  // 1. Spots & Clusters
+  const clustered = clusterSpotItems(filtered);
+  for (const entry of clustered) {
+    if (entry.type === 'CLUSTER') {
+      const el = createClusterElement(entry);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([entry.lng, entry.lat])
+        .addTo(state.map);
+      state.mapMarkers.push(marker);
+    } else {
+      const el = createPinElement(entry.item);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([entry.item.spot.lng, entry.item.spot.lat])
+        .addTo(state.map);
+      state.mapMarkers.push(marker);
+    }
+  }
+
+  // 2. Transit line pins in Train mode (zoom >= TRANSIT_MIN_ZOOM) with pixel collision avoidance
+  if (state.mapFilters.style === 'Train' && zoom >= TRANSIT_MIN_ZOOM) {
+    const bounds = state.map.getBounds();
+    const placedPts = [];
+    const candidateLines = getFocusedTransitLines()
+      .map((line) => {
+        const segs = line.multiCoordinates && line.multiCoordinates.length ? line.multiCoordinates : line.coordinates ? [line.coordinates] : [];
+        // Pick a representative visible point along the route inside current viewport
+        let anchor = null;
+        for (const seg of segs) {
+          const mid = seg[Math.floor(seg.length / 2)];
+          if (mid && bounds.contains(mid)) { anchor = mid; break; }
+        }
+        return { line, anchor, count: getTransitLineArtworks(line.id).length };
+      })
+      .filter((x) => x.anchor)
+      .sort((a, b) => b.count - a.count || (a.line.code || '').localeCompare(b.line.code || ''));
+
+    let shownLabels = 0;
+    for (const { line, anchor, count } of candidateLines) {
+      if (shownLabels >= 20) break;
+      const pt = state.map.project(anchor);
+      if (placedPts.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 56)) continue;
+      placedPts.push(pt);
+      shownLabels++;
+
+      const isSel = state.drawerMode === 'TRANSIT' && (state.selectedTransitLineId === line.id || state.selectedTransitLineId === line.alias_seed_id);
+      const el = document.createElement('div');
+      el.className = `store-pin${isSel ? ' selected' : ''}`;
+      el.innerHTML = `
+        <div class="store-pin-inner">
+          <div class="store-pin-badge" style="background:${esc(line.color)}">
+            ${esc(line.code)}${count > 0 ? ` · ${count}` : ''}
+          </div>
+          <div class="store-pin-tip" style="background:${esc(line.color)}"></div>
+        </div>
+      `;
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openTransitLineDrawer(line.id);
+      });
+      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat(anchor)
+        .addTo(state.map);
+      state.mapMarkers.push(marker);
+    }
+  }
+
+  // 3. Real Graffiti Shops (only when zoomed in >= STORES_MIN_ZOOM)
+  if (state.mapFilters.showStores && zoom >= STORES_MIN_ZOOM) {
+    for (const store of state.stores) {
+      const el = createStorePinElement(store);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([store.lng, store.lat])
+        .addTo(state.map);
+      state.mapMarkers.push(marker);
+    }
+  }
+}
+
+function createStorePinElement(store) {
+  const el = document.createElement('div');
+  const isSelected = state.drawerMode === 'STORE' && state.selectedStoreId === store.id;
+  el.className = `store-pin${isSelected ? ' selected' : ''}`;
+  el.innerHTML = `
+    <div class="store-pin-inner">
+      <div class="store-pin-badge">Shop · ${esc(store.name.split('(')[0].trim())}</div>
+      <div class="store-pin-tip"></div>
+    </div>
+  `;
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openStoreDrawer(store.id);
+  });
+  return el;
+}
+
+function createClusterElement(cluster) {
+  const el = document.createElement('div');
+  el.className = 'cluster-pin';
+  const isLarge = cluster.artworkCount >= 5;
+  el.innerHTML = `
+    <div class="cluster-pin-inner" title="${cluster.artworkCount} Bilder in diesem Bereich">
+      <div class="cluster-bubble${isLarge ? ' lg' : ''}">${cluster.artworkCount}</div>
+    </div>
+  `;
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!state.map) return;
+    if (cluster.items.length === 1) {
+      openSpotDrawer(cluster.items[0].spot.id);
+      return;
+    }
+    const bounds = new window.maplibregl.LngLatBounds();
+    cluster.items.forEach((it) => bounds.extend([it.spot.lng, it.spot.lat]));
+    state.map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 13.4, duration: 600 });
+  });
+  return el;
+}
+
+function createPinElement({ spot, allArtworks, displayArtwork }) {
+  const el = document.createElement('div');
+  const isSelected = state.drawerMode === 'SPOT' && state.selectedSpotId === spot.id;
+  el.className = `spot-pin pin-status-${displayArtwork.status}${isSelected ? ' selected' : ''}`;
+  el.innerHTML = `
+    <div class="spot-pin-inner">
+      <div style="position:relative;display:inline-block">
+        <div class="spot-pin-frame">
+          <img src="${esc(displayArtwork.thumbnail_url)}" alt="${esc(displayArtwork.title)}" />
+        </div>
+        ${allArtworks.length > 1 ? `<span class="spot-pin-history-badge">${allArtworks.length}</span>` : ''}
+      </div>
+      <div class="spot-pin-pointer"></div>
+      <div class="spot-pin-label">${esc(spot.address_label.split(',')[0])}</div>
+    </div>
+  `;
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSpotDrawer(spot.id, displayArtwork.id);
+  });
+  return el;
+}
+
+function renderFallbackMapPins(filtered) {
+  const container = byId('fallbackMap');
+  const minLng = 6.0, maxLng = 14.5, minLat = 47.6, maxLat = 54.1;
+  container.innerHTML = '';
+  for (const item of filtered) {
+    const xPct = Math.min(92, Math.max(8, ((item.spot.lng - minLng) / (maxLng - minLng)) * 84 + 8));
+    const yPct = Math.min(84, Math.max(16, (1 - (item.spot.lat - minLat) / (maxLat - minLat)) * 68 + 16));
+    const pin = createPinElement(item);
+    pin.style.position = 'absolute';
+    pin.style.left = `${xPct}%`;
+    pin.style.top = `${yPct}%`;
+    pin.style.transform = 'translate(-50%, -100%)';
+    container.appendChild(pin);
+  }
+}
+
+function renderMapFilters() {
+  const chips = byId('mapStyleChips');
+  const styles = ['ALL', 'Train', ...state.facets.styles.filter((s) => s !== 'Train')];
+  chips.innerHTML = styles
+    .map((st) => {
+      const label = st === 'ALL' ? 'Alle' : st;
+      const active = state.mapFilters.style === st ? ' active' : '';
+      return `<button class="btn-chip${active}" data-map-style="${esc(st)}">${esc(label)}</button>`;
+    })
+    .join('');
+
+  chips.querySelectorAll('[data-map-style]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.mapFilters.style = btn.dataset.mapStyle;
+      renderMapFilters();
+      updateTransitMapLayers();
+      renderMapPins();
+      renderMapSpotStrip();
+      updateMapHintPill();
+      if (state.mapFilters.style === 'Train' && state.map) {
+        if (state.map.getZoom() < TRANSIT_MIN_ZOOM) {
+          state.map.easeTo({ zoom: 12.1, duration: 500 });
+        } else {
+          scheduleOsmTransitFetch();
+        }
+      }
+    });
+  });
+
+  byId('toggleStoresBtn').classList.toggle('active', state.mapFilters.showStores);
+  byId('toggleHistoryOnlyCheck').checked = state.mapFilters.historyOnly;
+  const filterActive = state.mapFilters.status !== 'ALL' || state.mapFilters.historyOnly;
+  byId('mapFilterToggleBtn').classList.toggle('active', filterActive);
+}
+
+function renderMapSpotStrip() {
+  const strip = byId('mapSpotStrip');
+  if (state.mapFilters.style !== 'Train') {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+
+  strip.classList.remove('hidden');
+  const mapCenter = state.map && !state.useFallbackMap ? state.map.getCenter() : null;
+  const allLines = getFocusedTransitLines().sort((a, b) => {
+    if (mapCenter) {
+      const ca = a.center || getLineCenterCoord(a);
+      const cb = b.center || getLineCenterCoord(b);
+      const da = ca ? Math.hypot(ca[1] - mapCenter.lat, ca[0] - mapCenter.lng) : 99;
+      const db = cb ? Math.hypot(cb[1] - mapCenter.lat, cb[0] - mapCenter.lng) : 99;
+      if (Math.abs(da - db) > 0.15) return da - db;
+    }
+    return (a.code || '').localeCompare(b.code || '', 'de', { numeric: true });
+  });
+
+  strip.innerHTML = allLines
+    .slice(0, 28)
+    .map((line) => {
+      const count = getTransitLineArtworks(line.id).length;
+      const active = state.drawerMode === 'TRANSIT' && (state.selectedTransitLineId === line.id || state.selectedTransitLineId === line.alias_seed_id) ? ' active' : '';
+      return `
+        <button class="spot-pill-card${active}" data-jump-line="${esc(line.id)}">
+          <span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>
+          <div>
+            <div class="spot-pill-name">${esc(line.city || line.operator)}</div>
+            <div class="spot-pill-meta">${count} ${count === 1 ? 'Bild' : 'Bilder'}</div>
+          </div>
+        </button>
+      `;
+    })
+    .join('');
+
+  strip.querySelectorAll('[data-jump-line]').forEach((btn) => btn.addEventListener('click', () => openTransitLineDrawer(btn.dataset.jumpLine)));
+}
+
+// ==================== OPEN SPOT / TRANSIT / STORE DRAWERS ====================
+function openArtworkOnMap(artworkId) {
+  const aw = getArtwork(artworkId);
+  if (!aw) return;
+  if (aw.transit_line_id) openTransitLineDrawer(aw.transit_line_id, aw.id);
+  else if (aw.spot_id) openSpotDrawer(aw.spot_id, aw.id);
+}
+
+function openSpotDrawer(spotId, artworkId = null) {
+  const spot = getSpot(spotId);
+  if (!spot) return;
+  const spotArtworks = getSpotArtworks(spotId);
+  if (spotArtworks.length === 0) {
+    toast('Keine sichtbaren Bilder an diesem Ort.');
+    return;
+  }
+
+  state.drawerMode = 'SPOT';
+  state.selectedSpotId = spotId;
+  state.selectedTransitLineId = null;
+  state.selectedStoreId = null;
+  state.selectedArtworkId =
+    artworkId && spotArtworks.some((a) => a.id === artworkId)
+      ? artworkId
+      : (spotArtworks.find((a) => a.status === 'ACTIVE') || spotArtworks[0]).id;
+  state.compareMode = false;
+  state.replyingToCommentId = null;
+
+  const switchedFromOtherView = state.activeView !== 'map';
+  if (switchedFromOtherView) switchView('map');
+  if (state.mapFilters.style === 'Train') {
+    state.mapFilters.style = 'ALL';
+    renderMapFilters();
+  }
+
+  byId('spotDrawer').classList.remove('hidden');
+  document.querySelector('.map-container-wrap')?.classList.add('drawer-open');
+  updateTransitMapLayers();
+  renderMapSpotStrip();
+  renderActiveDrawer();
+
+  if (state.map && !state.useFallbackMap) {
+    requestAnimationFrame(() => {
+      state.map.resize();
+      state.map.flyTo({
+        center: [spot.lng, spot.lat],
+        zoom: Math.max(state.map.getZoom(), 13.4),
+        padding: getMapPadding(),
+        duration: switchedFromOtherView ? 420 : 620
+      });
+      renderMapPins();
+    });
+  } else {
+    renderMapPins();
+  }
+}
+
+function openTransitLineDrawer(lineId, artworkId = null) {
+  const line = getTransitLine(lineId);
+  if (!line) return;
+
+  const lineArtworks = getTransitLineArtworks(lineId);
+  state.drawerMode = 'TRANSIT';
+  state.selectedTransitLineId = lineId;
+  state.selectedSpotId = null;
+  state.selectedStoreId = null;
+  state.selectedArtworkId =
+    artworkId && lineArtworks.some((a) => a.id === artworkId)
+      ? artworkId
+      : (lineArtworks.find((a) => a.status === 'ROLLING') || lineArtworks[0] || {}).id || null;
+  state.compareMode = false;
+  state.replyingToCommentId = null;
+
+  const switchedFromOtherView = state.activeView !== 'map';
+  if (switchedFromOtherView) switchView('map');
+
+  byId('spotDrawer').classList.remove('hidden');
+  document.querySelector('.map-container-wrap')?.classList.add('drawer-open');
+  updateTransitMapLayers();
+  renderMapSpotStrip();
+  renderActiveDrawer();
+
+  if (state.map && !state.useFallbackMap) {
+    requestAnimationFrame(() => {
+      state.map.resize();
+      const coords =
+        line.multiCoordinates && line.multiCoordinates.length > 0
+          ? line.multiCoordinates.flat()
+          : line.coordinates || [];
+      if (coords.length > 0) {
+        const bounds = new window.maplibregl.LngLatBounds();
+        coords.forEach((coord) => bounds.extend(coord));
+        state.map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 12.6, minZoom: 11.6, duration: 620 });
+      }
+      renderMapPins();
+    });
+  } else {
+    renderMapPins();
+  }
+}
+
+function openStoreDrawer(storeId) {
+  const store = getStore(storeId);
+  if (!store) return;
+
+  state.drawerMode = 'STORE';
+  state.selectedStoreId = storeId;
+  state.selectedSpotId = null;
+  state.selectedTransitLineId = null;
+  state.selectedArtworkId = null;
+
+  const switchedFromOtherView = state.activeView !== 'map';
+  if (switchedFromOtherView) switchView('map');
+
+  byId('spotDrawer').classList.remove('hidden');
+  document.querySelector('.map-container-wrap')?.classList.add('drawer-open');
+  updateTransitMapLayers();
+  renderActiveDrawer();
+
+  if (state.map && !state.useFallbackMap) {
+    requestAnimationFrame(() => {
+      state.map.resize();
+      state.map.flyTo({
+        center: [store.lng, store.lat],
+        zoom: Math.max(state.map.getZoom(), 14.0),
+        padding: getMapPadding(),
+        duration: 620
+      });
+      renderMapPins();
+    });
+  } else {
+    renderMapPins();
+  }
+}
+
+function closeSpotDrawer() {
+  state.drawerMode = null;
+  state.selectedSpotId = null;
+  state.selectedTransitLineId = null;
+  state.selectedStoreId = null;
+  state.selectedArtworkId = null;
+  byId('spotDrawer').classList.add('hidden');
+  document.querySelector('.map-container-wrap')?.classList.remove('drawer-open');
+  updateTransitMapLayers();
+  renderMapPins();
+  renderMapSpotStrip();
+}
+
+function renderActiveDrawer() {
+  if (state.drawerMode === 'TRANSIT') renderTransitDrawerContent();
+  else if (state.drawerMode === 'SPOT') renderSpotDrawerContent();
+  else if (state.drawerMode === 'STORE') renderStoreDrawerContent();
+}
+
+// ==================== STORE DRAWER ====================
+function renderStoreDrawerContent() {
+  const store = getStore(state.selectedStoreId);
+  if (!store) return;
+
+  const fullDest = `${store.name}, ${store.address}`;
+  const mapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(fullDest)}`;
+  const mapsPlaceUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fullDest)}`;
+
+  byId('drawerSpotMeta').textContent = `Graffiti-Shop · ${store.city}`;
+  byId('drawerSpotAddress').textContent = store.name;
+
+  const container = byId('drawerContent');
+  container.innerHTML = `
+    <div class="info-box">
+      <div style="font-weight:600">${esc(store.address)}</div>
+      <div class="muted">${esc(store.hours)}</div>
+      <p class="muted">${esc(store.description)}</p>
+    </div>
+
+    <a href="${mapsDirUrl}" target="_blank" rel="noopener noreferrer" class="gmaps-route-btn">
+      Route in Google Maps öffnen
+    </a>
+
+    <a href="${mapsPlaceUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
+      In Google Maps ansehen
+    </a>
+
+    <div class="timeline-card">
+      <div class="timeline-title" style="margin-bottom:8px">Sortiment</div>
+      <div class="tag-row">
+        ${store.brands.map((b) => `<span class="pill-tag">${esc(b)}</span>`).join('')}
+      </div>
+    </div>
+
+    <div class="timeline-card">
+      <div class="timeline-title" style="margin-bottom:8px">Weitere Shops</div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        ${state.stores
+          .filter((s) => s.id !== store.id)
+          .slice(0, 6)
+          .map(
+            (s) => `
+          <button class="safety-list-item" style="cursor:pointer;text-align:left;width:100%;color:var(--text)" data-jump-store="${esc(s.id)}">
+            <div>
+              <div style="font-weight:500;font-size:13px">${esc(s.name)}</div>
+              <div class="subtle-meta">${esc(s.city)}</div>
+            </div>
+            <span class="subtle-meta">→</span>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-jump-store]').forEach((btn) => btn.addEventListener('click', () => openStoreDrawer(btn.dataset.jumpStore)));
+}
+
+// ==================== TRANSIT LINE DRAWER ====================
+function renderTransitDrawerContent() {
+  const line = getTransitLine(state.selectedTransitLineId);
+  if (!line) return;
+
+  const artworks = getTransitLineArtworks(line.id);
+  const artwork = artworks.find((a) => a.id === state.selectedArtworkId) || artworks[0] || null;
+  if (artwork) state.selectedArtworkId = artwork.id;
+
+  byId('drawerSpotMeta').textContent = `${line.city ? line.city + ' · ' : ''}${line.operator}`;
+  byId('drawerSpotAddress').textContent = `${line.code} — ${line.name}`;
+
+  const container = byId('drawerContent');
+  const routeBox = `
+    <div class="info-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>
+        <span class="subtle-meta">${artworks.length} ${artworks.length === 1 ? 'Bild' : 'Bilder'}</span>
+      </div>
+      ${line.stations && line.stations.length ? `<div class="station-chips">${line.stations.map((st) => `<span class="station-chip">${esc(st)}</span>`).join('')}</div>` : ''}
+    </div>
+  `;
+
+  if (!artwork) {
+    container.innerHTML = `
+      ${routeBox}
+      <p class="muted">Auf dieser Linie gibt es noch keine Bilder.</p>
+      <button class="btn btn-primary" id="uploadOnLineBtn">Erstes Bild auf ${esc(line.code)} hochladen</button>
+    `;
+    byId('uploadOnLineBtn').addEventListener('click', () => openUploadModal({ presetTransitLine: line }));
+    return;
+  }
+
+  container.innerHTML = `
+    ${renderArtworkHeroHtml(artwork, null)}
+    ${renderPendingApprovalBannerHtml(artwork)}
+    ${routeBox}
+
+    <div class="timeline-card">
+      <div class="timeline-head">
+        <div class="timeline-title">Sichtungen (${artworks.length})</div>
+        <button class="text-link" id="openDrawerGalleryBtn">Alle groß ansehen</button>
+      </div>
+      <div class="timeline-strip">
+        ${artworks
+          .map(
+            (aw) => `
+          <button class="timeline-node${aw.id === artwork.id ? ' selected' : ''}" data-select-aw="${esc(aw.id)}">
+            <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
+            <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+            <div class="timeline-status">
+              <span class="dot-sm dot-${esc(aw.status)}"></span>
+              <span>${statusLabel(aw.status)}</span>
+            </div>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+      <div class="timeline-actions">
+        <button class="btn btn-sm btn-ghost" id="uploadOnLineBtn">Bild hinzufügen</button>
+        ${
+          artwork.status === 'ROLLING'
+            ? `<button class="btn btn-sm btn-danger" id="requestBuffedBtn">Als gebufft melden</button>`
+            : `<button class="btn btn-sm btn-ghost" id="requestRollingBtn">Als rollend melden</button>`
+        }
+      </div>
+    </div>
+
+    ${
+      artwork.train_meta
+        ? `<div class="entity-split">
+            <div class="entity-box">
+              <div class="entity-label">Zug & Format</div>
+              <div style="font-weight:600;font-size:13px">${esc(artwork.train_meta.rolling_stock)}</div>
+              <span class="subtle-tag">${esc(artwork.train_meta.format)}</span>
+            </div>
+            <div class="entity-box">
+              <div class="entity-label">Gesehen bei</div>
+              <div style="font-weight:600;font-size:13px">${esc(artwork.train_meta.sighting_station)}</div>
+              <span class="subtle-tag">Linie ${esc(line.code)}</span>
+            </div>
+          </div>`
+        : ''
+    }
+
+    ${renderArtworkDetailsAndSocialHtml(artwork)}
+  `;
+
+  wireCommonDrawerHandlers(container, artwork, artworks);
+  byId('uploadOnLineBtn')?.addEventListener('click', () => openUploadModal({ presetTransitLine: line }));
+  byId('requestBuffedBtn')?.addEventListener('click', () => openStatusConfirmModal(artwork, 'BUFFED'));
+  byId('requestRollingBtn')?.addEventListener('click', () => openStatusConfirmModal(artwork, 'ROLLING'));
+}
+
+// ==================== SPOT DRAWER ====================
+function renderSpotDrawerContent() {
+  const spot = getSpot(state.selectedSpotId);
+  if (!spot) return;
+
+  const spotArtworks = getSpotArtworks(spot.id);
+  const artwork = spotArtworks.find((a) => a.id === state.selectedArtworkId) || spotArtworks[0];
+  if (!artwork) return;
+  state.selectedArtworkId = artwork.id;
+
+  const currentIdx = spotArtworks.findIndex((a) => a.id === artwork.id);
+  const compareTarget = spotArtworks.length > 1 ? spotArtworks[currentIdx + 1] || spotArtworks[0] : null;
+
+  byId('drawerSpotMeta').textContent = spot.district;
+  byId('drawerSpotAddress').textContent = spot.address_label;
+
+  const container = byId('drawerContent');
+  container.innerHTML = `
+    ${renderArtworkHeroHtml(artwork, compareTarget)}
+    ${renderPendingApprovalBannerHtml(artwork)}
+
+    <div class="timeline-card">
+      <div class="timeline-head">
+        <div class="timeline-title">Wand-Historie (${spotArtworks.length})</div>
+        <div style="display:flex;gap:10px;align-items:center">
+          ${compareTarget ? `<button class="text-link" id="toggleCompareBtn">${state.compareMode ? 'Vergleich beenden' : 'Vorher/Nachher'}</button>` : ''}
+          <button class="text-link" id="openDrawerGalleryBtn">Großansicht</button>
+        </div>
+      </div>
+
+      <div class="timeline-strip">
+        ${spotArtworks
+          .map(
+            (aw) => `
+          <button class="timeline-node${aw.id === artwork.id ? ' selected' : ''}" data-select-aw="${esc(aw.id)}">
+            <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
+            <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+            <div class="timeline-status">
+              <span class="dot-sm dot-${esc(aw.status)}"></span>
+              <span>${statusLabel(aw.status)}</span>
+            </div>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+
+      <div class="timeline-actions">
+        <button class="btn btn-sm btn-ghost" id="uploadSuccessorBtn">Foto an dieser Wand hinzufügen</button>
+        ${
+          artwork.status === 'ACTIVE'
+            ? `<button class="btn btn-sm btn-danger" id="requestOverpaintedBtn">Als übermalt melden</button>`
+            : `<button class="btn btn-sm btn-ghost" id="requestActiveBtn">Als aktiv melden</button>`
+        }
+      </div>
+    </div>
+
+    ${renderArtworkDetailsAndSocialHtml(artwork)}
+  `;
+
+  wireCommonDrawerHandlers(container, artwork, spotArtworks);
+
+  byId('toggleCompareBtn')?.addEventListener('click', () => {
+    state.compareMode = !state.compareMode;
+    renderActiveDrawer();
+  });
+
+  const compareInput = byId('compareRangeInput');
+  if (compareInput) {
+    compareInput.addEventListener('input', (e) => {
+      state.comparePercent = Number(e.target.value);
+      byId('compareAfterLayer').style.clipPath = `inset(0 ${100 - state.comparePercent}% 0 0)`;
+      byId('compareHandle').style.left = `${state.comparePercent}%`;
+    });
+  }
+
+  byId('uploadSuccessorBtn')?.addEventListener('click', () => openUploadModal({ presetSpot: spot }));
+  byId('requestOverpaintedBtn')?.addEventListener('click', () => openStatusConfirmModal(artwork, 'OVERPAINTED'));
+  byId('requestActiveBtn')?.addEventListener('click', () => openStatusConfirmModal(artwork, 'ACTIVE'));
+}
+
+function renderArtworkHeroHtml(artwork, compareTarget) {
+  return `
+    <div class="hero-stage${!state.compareMode ? ' clickable-hero' : ''}" id="heroStage">
+      ${
+        state.compareMode && compareTarget
+          ? `
+        <div class="compare-wrap">
+          <img src="${esc(compareTarget.image_url)}" alt="Vorher" />
+          <div class="compare-after-layer" id="compareAfterLayer" style="clip-path: inset(0 ${100 - state.comparePercent}% 0 0)">
+            <img src="${esc(artwork.image_url)}" alt="Nachher" />
+          </div>
+          <div class="compare-handle" id="compareHandle" style="left:${state.comparePercent}%">
+            <div class="compare-knob">↔</div>
+          </div>
+          <input type="range" min="5" max="95" value="${state.comparePercent}" class="compare-range" id="compareRangeInput" />
+          <span class="compare-label-left">${formatDateDE(artwork.captured_at)}</span>
+          <span class="compare-label-right">${formatDateDE(compareTarget.captured_at)}</span>
+        </div>
+      `
+          : `
+        <img src="${esc(artwork.image_url)}" alt="${esc(artwork.title)}" id="heroClickableImg" />
+        <div class="hero-badges-top">
+          <span class="status-badge status-${esc(artwork.status)}">${statusLabel(artwork.status)}</span>
+        </div>
+        <button type="button" class="hero-expand-btn" id="heroExpandBtn">Großansicht</button>
+      `
+      }
+    </div>
+  `;
+}
+
+function renderPendingApprovalBannerHtml(artwork) {
+  const pending = getPendingRequestsForArtwork(artwork.id);
+  if (pending.length === 0) return '';
+  const sr = pending[0];
+  const requester = getUser(sr.requester_id);
+  const isUploader = Boolean(artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId));
+
+  return `
+    <div class="approval-banner">
+      <div>
+        <strong>Vorgeschlagene Änderung: ${esc(statusLabel(sr.proposed_status))}</strong>
+        <div class="muted" style="margin-top:2px;font-size:12px">
+          @${esc(requester ? requester.username : 'nutzer')}: „${esc(sr.reason)}“
+        </div>
+      </div>
+      ${
+        isUploader
+          ? `<div class="approval-actions">
+              <button class="btn btn-sm btn-primary" data-resolve-req="${esc(sr.id)}" data-resolve-act="APPROVE">Bestätigen</button>
+              <button class="btn btn-sm btn-danger" data-resolve-req="${esc(sr.id)}" data-resolve-act="REJECT">Ablehnen</button>
+            </div>`
+          : `<div class="subtle-meta">Wartet auf Bestätigung durch den Uploader.</div>`
+      }
+    </div>
+  `;
+}
+
+function renderArtworkDetailsAndSocialHtml(artwork) {
+  const artist = getArtist(artwork.artist_id);
+  const uploader = getUser(artwork.uploader_id);
+  const myRating = state.ratings.find((r) => r.user_id === state.activeUserId && r.artwork_id === artwork.id);
+  const savedRec = getSavedRecord(artwork.id);
+  const awComments = state.comments.filter((c) => c.artwork_id === artwork.id && !isUserBlocked(c.user_id));
+  const topComments = awComments.filter((c) => !c.parent_comment_id);
+
+  return `
+    <div>
+      <div class="artwork-title-row">
+        <h3>${esc(artwork.title)}</h3>
+        <span class="subtle-meta">${formatDateDE(artwork.captured_at)}</span>
+      </div>
+      ${artwork.description ? `<p class="muted" style="margin-top:6px">${esc(artwork.description)}</p>` : ''}
+      <div class="tag-row" style="margin-top:10px">
+        <button class="pill-tag" data-filter-style="${esc(artwork.style)}">${esc(artwork.style)}</button>
+        <button class="pill-tag" data-filter-surface="${esc(artwork.surface)}">${esc(artwork.surface)}</button>
+        ${(artwork.tags || []).map((t) => `<button class="pill-tag" data-filter-tag="${esc(t)}">#${esc(t)}</button>`).join('')}
+      </div>
+    </div>
+
+    <div class="entity-split">
+      <div class="entity-box">
+        <div class="entity-label">Künstler / Crew</div>
+        ${
+          artist
+            ? `
+          <button class="entity-link" data-filter-artist="${esc(artist.id)}">${esc(artist.name)}</button>
+          <div>
+            ${
+              artist.linked_user_id && !isUserBlocked(artist.linked_user_id)
+                ? `<button class="text-link" style="font-size:11px;margin-top:2px" data-open-profile="${esc(artist.linked_user_id)}">Profil ansehen</button>`
+                : `<span class="subtle-tag">${artist.crew ? esc(artist.crew) : 'Ohne Account'}</span>`
+            }
+          </div>
+        `
+            : `<span class="muted">Unbekannt</span>`
+        }
+      </div>
+      <div class="entity-box">
+        <div class="entity-label">Hochgeladen von</div>
+        ${
+          artwork.anonymous_upload
+            ? `<div style="font-weight:500;font-size:13px">Anonym</div>`
+            : uploader
+            ? `
+          <button class="entity-link" data-open-profile="${esc(uploader.id)}">
+            ${avatarHtml(uploader, 'sm')}
+            <span>@${esc(uploader.username)}</span>
+          </button>
+          <div><span class="subtle-tag">${isOwnArtwork(artwork, uploader.id) ? 'Eigenes Werk' : 'Fotografiert'}</span></div>
+        `
+            : ''
+        }
+      </div>
+    </div>
+
+    <div class="social-bar">
+      <div style="display:flex;align-items:center">
+        <div class="star-group" id="drawerStars">
+          ${[1, 2, 3, 4, 5]
+            .map((n) => `<button class="star-btn${(myRating ? myRating.score : Math.round(artwork.rating_avg)) >= n ? ' filled' : ''}" data-rate="${n}" aria-label="${n} Sterne">★</button>`)
+            .join('')}
+        </div>
+        <div class="rating-summary">
+          <strong>${artwork.rating_avg > 0 ? artwork.rating_avg.toFixed(1) : '–'}</strong>
+          <span>(${artwork.rating_count})</span>
+        </div>
+      </div>
+      <div class="social-actions">
+        <button class="btn btn-sm btn-ghost btn-save${savedRec ? ' saved' : ''}" id="saveArtworkBtn">
+          ${savedRec ? SVG.bookmarkFilled : SVG.bookmark}
+          <span>${savedRec ? esc(savedRec.list_name) : 'Speichern'}</span>
+        </button>
+        <button class="btn btn-sm btn-ghost" id="shareArtworkBtn">${SVG.share}<span>Teilen</span></button>
+        ${
+          artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId)
+            ? `<button class="btn btn-sm btn-danger" id="deleteArtworkBtn" aria-label="Werk löschen">Löschen</button>`
+            : `<button class="btn btn-sm btn-ghost" id="reportArtworkBtn" aria-label="Melden">${SVG.flag}</button>`
+        }
+      </div>
+    </div>
+
+    <div class="comments-section">
+      <h4 style="font-size:14px">Kommentare (${awComments.length})</h4>
+      ${
+        artwork.comments_disabled
+          ? `<div class="muted-placeholder">Kommentare sind für dieses Bild deaktiviert.</div>`
+          : `
+        <form id="newCommentForm" class="comment-form">
+          <input type="text" id="newCommentInput" class="input-dark" placeholder="${
+            isSignedIn() ? (state.replyingToCommentId ? 'Antwort schreiben…' : 'Kommentar schreiben…') : 'Zum Kommentieren anmelden…'
+          }" required />
+          <button type="submit" class="btn btn-sm btn-primary">Senden</button>
+        </form>
+        ${
+          state.replyingToCommentId
+            ? `<div style="display:flex;justify-content:space-between;font-size:12px" class="muted">
+                <span>Antwort auf Kommentar</span>
+                <button type="button" class="text-link" id="cancelReplyBtn">Abbrechen</button>
+              </div>`
+            : ''
+        }
+        ${topComments.length === 0 ? `<p class="muted">Noch keine Kommentare.</p>` : topComments.map((c) => renderCommentThread(c, awComments)).join('')}
+      `
+      }
+    </div>
+  `;
+}
+
+function wireCommonDrawerHandlers(container, artwork, galleryList) {
+  const openCurrentInLightbox = () => {
+    const idx = Math.max(0, galleryList.findIndex((a) => a.id === artwork.id));
+    openLightbox(galleryList, idx);
+  };
+  byId('heroClickableImg')?.addEventListener('click', openCurrentInLightbox);
+  byId('heroExpandBtn')?.addEventListener('click', openCurrentInLightbox);
+  byId('openDrawerGalleryBtn')?.addEventListener('click', openCurrentInLightbox);
+
+  container.querySelectorAll('[data-select-aw]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedArtworkId = btn.dataset.selectAw;
+      state.compareMode = false;
+      renderActiveDrawer();
+    });
+  });
+
+  container.querySelectorAll('[data-resolve-req]').forEach((btn) => btn.addEventListener('click', () => resolveStatusRequest(btn.dataset.resolveReq, btn.dataset.resolveAct)));
+  container.querySelectorAll('[data-rate]').forEach((btn) => btn.addEventListener('click', () => rateArtwork(artwork.id, Number(btn.dataset.rate))));
+
+  byId('saveArtworkBtn')?.addEventListener('click', () => openSaveListModal(artwork.id));
+  byId('shareArtworkBtn')?.addEventListener('click', () => openShareModal(artwork.id));
+  byId('reportArtworkBtn')?.addEventListener('click', () => openReportModal({ type: 'ARTWORK', artworkId: artwork.id }));
+  byId('deleteArtworkBtn')?.addEventListener('click', () => confirmDeleteArtwork(artwork));
+
+  container.querySelectorAll('[data-open-profile]').forEach((el) => el.addEventListener('click', () => openUserProfile(el.dataset.openProfile)));
+  container.querySelectorAll('[data-filter-style]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ style: el.dataset.filterStyle })));
+  container.querySelectorAll('[data-filter-surface]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ surface: el.dataset.filterSurface })));
+  container.querySelectorAll('[data-filter-tag]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ tag: el.dataset.filterTag })));
+  container.querySelectorAll('[data-filter-artist]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ artistId: el.dataset.filterArtist })));
+
+  container.querySelectorAll('[data-mute-user]').forEach((btn) => btn.addEventListener('click', () => muteUser(btn.dataset.muteUser)));
+  container.querySelectorAll('[data-unmute-user]').forEach((btn) => btn.addEventListener('click', () => unmuteUser(btn.dataset.unmuteUser)));
+  container.querySelectorAll('[data-block-user]').forEach((btn) => btn.addEventListener('click', () => confirmBlockUser(btn.dataset.blockUser)));
+  container.querySelectorAll('[data-report-user]').forEach((btn) => btn.addEventListener('click', () => openReportModal({ type: 'USER', userId: btn.dataset.reportUser })));
+
+  container.querySelectorAll('[data-reply-to]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.replyingToCommentId = btn.dataset.replyTo;
+      renderActiveDrawer();
+      byId('newCommentInput')?.focus();
+    });
+  });
+
+  byId('cancelReplyBtn')?.addEventListener('click', () => {
+    state.replyingToCommentId = null;
+    renderActiveDrawer();
+  });
+
+  byId('newCommentForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!requireSignedIn('Melde dich an, um Kommentare zu schreiben.')) return;
+    const input = byId('newCommentInput');
+    const content = input.value.trim();
+    if (!content) return;
+    try {
+      const res = await api(`/api/artworks/${encodeURIComponent(artwork.id)}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ parent_comment_id: state.replyingToCommentId, content })
+      });
+      state.replyingToCommentId = null;
+      applyBootstrap(res.state);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+// ==================== SAVED LISTS ====================
+function getExistingSavedListNames() {
+  const defaults = ['Favoriten', 'Inspiration', 'Trains'];
+  const custom = state.savedArtworks.map((s) => s.list_name).filter(Boolean);
+  return [...new Set([...defaults, ...custom])];
+}
+
+function openSaveListModal(artworkId) {
+  if (!requireSignedIn('Melde dich an, um Bilder in eigenen Listen zu speichern.')) return;
+  const aw = getArtwork(artworkId);
+  if (!aw) return;
+  const currentSave = getSavedRecord(artworkId);
+  const lists = getExistingSavedListNames();
+
+  const body = byId('saveListBody');
+  body.innerHTML = `
+    <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
+      <img src="${esc(aw.thumbnail_url)}" alt="" />
+      <div class="shared-aw-info">
+        <div class="shared-aw-title">${esc(aw.title)}</div>
+        <div class="shared-aw-sub">${currentSave ? `Gespeichert in „${esc(currentSave.list_name)}“` : 'Liste zum Speichern wählen'}</div>
+      </div>
+    </div>
+
+    <div class="option-menu-list" style="margin-bottom:12px">
+      ${lists
+        .map((name) => {
+          const isCur = currentSave && currentSave.list_name === name;
+          return `
+          <button class="option-menu-btn" data-save-to-list="${esc(name)}" style="${isCur ? 'border-color:var(--accent)' : ''}">
+            <span>${esc(name)}</span>
+            <span class="subtle-meta">${isCur ? 'Ausgewählt' : 'Speichern'}</span>
+          </button>
+        `;
+        })
+        .join('')}
+    </div>
+
+    <form id="customSaveListForm" style="display:flex;gap:8px;margin-bottom:10px">
+      <input type="text" id="customSaveListName" class="input-dark" placeholder="Neue Liste erstellen…" />
+      <button type="submit" class="btn btn-sm btn-primary">Anlegen</button>
+    </form>
+
+    ${currentSave ? `<button type="button" class="btn btn-sm btn-danger" style="width:100%" id="removeSavedBtn">Nicht mehr speichern</button>` : ''}
+  `;
+
+  body.querySelectorAll('[data-save-to-list]').forEach((btn) => btn.addEventListener('click', () => saveArtworkToList(artworkId, btn.dataset.saveToList, false)));
+  byId('customSaveListForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = byId('customSaveListName').value.trim();
+    if (val) saveArtworkToList(artworkId, val, false);
+  });
+  byId('removeSavedBtn')?.addEventListener('click', () => saveArtworkToList(artworkId, currentSave.list_name, true));
+
+  byId('saveListModal').classList.remove('hidden');
+}
+
+async function saveArtworkToList(artworkId, listName, remove = false) {
+  try {
+    const res = await api('/api/saves/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ artwork_id: artworkId, list_name: listName, force_save: !remove, remove })
+    });
+    byId('saveListModal').classList.add('hidden');
+    applyBootstrap(res.state);
+    toast(res.saved ? `In „${res.list_name}“ gespeichert` : 'Aus gespeicherten Bildern entfernt');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ==================== FULLSCREEN LIGHTBOX (WITH MOBILE SWIPE!) ====================
+function openLightbox(items, startIndex = 0) {
+  if (!items || items.length === 0) return;
+  state.lightbox = { open: true, items, index: Math.max(0, Math.min(startIndex, items.length - 1)) };
+  byId('lightboxModal').classList.remove('hidden');
+  renderLightbox();
+}
+
+function closeLightbox() {
+  state.lightbox.open = false;
+  byId('lightboxModal').classList.add('hidden');
+}
+
+function stepLightbox(delta) {
+  if (!state.lightbox.open || state.lightbox.items.length === 0) return;
+  const len = state.lightbox.items.length;
+  state.lightbox.index = (state.lightbox.index + delta + len) % len;
+  renderLightbox();
+}
+
+function renderLightbox() {
+  const { items, index } = state.lightbox;
+  const aw = items[index];
+  if (!aw) return;
+  const spot = aw.spot_id ? getSpot(aw.spot_id) : null;
+  const line = aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
+  const artist = getArtist(aw.artist_id);
+  const savedRec = getSavedRecord(aw.id);
+
+  byId('lightboxCounter').textContent = `${index + 1} / ${items.length}`;
+  byId('lightboxTitle').textContent = aw.title;
+  byId('lightboxImg').src = aw.image_url;
+
+  byId('lightboxPrevBtn').classList.toggle('hidden', items.length <= 1);
+  byId('lightboxNextBtn').classList.toggle('hidden', items.length <= 1);
+
+  byId('lightboxCaption').innerHTML = `
+    <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
+    ${artist ? `<span>${esc(artist.name)}</span>` : ''}
+    <span>${esc(line ? `${line.city ? line.city + ' ' : ''}${line.code}` : spot ? spot.address_label : '')}</span>
+    <span>${formatDateDE(aw.captured_at)}</span>
+    <button type="button" class="btn btn-sm btn-ghost btn-save${savedRec ? ' saved' : ''}" id="lightboxSaveBtn">
+      ${savedRec ? SVG.bookmarkFilled : SVG.bookmark}
+      <span>${savedRec ? esc(savedRec.list_name) : 'Speichern'}</span>
+    </button>
+  `;
+  byId('lightboxSaveBtn').addEventListener('click', () => openSaveListModal(aw.id));
+
+  const thumbs = byId('lightboxThumbs');
+  thumbs.innerHTML = items
+    .map((item, i) => `<button class="lightbox-thumb${i === index ? ' active' : ''}" data-lb-idx="${i}"><img src="${esc(item.thumbnail_url)}" alt="" /></button>`)
+    .join('');
+  thumbs.querySelectorAll('[data-lb-idx]').forEach((btn) => btn.addEventListener('click', () => { state.lightbox.index = Number(btn.dataset.lbIdx); renderLightbox(); }));
+}
+
+// ==================== CONFIRMATION & APPROVALS ====================
+function openStatusConfirmModal(artwork, newStatus) {
+  if (!requireSignedIn('Melde dich an, um den Status eines Werks zu aktualisieren.')) return;
+  const isUploader = Boolean(artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId));
+  byId('confirmTitle').textContent = isUploader
+    ? `Status auf „${statusLabel(newStatus)}“ setzen?`
+    : `Änderung auf „${statusLabel(newStatus)}“ vorschlagen?`;
+
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:14px">
+      ${
+        isUploader
+          ? `Bitte bestätige, dass „${esc(artwork.title)}“ jetzt den Status „${esc(statusLabel(newStatus))}“ erhalten soll.`
+          : `Der ursprüngliche Uploader muss diese Änderung erst bestätigen, bevor der Status geändert wird.`
+      }
+    </p>
+    <form id="confirmStatusForm" style="display:flex;flex-direction:column;gap:12px">
+      <div>
+        <label class="mini-label">Kurze Begründung ${isUploader ? '(optional)' : '*'}</label>
+        <input type="text" id="confirmStatusReason" class="input-dark" placeholder="z. B. Heute vor Ort gesehen…" ${isUploader ? '' : 'required'} />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn btn-primary">${isUploader ? 'Bestätigen' : 'Vorschlag senden'}</button>
+      </div>
+    </form>
+  `;
+
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('confirmStatusForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/artworks/${encodeURIComponent(artwork.id)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: newStatus, reason: byId('confirmStatusReason').value.trim() })
+      });
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      toast(res.pending_approval ? 'Vorschlag gesendet — wartet auf Bestätigung.' : `Status auf „${statusLabel(newStatus)}“ geändert.`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+async function resolveStatusRequest(reqId, action) {
+  if (!requireSignedIn()) return;
+  try {
+    const res = await api(`/api/status-requests/${encodeURIComponent(reqId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ action })
+    });
+    applyBootstrap(res.state);
+    toast(action === 'APPROVE' ? 'Änderung bestätigt.' : 'Vorschlag abgelehnt.');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function confirmDeleteArtwork(artwork) {
+  if (!requireSignedIn()) return;
+  byId('confirmTitle').textContent = 'Beitrag endgültig löschen?';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:16px">
+      „${esc(artwork.title)}“ inklusive aller Kommentare und Bewertungen wird dauerhaft entfernt.
+    </p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="executeDeleteAwBtn">Löschen</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('executeDeleteAwBtn').addEventListener('click', async () => {
+    byId('confirmModal').classList.add('hidden');
+    try {
+      const res = await api(`/api/artworks/${encodeURIComponent(artwork.id)}`, { method: 'DELETE' });
+      closeSpotDrawer();
+      applyBootstrap(res.state);
+      toast('Beitrag gelöscht.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function confirmBlockUser(targetUserId) {
+  if (!requireSignedIn('Melde dich an, um Nutzer zu blockieren.')) return;
+  const u = getUser(targetUserId);
+  byId('confirmTitle').textContent = `@${u ? u.username : 'Nutzer'} blockieren?`;
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:16px">
+      Beiträge, Kommentare und Nachrichten zwischen dir und @${esc(u ? u.username : 'nutzer')} werden gegenseitig gesperrt.
+    </p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="executeBlockConfirmBtn">Blockieren</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('executeBlockConfirmBtn').addEventListener('click', async () => {
+    byId('confirmModal').classList.add('hidden');
+    await blockUser(targetUserId);
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function confirmDeleteConversation(convId, otherUsername) {
+  if (!requireSignedIn()) return;
+  byId('confirmTitle').textContent = `Chat mit @${otherUsername} löschen?`;
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:16px">Der Chat wird aus deiner Nachrichtenliste entfernt.</p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="executeDeleteChatBtn">Löschen</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('executeDeleteChatBtn').addEventListener('click', async () => {
+    byId('confirmModal').classList.add('hidden');
+    try {
+      const res = await api('/api/conversations/delete', {
+        method: 'POST',
+        body: JSON.stringify({ conversation_id: convId })
+      });
+      state.activeConversationId = null;
+      state.mobileThreadOpen = false;
+      state.dmInfoOpen = false;
+      applyBootstrap(res.state);
+      toast('Chat gelöscht.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function renderCommentThread(comment, allComments) {
+  const author = getUser(comment.user_id);
+  const replies = allComments.filter((c) => c.parent_comment_id === comment.id);
+  const isMe = comment.user_id === state.activeUserId;
+
+  if (isUserMuted(comment.user_id)) {
+    return `
+      <div class="muted-placeholder">
+        <span>Kommentar von @${esc(author ? author.username : 'nutzer')} ausgeblendet</span>
+        <button type="button" class="text-link" data-unmute-user="${esc(comment.user_id)}">Aufheben</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="comment-item">
+      <div class="comment-meta">
+        <button class="comment-author" data-open-profile="${esc(comment.user_id)}">
+          ${avatarHtml(author, 'sm')}
+          <span>@${esc(author ? author.username : 'nutzer')}</span>
+        </button>
+        <span class="subtle-meta">${formatDateDE(comment.created_at)}</span>
+      </div>
+      <p class="comment-body">${esc(comment.content)}</p>
+      <div class="comment-footer">
+        <button type="button" class="text-link" data-reply-to="${esc(comment.id)}">Antworten</button>
+        ${
+          !isMe
+            ? `<span class="comment-safety-actions">
+                <button type="button" class="comment-safety-btn" data-mute-user="${esc(comment.user_id)}">Stumm</button>
+                <button type="button" class="comment-safety-btn" data-block-user="${esc(comment.user_id)}">Blockieren</button>
+                <button type="button" class="comment-safety-btn" data-report-user="${esc(comment.user_id)}">Melden</button>
+              </span>`
+            : ''
+        }
+      </div>
+      ${replies
+        .map((r) => {
+          const rAuthor = getUser(r.user_id);
+          if (isUserMuted(r.user_id)) return `<div class="muted-placeholder" style="margin-left:18px;margin-top:8px">Antwort ausgeblendet</div>`;
+          return `
+          <div class="comment-item comment-reply">
+            <div class="comment-meta">
+              <button class="comment-author" data-open-profile="${esc(r.user_id)}">
+                ${avatarHtml(rAuthor, 'sm')}
+                <span>@${esc(rAuthor ? rAuthor.username : 'nutzer')}</span>
+              </button>
+              <span class="subtle-meta">${formatDateDE(r.created_at)}</span>
+            </div>
+            <p class="comment-body">${esc(r.content)}</p>
+          </div>
+        `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+async function rateArtwork(artworkId, score) {
+  if (!requireSignedIn('Melde dich an, um Bilder zu bewerten.')) return;
+  try {
+    const res = await api(`/api/artworks/${encodeURIComponent(artworkId)}/rate`, {
+      method: 'POST',
+      body: JSON.stringify({ score })
+    });
+    applyBootstrap(res.state);
+  } catch (err) { toast(err.message, true); }
+}
+
+// ==================== SAFETY API CALLS ====================
+async function blockUser(targetUserId) {
+  if (!requireSignedIn('Melde dich an, um Nutzer zu blockieren.')) return;
+  const u = getUser(targetUserId);
+  try {
+    const res = await api('/api/safety/block', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) });
+    applyBootstrap(res.state);
+    toast(`@${u ? u.username : 'Nutzer'} blockiert.`);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function unblockUser(targetUserId) {
+  if (!requireSignedIn()) return;
+  const u = getUser(targetUserId);
+  try {
+    const res = await api('/api/safety/unblock', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) });
+    applyBootstrap(res.state);
+    toast(`@${u ? u.username : 'Nutzer'} nicht mehr blockiert.`);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function muteUser(targetUserId) {
+  if (!requireSignedIn('Melde dich an, um Nutzer stummzuschalten.')) return;
+  const u = getUser(targetUserId);
+  try {
+    const res = await api('/api/safety/mute', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) });
+    applyBootstrap(res.state);
+    toast(`@${u ? u.username : 'Nutzer'} stummgeschaltet.`);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function unmuteUser(targetUserId) {
+  if (!requireSignedIn()) return;
+  const u = getUser(targetUserId);
+  try {
+    const res = await api('/api/safety/unmute', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) });
+    applyBootstrap(res.state);
+    toast(`Stummschaltung für @${u ? u.username : 'Nutzer'} aufgehoben.`);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function toggleChatMute(convId, muted) {
+  if (!requireSignedIn()) return;
+  try {
+    const res = await api('/api/conversations/mute', { method: 'POST', body: JSON.stringify({ conversation_id: convId, muted }) });
+    applyBootstrap(res.state);
+    toast(muted ? 'Chat stummgeschaltet.' : 'Chat-Benachrichtigungen aktiviert.');
+  } catch (err) { toast(err.message, true); }
+}
+
+async function toggleDmPrivacy(allowDms) {
+  if (!requireSignedIn()) return;
+  try {
+    const res = await api('/api/users/me', { method: 'PATCH', body: JSON.stringify({ allow_dms: allowDms }) });
+    applyBootstrap(res.state);
+    toast(allowDms === 'NONE' ? 'Direktnachrichten deaktiviert.' : 'Direktnachrichten aktiviert.');
+  } catch (err) { toast(err.message, true); }
+}
+
+// ==================== VIEW 2: EXPLORE ====================
+function jumpToExploreFilter(partial) {
+  state.exploreFilters = { query: '', style: 'ALL', surface: 'ALL', status: 'ALL', minRating: 0, artistId: null, tag: null, sort: 'newest', ...partial };
+  switchView('explore');
+  renderExplore();
+}
+
+function renderExplore() {
+  const f = state.exploreFilters;
+  byId('exploreQueryInput').value = f.query;
+  byId('exploreMinRating').value = String(f.minRating);
+  byId('exploreSort').value = f.sort;
+
+  byId('exploreStylePills').innerHTML = ['ALL', ...state.facets.styles]
+    .map((s) => `<button class="btn-chip${f.style === s ? ' active' : ''}" data-ex-style="${esc(s)}">${s === 'ALL' ? 'Alle' : esc(s)}</button>`)
+    .join('');
+
+  byId('exploreSurfacePills').innerHTML = ['ALL', ...state.facets.surfaces]
+    .map((s) => `<button class="btn-chip${f.surface === s ? ' active' : ''}" data-ex-surface="${esc(s)}">${s === 'ALL' ? 'Alle' : esc(s)}</button>`)
+    .join('');
+
+  byId('exploreStatusPills').innerHTML = ['ALL', ...state.facets.statuses]
+    .map((s) => `<button class="btn-chip${f.status === s ? ' active' : ''}" data-ex-status="${esc(s)}">${s === 'ALL' ? 'Alle' : statusLabel(s)}</button>`)
+    .join('');
+
+  document.querySelectorAll('[data-ex-style]').forEach((b) => b.addEventListener('click', () => { state.exploreFilters.style = b.dataset.exStyle; renderExplore(); }));
+  document.querySelectorAll('[data-ex-surface]').forEach((b) => b.addEventListener('click', () => { state.exploreFilters.surface = b.dataset.exSurface; renderExplore(); }));
+  document.querySelectorAll('[data-ex-status]').forEach((b) => b.addEventListener('click', () => { state.exploreFilters.status = b.dataset.exStatus; renderExplore(); }));
+
+  const activeChips = [];
+  if (f.artistId) {
+    const ar = getArtist(f.artistId);
+    activeChips.push(`<button class="btn-chip active" id="clearArtistFilter">${esc(ar ? ar.name : f.artistId)} ✕</button>`);
+  }
+  if (f.tag) activeChips.push(`<button class="btn-chip active" id="clearTagFilter">#${esc(f.tag)} ✕</button>`);
+  byId('exploreActiveTags').innerHTML = activeChips.join('');
+  byId('clearArtistFilter')?.addEventListener('click', () => { state.exploreFilters.artistId = null; renderExplore(); });
+  byId('clearTagFilter')?.addEventListener('click', () => { state.exploreFilters.tag = null; renderExplore(); });
+
+  const q = f.query.trim().toLowerCase();
+  let list = state.artworks.filter((aw) => {
+    if (isArtworkHiddenBySafety(aw)) return false;
+    if (f.style !== 'ALL' && aw.style !== f.style) return false;
+    if (f.surface !== 'ALL' && aw.surface !== f.surface) return false;
+    if (f.status !== 'ALL' && aw.status !== f.status) return false;
+    if (f.minRating > 0 && aw.rating_avg < f.minRating) return false;
+    if (f.artistId && aw.artist_id !== f.artistId) return false;
+    if (f.tag && !(aw.tags || []).includes(f.tag)) return false;
+    if (q) {
+      const spot = getSpot(aw.spot_id);
+      const line = getTransitLine(aw.transit_line_id);
+      const artist = getArtist(aw.artist_id);
+      const hay = [
+        aw.title, aw.description, aw.style, aw.surface, ...(aw.tags || []),
+        spot ? `${spot.address_label} ${spot.district} ${spot.city || ''}` : '',
+        line ? `${line.city || ''} ${line.code} ${line.name} ${(line.stations || []).join(' ')}` : '',
+        artist ? `${artist.name} ${artist.crew || ''}` : ''
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (f.sort === 'newest') list.sort((a, b) => b.captured_at.localeCompare(a.captured_at));
+  else if (f.sort === 'rating') list.sort((a, b) => b.rating_avg - a.rating_avg || b.rating_count - a.rating_count);
+  else if (f.sort === 'history') {
+    const countOf = (aw) => (aw.spot_id ? getSpotArtworks(aw.spot_id).length : getTransitLineArtworks(aw.transit_line_id).length);
+    list.sort((a, b) => countOf(b) - countOf(a));
+  }
+
+  byId('exploreSubtitle').textContent = `${list.length} ${list.length === 1 ? 'Eintrag' : 'Einträge'}`;
+  const grid = byId('exploreGrid');
+  if (list.length === 0) {
+    if (state.artworks.length === 0) {
+      grid.innerHTML = `
+        <div class="guest-empty-card" style="grid-column:1 / -1">
+          <h2>Noch keine Beiträge im Archiv</h2>
+          <p>Lade das erste Foto einer Wand oder eines Zugs hoch — alle EXIF- & GPS-Daten werden automatisch entfernt.</p>
+          <div class="guest-empty-actions">
+            <button type="button" class="btn btn-primary" id="emptyExploreUploadBtn">Ersten Beitrag erstellen</button>
+          </div>
+        </div>
+      `;
+      byId('emptyExploreUploadBtn')?.addEventListener('click', () => openUploadModal());
+    } else {
+      grid.innerHTML = `<div class="muted" style="padding:36px 0">Keine Ergebnisse für diese Filter.</div>`;
+    }
+    return;
+  }
+
+  grid.innerHTML = list.map((aw) => renderArtworkCard(aw)).join('');
+  wireCardGridActions(grid, list);
+}
+
+function wireCardGridActions(container, list) {
+  container.querySelectorAll('[data-open-artwork]').forEach((card) => card.addEventListener('click', () => openArtworkOnMap(card.dataset.openArtwork)));
+  container.querySelectorAll('[data-zoom-artwork]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = list.findIndex((a) => a.id === btn.dataset.zoomArtwork);
+      openLightbox(list, idx >= 0 ? idx : 0);
+    });
+  });
+  container.querySelectorAll('[data-save-card]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSaveListModal(btn.dataset.saveCard);
+    });
+  });
+}
+
+function renderArtworkCard(aw) {
+  const spot = aw.spot_id ? getSpot(aw.spot_id) : null;
+  const line = aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
+  const artist = getArtist(aw.artist_id);
+  const savedRec = getSavedRecord(aw.id);
+  const locationLabel = line
+    ? `${line.city ? line.city + ' · ' : ''}${line.code}`
+    : spot
+    ? `${spot.address_label.split(',')[0]}, ${spot.city || spot.district}`
+    : '';
+
+  return `
+    <article class="art-card" data-open-artwork="${esc(aw.id)}">
+      <div class="art-card-img-wrap">
+        <img src="${esc(aw.image_url)}" alt="${esc(aw.title)}" loading="lazy" />
+        <div class="art-card-overlay">
+          <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
+          ${line ? `<span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>` : ''}
+        </div>
+        <div class="card-action-btns">
+          <button type="button" class="card-icon-btn${savedRec ? ' saved' : ''}" data-save-card="${esc(aw.id)}" aria-label="Speichern">${savedRec ? SVG.bookmarkFilled : SVG.bookmark}</button>
+          <button type="button" class="card-icon-btn" data-zoom-artwork="${esc(aw.id)}" aria-label="Großansicht">${SVG.expand}</button>
+        </div>
+      </div>
+      <div class="art-card-body">
+        <div class="art-card-title">${esc(aw.title)}</div>
+        <div class="art-card-loc">${esc(locationLabel)}</div>
+        <div class="art-card-footer">
+          <span>${esc(artist ? artist.name : aw.style)}</span>
+          <span>★ ${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}</span>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+// ==================== VIEW 3: CHATS (DESKTOP + MOBILE 2-SCREEN + CHAT SETTINGS) ====================
+function getMyConversations() {
+  return state.conversations
+    .filter((c) => c.participant_ids.includes(state.activeUserId))
+    .map((conv) => {
+      const msgs = state.messages
+        .filter((m) => m.conversation_id === conv.id)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+      const otherId = conv.participant_ids.find((id) => id !== state.activeUserId) || state.activeUserId;
+      const otherUser = getUser(otherId);
+      const blocked = isUserBlocked(otherId);
+      const userMuted = isUserMuted(otherId);
+      const chatMuted = isConversationMuted(conv.id);
+      const unread = chatMuted || userMuted || blocked ? 0 : msgs.filter((m) => m.sender_id !== state.activeUserId && !m.read_at).length;
+      return { conv, msgs, lastMsg: msgs[msgs.length - 1] || null, otherUser, unread, blocked, userMuted, chatMuted };
+    })
+    .sort((a, b) => (b.lastMsg ? b.lastMsg.created_at : b.conv.created_at).localeCompare(a.lastMsg ? a.lastMsg.created_at : a.conv.created_at));
+}
+
+function renderMessages() {
+  if (!isSignedIn()) {
+    byId('unreadBadge').classList.add('hidden');
+    byId('mobileUnreadBadge').classList.add('hidden');
+    byId('dmLayout').classList.remove('mobile-thread-open');
+    byId('dmConversationList').innerHTML = `<div class="muted" style="padding:18px">Melde dich an, um Nachrichten zu schreiben.</div>`;
+    byId('dmThreadPanel').innerHTML = `
+      <div class="guest-empty-card">
+        <h2>Private Nachrichten</h2>
+        <p>Tausche dich anonym unter deinem Pseudonym aus und teile Spots direkt im Chat.</p>
+        <div class="guest-empty-actions">
+          <button type="button" class="btn btn-primary" id="dmGuestRegisterBtn">Konto erstellen</button>
+          <button type="button" class="btn btn-ghost" id="dmGuestLoginBtn">Anmelden</button>
+        </div>
+      </div>
+    `;
+    byId('dmGuestRegisterBtn')?.addEventListener('click', () => openAuthModal('register'));
+    byId('dmGuestLoginBtn')?.addEventListener('click', () => openAuthModal('login'));
+    return;
+  }
+
+  const convs = getMyConversations();
+  const totalUnread = convs.reduce((sum, c) => sum + c.unread, 0);
+  byId('unreadBadge').textContent = String(totalUnread);
+  byId('unreadBadge').classList.toggle('hidden', totalUnread === 0);
+  byId('mobileUnreadBadge').textContent = String(totalUnread);
+  byId('mobileUnreadBadge').classList.toggle('hidden', totalUnread === 0);
+
+  if (!state.activeConversationId && convs.length > 0) {
+    state.activeConversationId = convs[0].conv.id;
+  }
+
+  byId('dmLayout').classList.toggle('mobile-thread-open', Boolean(state.mobileThreadOpen && state.activeConversationId));
+
+  const listEl = byId('dmConversationList');
+  if (convs.length === 0) {
+    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats.</div>`;
+  } else {
+    listEl.innerHTML = convs
+      .map(({ conv, lastMsg, otherUser, unread, blocked, chatMuted }) => {
+        const preview = blocked
+          ? 'Blockiert'
+          : lastMsg
+          ? lastMsg.shared_artwork_id
+            ? `Beitrag geteilt${lastMsg.body ? ' · ' + lastMsg.body : ''}`
+            : lastMsg.body
+          : 'Neuer Chat';
+        return `
+          <button class="dm-conv-item${state.activeConversationId === conv.id ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
+            ${avatarHtml(otherUser)}
+            <div class="dm-conv-info">
+              <div class="dm-conv-top">
+                <span class="dm-conv-name">@${esc(otherUser ? otherUser.username : 'chat')}${chatMuted ? ' · Stumm' : ''}</span>
+                ${unread > 0 ? `<span class="nav-badge">${unread}</span>` : `<span class="subtle-meta">${lastMsg ? formatTimeShort(lastMsg.created_at) : ''}</span>`}
+              </div>
+              <div class="dm-conv-preview">${esc(preview)}</div>
+            </div>
+          </button>
+        `;
+      })
+      .join('');
+    listEl.querySelectorAll('[data-open-conv]').forEach((btn) => btn.addEventListener('click', () => selectConversation(btn.dataset.openConv)));
+  }
+
+  renderActiveThread(convs);
+}
+
+async function selectConversation(convId) {
+  state.activeConversationId = convId;
+  state.mobileThreadOpen = true;
+  state.dmInfoOpen = false;
+  renderMessages();
+  const hasUnread = state.messages.some((m) => m.conversation_id === convId && m.sender_id !== state.activeUserId && !m.read_at);
+  if (hasUnread) {
+    try {
+      const res = await api('/api/conversations/read', { method: 'POST', body: JSON.stringify({ conversation_id: convId }) });
+      applyBootstrap(res.state);
+    } catch (_) {}
+  }
+}
+
+function renderActiveThread(convs) {
+  const panel = byId('dmThreadPanel');
+  const current = convs.find((c) => c.conv.id === state.activeConversationId);
+  if (!current) {
+    panel.innerHTML = `<div class="dm-empty">Wähle einen Chat aus oder teile einen Beitrag von der Karte.</div>`;
+    return;
+  }
+
+  const { conv, msgs, otherUser, blocked, chatMuted } = current;
+  const blockedByMe = isUserBlockedByMe(otherUser.id);
+  const sharedArtworksInChat = msgs.map((m) => (m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null)).filter(Boolean);
+
+  panel.innerHTML = `
+    <div class="dm-thread-header">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <button class="icon-close mobile-only-btn" id="dmMobileBackBtn" aria-label="Zurück">${SVG.back}</button>
+        ${avatarHtml(otherUser)}
+        <div style="min-width:0">
+          <div style="font-weight:600;font-size:14px">@${esc(otherUser.username)}</div>
+          <div class="subtle-meta">${blocked ? 'Blockiert' : chatMuted ? 'Stummgeschaltet' : `${sharedArtworksInChat.length} geteilte Beiträge`}</div>
+        </div>
+      </div>
+      <div class="safety-actions-bar">
+        <button class="btn btn-sm ${state.dmInfoOpen ? 'btn-primary' : 'btn-ghost'}" id="toggleDmInfoBtn">
+          ${SVG.info}<span>Infos</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="dm-thread-body-split">
+      <div class="dm-thread-main">
+        <div class="dm-messages" id="dmMessagesScroll">
+          ${msgs
+            .map((m) => {
+              const mine = m.sender_id === state.activeUserId;
+              const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
+              const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
+              const sharedLine = sharedAw && sharedAw.transit_line_id ? getTransitLine(sharedAw.transit_line_id) : null;
+              const locText = sharedLine ? `${sharedLine.city ? sharedLine.city + ' · ' : ''}${sharedLine.code}` : sharedSpot ? sharedSpot.address_label.split(',')[0] : '';
+              return `
+                <div class="msg-bubble${mine ? ' mine' : ''}">
+                  ${m.body ? `<div>${esc(m.body)}</div>` : ''}
+                  ${
+                    sharedAw
+                      ? `
+                    <button class="shared-artwork-card" data-jump-shared="${esc(sharedAw.id)}">
+                      <img src="${esc(sharedAw.thumbnail_url)}" alt="${esc(sharedAw.title)}" />
+                      <div class="shared-aw-info">
+                        <div class="shared-aw-title">${esc(sharedAw.title)}</div>
+                        <div class="shared-aw-sub">${esc(locText)} · ${statusLabel(sharedAw.status)}</div>
+                      </div>
+                    </button>
+                  `
+                      : ''
+                  }
+                  <div class="msg-meta">
+                    <span>${formatTimeShort(m.created_at)}</span>
+                    ${mine ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+
+        ${
+          blocked
+            ? `<div class="dm-composer" style="justify-content:center;color:var(--red)">Nachrichten sind durch Blockierung gesperrt.</div>`
+            : otherUser.allow_dms === 'NONE'
+            ? `<div class="dm-composer" style="justify-content:center;color:var(--text-muted)">@${esc(otherUser.username)} empfängt aktuell keine Nachrichten.</div>`
+            : `
+          <form class="dm-composer" id="dmComposerForm">
+            <input type="text" id="dmMessageInput" class="input-dark" placeholder="Nachricht schreiben…" autocomplete="off" />
+            <button type="submit" class="btn btn-primary">Senden</button>
+          </form>
+        `
+        }
+      </div>
+
+      ${
+        state.dmInfoOpen
+          ? `
+        <aside class="dm-info-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <h3 style="font-size:15px">Chat-Einstellungen</h3>
+            <button class="icon-close" id="closeDmInfoBtn" aria-label="Schließen">✕</button>
+          </div>
+
+          <div class="dm-info-section">
+            <div class="dm-setting-row">
+              <span>${chatMuted ? 'Chat stummgeschaltet' : 'Benachrichtigungen'}</span>
+              <button class="btn btn-sm btn-ghost" id="dmToggleChatMuteBtn">${chatMuted ? 'Aktivieren' : 'Stummschalten'}</button>
+            </div>
+          </div>
+
+          <div class="dm-info-section">
+            <div class="facet-label">Geteilte Beiträge (${sharedArtworksInChat.length})</div>
+            ${
+              sharedArtworksInChat.length === 0
+                ? `<div class="muted">Noch keine Beiträge geteilt.</div>`
+                : `<div class="dm-media-grid">
+                    ${sharedArtworksInChat
+                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
+                      .join('')}
+                  </div>`
+            }
+          </div>
+
+          <div class="dm-info-section">
+            <div class="option-menu-list">
+              <button class="option-menu-btn" id="dmInfoProfileBtn"><span>Profil @${esc(otherUser.username)}</span><span>→</span></button>
+              <button class="option-menu-btn" id="dmInfoReportBtn"><span>Nutzer melden</span><span>→</span></button>
+              <button class="option-menu-btn danger" id="dmInfoBlockBtn"><span>${blockedByMe ? 'Blockierung aufheben' : 'Nutzer blockieren'}</span></button>
+              <button class="option-menu-btn danger" id="dmInfoDeleteChatBtn"><span>Chat löschen</span></button>
+            </div>
+          </div>
+        </aside>
+      `
+          : ''
+      }
+    </div>
+  `;
+
+  const scrollBox = byId('dmMessagesScroll');
+  scrollBox.scrollTop = scrollBox.scrollHeight;
+
+  byId('dmMobileBackBtn')?.addEventListener('click', () => {
+    state.mobileThreadOpen = false;
+    state.dmInfoOpen = false;
+    renderMessages();
+  });
+  byId('toggleDmInfoBtn').addEventListener('click', () => { state.dmInfoOpen = !state.dmInfoOpen; renderMessages(); });
+  byId('closeDmInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = false; renderMessages(); });
+  panel.querySelectorAll('[data-jump-shared]').forEach((btn) => btn.addEventListener('click', () => openArtworkOnMap(btn.dataset.jumpShared)));
+
+  byId('dmToggleChatMuteBtn')?.addEventListener('click', () => toggleChatMute(conv.id, !chatMuted));
+  byId('dmInfoProfileBtn')?.addEventListener('click', () => openUserProfile(otherUser.id));
+  byId('dmInfoReportBtn')?.addEventListener('click', () => openReportModal({ type: 'USER', userId: otherUser.id }));
+  byId('dmInfoBlockBtn')?.addEventListener('click', () => (blockedByMe ? unblockUser(otherUser.id) : confirmBlockUser(otherUser.id)));
+  byId('dmInfoDeleteChatBtn')?.addEventListener('click', () => confirmDeleteConversation(conv.id, otherUser.username));
+  panel.querySelectorAll('[data-chat-media-idx]').forEach((tile) => tile.addEventListener('click', () => openLightbox(sharedArtworksInChat, Number(tile.dataset.chatMediaIdx))));
+
+  byId('dmComposerForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = byId('dmMessageInput');
+    const body = input.value.trim();
+    if (!body) return;
+    input.value = '';
+    try {
+      const res = await api('/api/messages', { method: 'POST', body: JSON.stringify({ conversation_id: conv.id, body }) });
+      applyBootstrap(res.state);
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
+// ==================== VIEW 4: PROFILE ====================
+function openUserProfile(userId) {
+  state.profileUserId = userId;
+  const ownCount = state.artworks.filter((aw) => isOwnArtwork(aw, userId)).length;
+  state.profileTab = ownCount > 0 ? 'own' : 'found';
+  switchView('profile');
+  renderProfile();
+}
+
+function openForeignProfileOptionsModal(user) {
+  const blockedByMe = isUserBlockedByMe(user.id);
+  const muted = isUserMuted(user.id);
+  byId('profileOptionsTitle').textContent = `@${user.username}`;
+  const body = byId('profileOptionsBody');
+  body.innerHTML = `
+    <div class="option-menu-list">
+      <button class="option-menu-btn" id="optCopyProfileLinkBtn">
+        <div>Profil-Link kopieren<span class="option-menu-sub">Link zum Profil in die Zwischenablage kopieren</span></div>
+      </button>
+      <button class="option-menu-btn" id="optShareProfileDmBtn">
+        <div>Profil im Chat teilen<span class="option-menu-sub">@${esc(user.username)} an einen Kontakt senden</span></div>
+      </button>
+      <button class="option-menu-btn" id="optMuteProfileBtn">
+        <div>${muted ? 'Stummschaltung aufheben' : 'Nutzer stummschalten'}<span class="option-menu-sub">${muted ? 'Beiträge wieder einblenden' : 'Beiträge & Kommentare ausblenden'}</span></div>
+      </button>
+      <button class="option-menu-btn danger" id="optBlockProfileBtn">
+        <div>${blockedByMe ? 'Blockierung aufheben' : 'Nutzer blockieren'}<span class="option-menu-sub">Sperrt Nachrichten und Kommentare gegenseitig</span></div>
+      </button>
+      <button class="option-menu-btn danger" id="optReportProfileBtn">
+        <div>Nutzer melden<span class="option-menu-sub">Bei Belästigung, Bedrohung oder Regelverstößen</span></div>
+      </button>
+    </div>
+  `;
+
+  byId('optCopyProfileLinkBtn').addEventListener('click', async () => {
+    const url = `${window.location.origin}/?profile=${encodeURIComponent(user.username)}`;
+    try { await navigator.clipboard.writeText(url); } catch (_) {}
+    byId('profileOptionsModal').classList.add('hidden');
+    toast('Profil-Link kopiert.');
+  });
+
+  byId('optShareProfileDmBtn').addEventListener('click', () => {
+    byId('profileOptionsModal').classList.add('hidden');
+    if (!requireSignedIn('Melde dich an, um Profile im Chat zu teilen.')) return;
+    const recipient = state.users.find((u) => u.id !== state.activeUserId && u.id !== user.id && !isUserBlocked(u.id));
+    if (!recipient) return toast('Kein Chat-Empfänger verfügbar.', true);
+    api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({ recipient_id: recipient.id, body: `Profil-Empfehlung: @${user.username}` })
+    }).then((res) => {
+      state.activeConversationId = res.conversation_id;
+      state.mobileThreadOpen = true;
+      applyBootstrap(res.state);
+      switchView('messages');
+      toast('Profil im Chat geteilt.');
+    }).catch((err) => toast(err.message, true));
+  });
+
+  byId('optMuteProfileBtn').addEventListener('click', () => {
+    byId('profileOptionsModal').classList.add('hidden');
+    muted ? unmuteUser(user.id) : muteUser(user.id);
+  });
+
+  byId('optBlockProfileBtn').addEventListener('click', () => {
+    byId('profileOptionsModal').classList.add('hidden');
+    blockedByMe ? unblockUser(user.id) : confirmBlockUser(user.id);
+  });
+
+  byId('optReportProfileBtn').addEventListener('click', () => {
+    byId('profileOptionsModal').classList.add('hidden');
+    openReportModal({ type: 'USER', userId: user.id });
+  });
+
+  byId('profileOptionsModal').classList.remove('hidden');
+}
+
+function renderProfile() {
+  const container = byId('profileContainer');
+  const user = state.profileUserId ? getUser(state.profileUserId) : state.currentUser;
+  if (!user) {
+    container.innerHTML = `
+      <div class="guest-empty-card">
+        <h2>Dein anonymes Profil</h2>
+        <p>Erstelle ein Konto mit Pseudonym und Passwort — ganz ohne E-Mail-Adresse. Speichere Spots in Listen, lade Fotos hoch und verwalte deine Privatsphäre.</p>
+        <div class="guest-empty-actions">
+          <button type="button" class="btn btn-primary" id="profGuestRegisterBtn">Konto erstellen</button>
+          <button type="button" class="btn btn-ghost" id="profGuestLoginBtn">Anmelden</button>
+        </div>
+        <button type="button" class="text-link" id="profGuestLegalBtn" style="margin-top:8px">Datenschutz, Regeln & Impressum</button>
+      </div>
+    `;
+    byId('profGuestRegisterBtn')?.addEventListener('click', () => openAuthModal('register'));
+    byId('profGuestLoginBtn')?.addEventListener('click', () => openAuthModal('login'));
+    byId('profGuestLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
+    return;
+  }
+
+  const isMe = Boolean(state.activeUserId && user.id === state.activeUserId);
+  const blockedByMe = isUserBlockedByMe(user.id);
+  const blockedAny = isUserBlocked(user.id);
+  const muted = isUserMuted(user.id);
+  const myPendingApprovals = isMe ? getMyPendingApprovals() : [];
+
+  const linkedArtist = state.artists.find((a) => a.linked_user_id === user.id);
+  const allUploads = state.artworks.filter((a) => a.uploader_id === user.id && (isMe || !a.anonymous_upload));
+  const ownArt = allUploads.filter((a) => isOwnArtwork(a, user.id));
+  const foundArt = allUploads.filter((a) => !isOwnArtwork(a, user.id));
+  const uniqueLocations = new Set(allUploads.map((a) => a.spot_id || a.transit_line_id)).size;
+
+  const savedItems = isMe
+    ? state.savedArtworks
+        .map((s) => ({ ...s, artwork: getArtwork(s.artwork_id) }))
+        .filter((x) => x.artwork && !isArtworkHiddenBySafety(x.artwork))
+    : [];
+  const savedListNames = [...new Set(savedItems.map((s) => s.list_name))];
+  const filteredSavedArtworks = savedItems
+    .filter((s) => state.savedListFilter === 'ALL' || s.list_name === state.savedListFilter)
+    .map((s) => s.artwork);
+
+  const visibleArtList =
+    state.profileTab === 'own' ? ownArt : state.profileTab === 'saved' ? filteredSavedArtworks : foundArt;
+
+  container.innerHTML = `
+    ${
+      !isMe && blockedAny
+        ? `<div class="safety-banner">
+            <span>@${esc(user.username)} ist blockiert.</span>
+            ${blockedByMe ? `<button class="btn btn-sm btn-ghost" id="bannerUnblockBtn">Aufheben</button>` : ''}
+          </div>`
+        : ''
+    }
+    ${
+      !isMe && muted && !blockedAny
+        ? `<div class="safety-banner muted-banner">
+            <span>@${esc(user.username)} ist stummgeschaltet.</span>
+            <button class="btn btn-sm btn-ghost" id="bannerUnmuteBtn">Aufheben</button>
+          </div>`
+        : ''
+    }
+
+    <div class="profile-hero">
+      <div class="profile-identity">
+        ${avatarHtml(user, 'lg')}
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h1 style="font-size:21px">@${esc(user.username)}</h1>
+            ${linkedArtist ? `<span class="pill-tag" style="cursor:default">${esc(linkedArtist.name)}</span>` : ''}
+          </div>
+          <p class="muted" style="margin-top:4px;max-width:520px">${esc(user.bio)}</p>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:12px">
+        <div class="profile-stats">
+          <div class="stat-block"><div class="stat-val">${ownArt.length}</div><div class="stat-label">Eigene</div></div>
+          <div class="stat-block"><div class="stat-val">${foundArt.length}</div><div class="stat-label">Gefunden</div></div>
+          <div class="stat-block"><div class="stat-val">${isMe ? savedItems.length : uniqueLocations}</div><div class="stat-label">${isMe ? 'Gespeichert' : 'Orte'}</div></div>
+        </div>
+
+        <div class="safety-actions-bar">
+          ${
+            isMe
+              ? `<button class="btn btn-primary btn-sm" id="profileUploadBtn">Beitrag erstellen</button>`
+              : `
+                ${!blockedAny && user.allow_dms !== 'NONE' ? `<button class="btn btn-primary btn-sm" id="messageProfileUserBtn">Nachricht</button>` : ''}
+                <button class="btn btn-ghost btn-sm" id="openForeignOptionsBtn" aria-label="Optionen">${SVG.more}<span>Optionen</span></button>
+              `
+          }
+        </div>
+      </div>
+    </div>
+
+    ${
+      !isMe && blockedAny
+        ? `<div class="muted" style="padding:36px 0;text-align:center">Inhalte dieses Profils sind ausgeblendet.</div>`
+        : `
+      <div class="profile-tabs">
+        <button class="btn-chip${state.profileTab === 'own' ? ' active' : ''}" data-prof-tab="own">Eigene Kunst (${ownArt.length})</button>
+        <button class="btn-chip${state.profileTab === 'found' ? ' active' : ''}" data-prof-tab="found">Gefunden (${foundArt.length})</button>
+        ${
+          isMe
+            ? `
+          <button class="btn-chip${state.profileTab === 'saved' ? ' active' : ''}" data-prof-tab="saved">Gespeichert (${savedItems.length})</button>
+          <button class="btn-chip${state.profileTab === 'safety' ? ' active' : ''}" data-prof-tab="safety">
+            Einstellungen${myPendingApprovals.length > 0 ? ` (${myPendingApprovals.length})` : ''}
+          </button>
+        `
+            : ''
+        }
+      </div>
+
+      ${
+        state.profileTab === 'safety' && isMe
+          ? renderSafetySettingsHtml(user, myPendingApprovals)
+          : `
+        ${
+          state.profileTab === 'saved' && isMe
+            ? `<div class="saved-lists-bar">
+                <button class="btn-chip${state.savedListFilter === 'ALL' ? ' active' : ''}" data-saved-list="ALL">Alle (${savedItems.length})</button>
+                ${savedListNames
+                  .map((ln) => `<button class="btn-chip${state.savedListFilter === ln ? ' active' : ''}" data-saved-list="${esc(ln)}">${esc(ln)} (${savedItems.filter((s) => s.list_name === ln).length})</button>`)
+                  .join('')}
+              </div>`
+            : ''
+        }
+        <div class="artwork-grid" id="profileArtGrid">
+          ${
+            visibleArtList.length === 0
+              ? `<div class="muted" style="padding:28px 0">Noch keine Einträge vorhanden.</div>`
+              : visibleArtList.map((aw) => renderArtworkCard(aw)).join('')
+          }
+        </div>
+      `
+      }
+    `
+    }
+  `;
+
+  container.querySelectorAll('[data-prof-tab]').forEach((btn) => btn.addEventListener('click', () => { state.profileTab = btn.dataset.profTab; renderProfile(); }));
+  container.querySelectorAll('[data-saved-list]').forEach((btn) => btn.addEventListener('click', () => { state.savedListFilter = btn.dataset.savedList; renderProfile(); }));
+
+  const artGrid = byId('profileArtGrid');
+  if (artGrid) wireCardGridActions(artGrid, visibleArtList);
+
+  byId('messageProfileUserBtn')?.addEventListener('click', () => startOrOpenChatWith(user.id));
+  byId('profileUploadBtn')?.addEventListener('click', () => openUploadModal());
+  byId('openForeignOptionsBtn')?.addEventListener('click', () => openForeignProfileOptionsModal(user));
+  byId('bannerUnblockBtn')?.addEventListener('click', () => unblockUser(user.id));
+  byId('bannerUnmuteBtn')?.addEventListener('click', () => unmuteUser(user.id));
+
+  byId('dmPrivacySelect')?.addEventListener('change', (e) => toggleDmPrivacy(e.target.value));
+  container.querySelectorAll('[data-safety-unblock]').forEach((btn) => btn.addEventListener('click', () => unblockUser(btn.dataset.safetyUnblock)));
+  container.querySelectorAll('[data-safety-unmute]').forEach((btn) => btn.addEventListener('click', () => unmuteUser(btn.dataset.safetyUnmute)));
+  container.querySelectorAll('[data-resolve-req]').forEach((btn) => btn.addEventListener('click', () => resolveStatusRequest(btn.dataset.resolveReq, btn.dataset.resolveAct)));
+
+  // Profile Editor (Bio & Avatar Color)
+  container.querySelectorAll('[data-edit-avatar-color]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      container.querySelectorAll('[data-edit-avatar-color]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      byId('editAvatarColorInput').value = btn.dataset.editAvatarColor;
+    });
+  });
+
+  byId('editProfileForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/users/me', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          bio: byId('editBioInput').value.trim(),
+          avatar_color: byId('editAvatarColorInput').value
+        })
+      });
+      applyBootstrap(res.state);
+      toast('Profil gespeichert.');
+    } catch (err) { toast(err.message, true); }
+  });
+
+  byId('changePasswordForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const cur = byId('curPasswordInput').value;
+    const next = byId('newPasswordInput').value;
+    try {
+      const res = await api('/api/users/me', {
+        method: 'PATCH',
+        body: JSON.stringify({ current_password: cur, new_password: next })
+      });
+      byId('curPasswordInput').value = '';
+      byId('newPasswordInput').value = '';
+      applyBootstrap(res.state);
+      toast('Passwort aktualisiert.');
+    } catch (err) { toast(err.message, true); }
+  });
+
+  byId('settingsLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
+  byId('settingsLogoutBtn')?.addEventListener('click', () => logoutCurrentUser());
+  byId('settingsDeleteAccountBtn')?.addEventListener('click', () => confirmDeleteAccount());
+}
+
+function renderSafetySettingsHtml(user, myPendingApprovals) {
+  const blockedUsers = state.safety.blocked_ids.map(getUser).filter(Boolean);
+  const mutedUsers = state.safety.muted_ids.map(getUser).filter(Boolean);
+
+  return `
+    <div class="safety-grid">
+      <div class="safety-card">
+        <h3>Profil bearbeiten</h3>
+        <form id="editProfileForm" style="display:flex;flex-direction:column;gap:10px">
+          <div class="form-field">
+            <label class="mini-label">Kurz-Bio</label>
+            <input type="text" id="editBioInput" class="input-dark" value="${esc(user.bio)}" maxlength="240" placeholder="Über dich (anonym)…" />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Avatar-Farbe</label>
+            <div class="color-swatches">
+              ${AVATAR_SWATCHES.map(
+                (col) => `<button type="button" class="color-swatch${user.avatar_color === col ? ' active' : ''}" data-edit-avatar-color="${col}" style="background:${col}" aria-label="${col}"></button>`
+              ).join('')}
+            </div>
+            <input type="hidden" id="editAvatarColorInput" value="${esc(user.avatar_color)}" />
+          </div>
+          <div>
+            <button type="submit" class="btn btn-sm btn-primary">Änderungen speichern</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="safety-card">
+        <h3>Privatsphäre</h3>
+        <div class="form-field">
+          <label class="mini-label">Direktnachrichten</label>
+          <select id="dmPrivacySelect" class="input-dark">
+            <option value="ALL" ${user.allow_dms !== 'NONE' ? 'selected' : ''}>Alle außer blockierte Nutzer</option>
+            <option value="NONE" ${user.allow_dms === 'NONE' ? 'selected' : ''}>Keine Direktnachrichten empfangen</option>
+          </select>
+        </div>
+        <p class="subtle-meta">Dein Profil zeigt nur dein Pseudonym — niemals Klarnamen, E-Mail oder EXIF-Metadaten.</p>
+      </div>
+
+      <div class="safety-card">
+        <h3>Offene Freigaben (${myPendingApprovals.length})</h3>
+        ${
+          myPendingApprovals.length === 0
+            ? `<div class="muted">Keine offenen Änderungsvorschläge.</div>`
+            : myPendingApprovals
+                .map((sr) => {
+                  const aw = getArtwork(sr.artwork_id);
+                  const reqUser = getUser(sr.requester_id);
+                  return `
+                  <div class="approval-banner">
+                    <div>
+                      <strong>${esc(aw ? aw.title : sr.artwork_id)} → ${esc(statusLabel(sr.proposed_status))}</strong>
+                      <div class="muted" style="font-size:12px">@${esc(reqUser ? reqUser.username : 'nutzer')}: „${esc(sr.reason)}“</div>
+                    </div>
+                    <div class="approval-actions">
+                      <button class="btn btn-sm btn-primary" data-resolve-req="${esc(sr.id)}" data-resolve-act="APPROVE">Bestätigen</button>
+                      <button class="btn btn-sm btn-danger" data-resolve-req="${esc(sr.id)}" data-resolve-act="REJECT">Ablehnen</button>
+                    </div>
+                  </div>
+                `;
+                })
+                .join('')
+        }
+      </div>
+
+      <div class="safety-card">
+        <h3>Passwort ändern</h3>
+        <form id="changePasswordForm" style="display:flex;flex-direction:column;gap:10px">
+          <input type="password" id="curPasswordInput" class="input-dark" placeholder="Aktuelles Passwort" autocomplete="current-password" required />
+          <input type="password" id="newPasswordInput" class="input-dark" placeholder="Neues Passwort (mind. 8 Zeichen)" autocomplete="new-password" minlength="8" required />
+          <div>
+            <button type="submit" class="btn btn-sm btn-ghost">Passwort aktualisieren</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="safety-card">
+        <h3>Blockierte Nutzer (${blockedUsers.length})</h3>
+        ${
+          blockedUsers.length === 0
+            ? `<div class="muted">Niemand blockiert.</div>`
+            : blockedUsers.map((u) => `<div class="safety-list-item"><div style="display:flex;align-items:center;gap:8px">${avatarHtml(u, 'sm')} <span>@${esc(u.username)}</span></div><button class="btn btn-sm btn-ghost" data-safety-unblock="${esc(u.id)}">Aufheben</button></div>`).join('')
+        }
+      </div>
+
+      <div class="safety-card">
+        <h3>Stummgeschaltete Nutzer (${mutedUsers.length})</h3>
+        ${
+          mutedUsers.length === 0
+            ? `<div class="muted">Niemand stummgeschaltet.</div>`
+            : mutedUsers.map((u) => `<div class="safety-list-item"><div style="display:flex;align-items:center;gap:8px">${avatarHtml(u, 'sm')} <span>@${esc(u.username)}</span></div><button class="btn btn-sm btn-ghost" data-safety-unmute="${esc(u.id)}">Aufheben</button></div>`).join('')
+        }
+      </div>
+
+      <div class="safety-card danger-zone" style="grid-column:1 / -1">
+        <h3>Konto & Rechtliches</h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-ghost" id="settingsLegalBtn">Datenschutz, Regeln & Impressum</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="settingsLogoutBtn">Abmelden</button>
+          </div>
+          <button type="button" class="btn btn-sm btn-danger" id="settingsDeleteAccountBtn">Konto dauerhaft löschen</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function confirmDeleteAccount() {
+  if (!requireSignedIn()) return;
+  byId('confirmTitle').textContent = 'Konto dauerhaft löschen?';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:12px">
+      Dein Account (@${esc(state.currentUser.username)}), deine gespeicherten Listen, Chats und Sitzungen werden dauerhaft entfernt.
+    </p>
+    <form id="confirmDeleteAccountForm" style="display:flex;flex-direction:column;gap:12px">
+      <div>
+        <label class="mini-label">Passwort zur Bestätigung *</label>
+        <input type="password" id="deleteAccountPassword" class="input-dark" required autocomplete="current-password" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn btn-danger">Konto löschen</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('confirmDeleteAccountForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/users/me', {
+        method: 'DELETE',
+        body: JSON.stringify({ password: byId('deleteAccountPassword').value })
+      });
+      byId('confirmModal').classList.add('hidden');
+      state.profileUserId = null;
+      state.activeConversationId = null;
+      applyBootstrap(res.state);
+      switchView('map');
+      toast('Konto wurde gelöscht.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+async function startOrOpenChatWith(recipientId) {
+  if (!requireSignedIn('Melde dich an, um Direktnachrichten zu senden.')) return;
+  let existing = state.conversations.find((c) => c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(recipientId));
+  if (existing) {
+    state.activeConversationId = existing.id;
+    state.mobileThreadOpen = true;
+    switchView('messages');
+    selectConversation(existing.id);
+    return;
+  }
+  try {
+    const res = await api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({ recipient_id: recipientId, body: 'Hey!' })
+    });
+    state.activeConversationId = res.conversation_id;
+    state.mobileThreadOpen = true;
+    applyBootstrap(res.state);
+    switchView('messages');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ==================== GLOBAL SEARCH ====================
+let searchTimer = null;
+function handleGlobalSearchInput(value) {
+  clearTimeout(searchTimer);
+  const dropdown = byId('searchDropdown');
+  if (!value.trim()) {
+    dropdown.classList.add('hidden');
+    return;
+  }
+  searchTimer = setTimeout(async () => {
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(value.trim())}`);
+      const q = value.trim().toLowerCase();
+      const osmMatches = Array.from(state.osmTransitLines.values())
+        .filter((l) => l.code.toLowerCase().includes(q) || l.name.toLowerCase().includes(q) || (l.operator || '').toLowerCase().includes(q))
+        .map((l) => ({ ...l, artwork_count: getTransitLineArtworks(l.id).length }))
+        .slice(0, 4);
+      const mergedLines = [...(data.lines || []), ...osmMatches.filter((o) => !(data.lines || []).some((d) => d.id === o.id))];
+      renderSearchDropdown({ ...data, lines: mergedLines.slice(0, 6) });
+    } catch (_) {}
+  }, 110);
+}
+
+function renderSearchDropdown(data) {
+  const dropdown = byId('searchDropdown');
+  const hasAny = data.users.length || (data.lines && data.lines.length) || (data.stores && data.stores.length) || data.categories.length || data.artworks.length;
+  if (!hasAny) {
+    dropdown.innerHTML = `<div class="search-empty">Keine Treffer für „${esc(data.query)}“.</div>`;
+    dropdown.classList.remove('hidden');
+    return;
+  }
+
+  let html = '';
+
+  if (data.stores && data.stores.length) {
+    html += `<div class="search-section-title"><span>Graffiti-Shops</span><span>${data.stores.length}</span></div>`;
+    html += data.stores
+      .map(
+        (st) => `
+      <button class="search-item" data-s-store="${esc(st.id)}">
+        <span class="transit-code-badge" style="background:var(--store)">Shop</span>
+        <div class="search-item-main">
+          <div class="search-item-title">${esc(st.name)}</div>
+          <div class="search-item-sub">${esc(st.address)}</div>
+        </div>
+      </button>
+    `
+      )
+      .join('');
+  }
+
+  if (data.lines && data.lines.length) {
+    html += `<div class="search-section-title"><span>S- & U-Bahn-Linien</span><span>${data.lines.length}</span></div>`;
+    html += data.lines
+      .map(
+        (l) => `
+      <button class="search-item" data-s-line="${esc(l.id)}">
+        <span class="transit-code-badge" style="background:${esc(l.color)}">${esc(l.code)}</span>
+        <div class="search-item-main">
+          <div class="search-item-title">${esc(l.name)}</div>
+          <div class="search-item-sub">${esc(l.city || l.operator)} · ${l.artwork_count} Bilder</div>
+        </div>
+      </button>
+    `
+      )
+      .join('');
+  }
+
+  if (data.users.length) {
+    html += `<div class="search-section-title"><span>Profile</span><span>${data.users.length}</span></div>`;
+    html += data.users
+      .map(
+        (u) => `
+      <button class="search-item" data-s-user="${esc(u.id)}">
+        ${avatarHtml(u, 'sm')}
+        <div class="search-item-main">
+          <div class="search-item-title">@${esc(u.username)}</div>
+          <div class="search-item-sub">${esc(u.bio)}</div>
+        </div>
+      </button>
+    `
+      )
+      .join('');
+  }
+
+  if (data.categories.length) {
+    html += `<div class="search-section-title"><span>Kategorien & Künstler</span><span>${data.categories.length}</span></div>`;
+    html += data.categories
+      .map(
+        (c) => `
+      <button class="search-item" data-s-cat-type="${esc(c.type)}" data-s-cat-id="${esc(c.id)}">
+        <div class="search-item-main">
+          <div class="search-item-title">${esc(c.label)}</div>
+          <div class="search-item-sub">${esc(c.sublabel)} · ${c.count}</div>
+        </div>
+      </button>
+    `
+      )
+      .join('');
+  }
+
+  if (data.artworks.length) {
+    html += `<div class="search-section-title"><span>Bilder</span><span>${data.artworks.length}</span></div>`;
+    html += data.artworks
+      .map((aw) => {
+        const spot = aw.spot_id ? getSpot(aw.spot_id) : null;
+        const line = aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
+        const loc = line ? `${line.city ? line.city + ' ' : ''}${line.code}` : spot ? spot.address_label.split(',')[0] : '';
+        return `
+          <button class="search-item" data-s-artwork="${esc(aw.id)}">
+            <img class="search-thumb" src="${esc(aw.thumbnail_url)}" alt="" />
+            <div class="search-item-main">
+              <div class="search-item-title">${esc(aw.title)}</div>
+              <div class="search-item-sub">${esc(aw.style)} · ${esc(loc)}</div>
+            </div>
+          </button>
+        `;
+      })
+      .join('');
+  }
+
+  dropdown.innerHTML = html;
+  dropdown.classList.remove('hidden');
+
+  dropdown.querySelectorAll('[data-s-store]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openStoreDrawer(btn.dataset.sStore); }));
+  dropdown.querySelectorAll('[data-s-line]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openTransitLineDrawer(btn.dataset.sLine); }));
+  dropdown.querySelectorAll('[data-s-user]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openUserProfile(btn.dataset.sUser); }));
+  dropdown.querySelectorAll('[data-s-cat-type]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      dropdown.classList.add('hidden');
+      const { sCatType: type, sCatId: id } = btn.dataset;
+      if (type === 'STYLE') jumpToExploreFilter({ style: id });
+      else if (type === 'SURFACE') jumpToExploreFilter({ surface: id });
+      else if (type === 'ARTIST') jumpToExploreFilter({ artistId: id });
+      else if (type === 'TAG') jumpToExploreFilter({ tag: id });
+    })
+  );
+  dropdown.querySelectorAll('[data-s-artwork]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openArtworkOnMap(btn.dataset.sArtwork); }));
+}
+
+// ==================== UPLOAD MODAL + MINI-MAP ====================
+function openUploadModal(opts = {}) {
+  if (!requireSignedIn('Erstelle ein anonymes Konto oder melde dich an, um Fotos hochzuladen.')) return;
+
+  const startTransit = Boolean(opts.presetTransitLine);
+  state.upload = {
+    targetMode: startTransit ? 'TRANSIT' : 'SPOT',
+    imageDataUrl: null,
+    thumbnailDataUrl: null,
+    imageMetaText: '',
+    nearbyMatches: [],
+    selectedMatchedSpotId: null,
+    attachToMatched: true,
+    markPreviousOverpainted: true
+  };
+
+  byId('uploadForm').reset();
+  byId('uploadCapturedAt').value = new Date().toISOString().slice(0, 10);
+  byId('uploadPanoramaCheck').checked = true;
+  if (startTransit) byId('uploadAnonymousCheck').checked = true;
+
+  byId('artistDatalist').innerHTML = state.artists.map((a) => `<option value="${esc(a.name)}"></option>`).join('');
+
+  const allLines = getFocusedTransitLines();
+  const fallbackLines = allLines.length > 0 ? allLines : getAllTransitLines();
+  byId('uploadTransitLine').innerHTML =
+    fallbackLines.length > 0
+      ? fallbackLines
+          .map((l) => `<option value="${esc(l.id)}">${esc(l.city ? l.city + ' · ' : '')}${esc(l.code)} — ${esc(l.name.slice(0, 32))}</option>`)
+          .join('')
+      : `<option value="">Zuerst auf der Karte in eine Stadt zoomen</option>`;
+
+  if (opts.presetTransitLine) byId('uploadTransitLine').value = opts.presetTransitLine.id;
+
+  let initLat = 52.5120;
+  let initLng = 13.4050;
+  if (opts.presetCoords) {
+    initLat = opts.presetCoords.lat;
+    initLng = opts.presetCoords.lng;
+  } else if (opts.presetSpot) {
+    initLat = opts.presetSpot.lat + 0.00004;
+    initLng = opts.presetSpot.lng + 0.00004;
+  } else if (state.map && !state.useFallbackMap) {
+    const c = state.map.getCenter();
+    initLat = c.lat;
+    initLng = c.lng;
+  }
+
+  setUploadCoords(initLat, initLng, false);
+  clearUploadPreview();
+  setUploadTargetMode(state.upload.targetMode);
+
+  byId('uploadModal').classList.remove('hidden');
+
+  if (state.upload.targetMode === 'SPOT') {
+    setTimeout(() => initUploadMiniMap(initLat, initLng), 50);
+    runSpotMatchingCheck();
+  }
+}
+
+function setUploadCoords(lat, lng, updateMiniMap = true) {
+  const fLat = Number(lat).toFixed(5);
+  const fLng = Number(lng).toFixed(5);
+  byId('uploadLat').value = fLat;
+  byId('uploadLng').value = fLng;
+  byId('uploadCoordBadge').textContent = `${fLat}, ${fLng}`;
+  if (updateMiniMap && state.miniMap && state.miniMapMarker) {
+    state.miniMapMarker.setLngLat([Number(lng), Number(lat)]);
+    state.miniMap.easeTo({ center: [Number(lng), Number(lat)], duration: 280 });
+  }
+}
+
+function initUploadMiniMap(lat, lng) {
+  const container = byId('uploadMiniMap');
+  if (typeof window.maplibregl === 'undefined') {
+    container.innerHTML = `<div class="muted" style="padding:18px;text-align:center">Karte nicht verfügbar.</div>`;
+    return;
+  }
+
+  if (state.miniMap) {
+    requestAnimationFrame(() => {
+      state.miniMap.resize();
+      state.miniMap.jumpTo({ center: [lng, lat], zoom: 14.2 });
+      state.miniMapMarker.setLngLat([lng, lat]);
+    });
+    return;
+  }
+
+  const mini = new window.maplibregl.Map({
+    container,
+    style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+    center: [lng, lat],
+    zoom: 14.2,
+    attributionControl: false
+  });
+
+  const pinEl = document.createElement('div');
+  pinEl.innerHTML = `<div style="width:18px;height:18px;border-radius:50%;background:var(--accent);border:3px solid #0e1014;box-shadow:0 3px 10px rgba(0,0,0,0.7)"></div>`;
+  const marker = new window.maplibregl.Marker({ element: pinEl, draggable: true })
+    .setLngLat([lng, lat])
+    .addTo(mini);
+
+  marker.on('dragend', () => {
+    const pos = marker.getLngLat();
+    setUploadCoords(pos.lat, pos.lng, false);
+    runSpotMatchingCheck();
+  });
+
+  mini.on('click', (e) => {
+    marker.setLngLat(e.lngLat);
+    setUploadCoords(e.lngLat.lat, e.lngLat.lng, false);
+    runSpotMatchingCheck();
+  });
+
+  state.miniMap = mini;
+  state.miniMapMarker = marker;
+}
+
+function setUploadTargetMode(mode) {
+  state.upload.targetMode = mode;
+  byId('targetSpotBtn').classList.toggle('active', mode === 'SPOT');
+  byId('targetTransitBtn').classList.toggle('active', mode === 'TRANSIT');
+  byId('uploadSpotModeWrap').classList.toggle('hidden', mode !== 'SPOT');
+  byId('uploadTransitModeWrap').classList.toggle('hidden', mode !== 'TRANSIT');
+  byId('uploadSurfaceWrap').classList.toggle('hidden', mode === 'TRANSIT');
+  byId('uploadStyleWrap').classList.toggle('hidden', mode === 'TRANSIT');
+  if (mode === 'SPOT') {
+    const lat = parseFloat(byId('uploadLat').value) || 52.50744;
+    const lng = parseFloat(byId('uploadLng').value) || 13.45425;
+    setTimeout(() => initUploadMiniMap(lat, lng), 40);
+    runSpotMatchingCheck();
+  }
+}
+
+function clearUploadPreview() {
+  byId('uploadPreviewImg').removeAttribute('src');
+  byId('uploadPreviewWrap').classList.add('hidden');
+  byId('uploadPlaceholder').classList.remove('hidden');
+  const meta = byId('uploadImageMeta');
+  if (meta) {
+    meta.textContent = '';
+    meta.classList.add('hidden');
+  }
+}
+
+function setUploadPreview(src, metaText = '') {
+  byId('uploadPreviewImg').src = src;
+  byId('uploadPreviewWrap').classList.remove('hidden');
+  byId('uploadPlaceholder').classList.add('hidden');
+  const meta = byId('uploadImageMeta');
+  if (meta) {
+    meta.textContent = metaText;
+    meta.classList.toggle('hidden', !metaText);
+  }
+}
+
+async function runSpotMatchingCheck() {
+  const lat = parseFloat(byId('uploadLat').value);
+  const lng = parseFloat(byId('uploadLng').value);
+  const box = byId('spotMatchResult');
+  const newSpotFields = byId('newSpotFields');
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return;
+
+  try {
+    const res = await api(`/api/spots/nearby?lat=${lat}&lng=${lng}&radius=15`);
+    state.upload.nearbyMatches = res.matches;
+    if (res.matches.length > 0) {
+      const top = res.matches[0];
+      state.upload.selectedMatchedSpotId = top.spot.id;
+      box.className = 'spot-match-box matched';
+      box.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <strong>Bekannte Wand in der Nähe (${top.distance_m} m)</strong>
+        </div>
+        <div class="match-card">
+          ${top.latest_artwork ? `<img src="${esc(top.latest_artwork.thumbnail_url)}" alt="" />` : ''}
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:600">${esc(top.spot.address_label)}</div>
+            <div class="subtle-meta">${top.artwork_count} vorhandene Bilder</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap">
+          <label class="inline-check"><input type="radio" name="spotMode" value="attach" ${state.upload.attachToMatched ? 'checked' : ''} /><span>An diese Wand anhängen</span></label>
+          <label class="inline-check"><input type="radio" name="spotMode" value="new" ${!state.upload.attachToMatched ? 'checked' : ''} /><span>Neuer Ort</span></label>
+        </div>
+        <label id="markPrevWrap" class="inline-check ${state.upload.attachToMatched ? '' : 'hidden'}" style="margin-top:6px;font-size:12px">
+          <input type="checkbox" id="markPrevOverpaintedCheck" ${state.upload.markPreviousOverpainted ? 'checked' : ''} />
+          <span>Vorheriges Bild als übermalt markieren</span>
+        </label>
+      `;
+      box.querySelectorAll('input[name="spotMode"]').forEach((r) => {
+        r.addEventListener('change', (e) => {
+          state.upload.attachToMatched = e.target.value === 'attach';
+          newSpotFields.classList.toggle('hidden', state.upload.attachToMatched);
+          byId('markPrevWrap').classList.toggle('hidden', !state.upload.attachToMatched);
+        });
+      });
+      byId('markPrevOverpaintedCheck').addEventListener('change', (e) => { state.upload.markPreviousOverpainted = e.target.checked; });
+      newSpotFields.classList.toggle('hidden', state.upload.attachToMatched);
+    } else {
+      state.upload.selectedMatchedSpotId = null;
+      state.upload.attachToMatched = false;
+      box.className = 'spot-match-box none';
+      box.textContent = 'Neuer Standort — gib unten optional Straße und Stadt an.';
+      newSpotFields.classList.remove('hidden');
+    }
+  } catch (_) {}
+}
+
+// ==================== SHARE & REPORT MODALS ====================
+function openShareModal(artworkId) {
+  if (!requireSignedIn('Melde dich an, um Beiträge privat im Chat zu teilen.')) return;
+  const aw = getArtwork(artworkId);
+  const spot = aw && aw.spot_id ? getSpot(aw.spot_id) : null;
+  const line = aw && aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
+  if (!aw) return;
+
+  const recipients = state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id));
+  const body = byId('shareModalBody');
+  if (recipients.length === 0) {
+    body.innerHTML = `
+      <p class="muted" style="margin-bottom:14px">Aktuell sind noch keine anderen Nutzer für Direktnachrichten verfügbar.</p>
+      <div style="display:flex;justify-content:flex-end">
+        <button type="button" class="btn btn-ghost" data-close-modal="shareModal">Schließen</button>
+      </div>
+    `;
+    body.querySelector('[data-close-modal]').addEventListener('click', () => byId('shareModal').classList.add('hidden'));
+    byId('shareModal').classList.remove('hidden');
+    return;
+  }
+
+  body.innerHTML = `
+    <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
+      <img src="${esc(aw.thumbnail_url)}" alt="" />
+      <div class="shared-aw-info">
+        <div class="shared-aw-title">${esc(aw.title)}</div>
+        <div class="shared-aw-sub">${esc(line ? `${line.city ? line.city + ' · ' : ''}${line.code}` : spot ? spot.address_label : '')}</div>
+      </div>
+    </div>
+    <form id="shareArtworkForm" style="display:flex;flex-direction:column;gap:12px">
+      <div>
+        <label class="mini-label">An</label>
+        <select id="shareRecipientSelect" class="input-dark">
+          ${recipients.map((u) => `<option value="${esc(u.id)}">@${esc(u.username)}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label class="mini-label">Nachricht (optional)</label>
+        <input type="text" id="shareMessageInput" class="input-dark" placeholder="Schau dir das mal an…" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="shareModal">Abbrechen</button>
+        <button type="submit" class="btn btn-primary">Senden</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('shareModal').classList.add('hidden'));
+  byId('shareArtworkForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          recipient_id: byId('shareRecipientSelect').value,
+          body: byId('shareMessageInput').value.trim(),
+          shared_artwork_id: aw.id
+        })
+      });
+      byId('shareModal').classList.add('hidden');
+      state.activeConversationId = res.conversation_id;
+      state.mobileThreadOpen = true;
+      applyBootstrap(res.state);
+      toast('Im Chat geteilt.');
+      switchView('messages');
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('shareModal').classList.remove('hidden');
+}
+
+function openReportModal(target = null) {
+  if (!requireSignedIn('Melde dich an, um Inhalte zu melden oder Freigaben zu verwalten.')) return;
+  const body = byId('reportModalBody');
+  const titleEl = byId('reportModalTitle');
+
+  if (target && target.type === 'USER') {
+    const usr = getUser(target.userId);
+    titleEl.textContent = `@${usr ? usr.username : 'Nutzer'} melden`;
+    body.innerHTML = `
+      <form id="submitReportForm" style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <label class="mini-label">Grund</label>
+          <select id="reportReason" class="input-dark">
+            <option value="CREW_BEDROHUNG">Drohung oder Einschüchterung</option>
+            <option value="DOXXING_KLARNAMEN">Veröffentlichen privater Daten / Klarnamen</option>
+            <option value="BELAESTIGUNG">Belästigung oder Spam</option>
+            <option value="HASSREDE_SYMBOLE">Hassrede oder verbotene Symbole</option>
+          </select>
+        </div>
+        <div>
+          <label class="mini-label">Details (optional)</label>
+          <textarea id="reportDetails" class="input-dark" rows="3"></textarea>
+        </div>
+        <label class="inline-check">
+          <input type="checkbox" id="alsoBlockUserCheck" checked />
+          <span>@${esc(usr ? usr.username : 'nutzer')} gleichzeitig blockieren</span>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn btn-ghost" data-close-modal="reportModal">Abbrechen</button>
+          <button type="submit" class="btn btn-danger">Melden</button>
+        </div>
+      </form>
+    `;
+    body.querySelector('[data-close-modal]').addEventListener('click', () => byId('reportModal').classList.add('hidden'));
+    byId('submitReportForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api('/api/reports', {
+          method: 'POST',
+          body: JSON.stringify({
+            target_type: 'USER',
+            reported_user_id: target.userId,
+            reason: byId('reportReason').value,
+            details: byId('reportDetails').value
+          })
+        });
+        applyBootstrap(res.state);
+        if (byId('alsoBlockUserCheck').checked) await blockUser(target.userId);
+        byId('reportModal').classList.add('hidden');
+        toast('Meldung gesendet.');
+      } catch (err) { toast(err.message, true); }
+    });
+  } else if (target && target.type === 'ARTWORK') {
+    const aw = getArtwork(target.artworkId);
+    titleEl.textContent = 'Beitrag melden';
+    body.innerHTML = `
+      <p class="muted" style="margin-bottom:12px">${esc(aw ? aw.title : '')}</p>
+      <form id="submitReportForm" style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <label class="mini-label">Grund</label>
+          <select id="reportReason" class="input-dark">
+            <option value="DOXXING_PRIVATSPHAERE">Gesichter, Kennzeichen oder private Daten sichtbar</option>
+            <option value="URHEBERRECHT">Urheberrecht (§ 59 UrhG)</option>
+            <option value="HASSREDE_SYMBOLE">Hassrede oder verbotene Symbole</option>
+          </select>
+        </div>
+        <div>
+          <label class="mini-label">Details (optional)</label>
+          <textarea id="reportDetails" class="input-dark" rows="3"></textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn btn-ghost" data-close-modal="reportModal">Abbrechen</button>
+          <button type="submit" class="btn btn-danger">Melden</button>
+        </div>
+      </form>
+    `;
+    body.querySelector('[data-close-modal]').addEventListener('click', () => byId('reportModal').classList.add('hidden'));
+    byId('submitReportForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api('/api/reports', {
+          method: 'POST',
+          body: JSON.stringify({
+            target_type: 'ARTWORK',
+            artwork_id: target.artworkId,
+            reason: byId('reportReason').value,
+            details: byId('reportDetails').value
+          })
+        });
+        byId('reportModal').classList.add('hidden');
+        applyBootstrap(res.state);
+        toast('Meldung gesendet.');
+      } catch (err) { toast(err.message, true); }
+    });
+  } else {
+    const myPending = getMyPendingApprovals();
+    titleEl.textContent = 'Mitteilungen';
+    body.innerHTML = `
+      ${
+        myPending.length > 0
+          ? `<div style="margin-bottom:16px">
+              <div class="facet-label" style="margin-bottom:8px">Status-Freigaben (${myPending.length})</div>
+              <div style="display:flex;flex-direction:column;gap:8px">
+                ${myPending
+                  .map((sr) => {
+                    const aw = getArtwork(sr.artwork_id);
+                    const reqU = getUser(sr.requester_id);
+                    return `
+                    <div class="approval-banner">
+                      <div>
+                        <strong>${esc(aw ? aw.title : '')} → ${esc(statusLabel(sr.proposed_status))}</strong>
+                        <div class="muted" style="font-size:12px">@${esc(reqU ? reqU.username : 'nutzer')}: „${esc(sr.reason)}“</div>
+                      </div>
+                      <div class="approval-actions">
+                        <button class="btn btn-sm btn-primary" data-modal-resolve="${esc(sr.id)}" data-modal-act="APPROVE">Bestätigen</button>
+                        <button class="btn btn-sm btn-danger" data-modal-resolve="${esc(sr.id)}" data-modal-act="REJECT">Ablehnen</button>
+                      </div>
+                    </div>
+                  `;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : `<p class="muted" style="margin-bottom:14px">Keine offenen Freigaben.</p>`
+      }
+
+      <div style="display:flex;justify-content:space-between;align-items:center;padding-top:12px;border-top:1px solid var(--border)">
+        <button type="button" class="btn btn-sm btn-ghost" id="jumpToSafetySettingsBtn">Einstellungen öffnen</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="openLegalFromNotifBtn">Datenschutz & Regeln</button>
+      </div>
+    `;
+    body.querySelectorAll('[data-modal-resolve]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await resolveStatusRequest(btn.dataset.modalResolve, btn.dataset.modalAct);
+        openReportModal(null);
+      });
+    });
+    byId('jumpToSafetySettingsBtn').addEventListener('click', () => {
+      byId('reportModal').classList.add('hidden');
+      state.profileUserId = state.activeUserId;
+      state.profileTab = 'safety';
+      switchView('profile');
+      renderProfile();
+    });
+    byId('openLegalFromNotifBtn').addEventListener('click', () => {
+      byId('reportModal').classList.add('hidden');
+      openLegalModal('privacy');
+    });
+  }
+
+  byId('reportModal').classList.remove('hidden');
+}
+
+// ==================== AUTH & LEGAL MODALS ====================
+function setAuthModalTab(tab) {
+  const isReg = tab === 'register';
+  byId('authModalTitle').textContent = isReg ? 'Anonymes Konto erstellen' : 'Anmelden';
+  byId('authTabLogin').classList.toggle('active', !isReg);
+  byId('authTabRegister').classList.toggle('active', isReg);
+  byId('authLoginForm').classList.toggle('hidden', isReg);
+  byId('authRegisterForm').classList.toggle('hidden', !isReg);
+}
+
+function openAuthModal(tab = 'login', hintText = '') {
+  setAuthModalTab(tab);
+  const hint = byId('authContextHint');
+  if (hintText) {
+    hint.textContent = hintText;
+    hint.classList.remove('hidden');
+  } else {
+    hint.textContent = '';
+    hint.classList.add('hidden');
+  }
+
+  const swatches = byId('regAvatarSwatches');
+  const currentCol = byId('regAvatarColor').value || AVATAR_SWATCHES[0];
+  swatches.innerHTML = AVATAR_SWATCHES.map(
+    (col) => `<button type="button" class="color-swatch${col === currentCol ? ' active' : ''}" data-reg-color="${col}" style="background:${col}" aria-label="${col}"></button>`
+  ).join('');
+  swatches.querySelectorAll('[data-reg-color]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      swatches.querySelectorAll('[data-reg-color]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      byId('regAvatarColor').value = btn.dataset.regColor;
+    });
+  });
+
+  byId('authModal').classList.remove('hidden');
+  setTimeout(() => {
+    (tab === 'register' ? byId('regUsername') : byId('loginUsername'))?.focus();
+  }, 40);
+}
+
+async function logoutCurrentUser() {
+  try {
+    const res = await api('/api/auth/logout', { method: 'POST' });
+    state.profileUserId = null;
+    state.activeConversationId = null;
+    state.mobileThreadOpen = false;
+    state.dmInfoOpen = false;
+    applyBootstrap(res.state);
+    toast('Abgemeldet.');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderLegalTab(tab) {
+  document.querySelectorAll('[data-legal-tab]').forEach((b) => b.classList.toggle('active', b.dataset.legalTab === tab));
+  const box = byId('legalTabContent');
+  if (tab === 'privacy') {
+    box.innerHTML = `
+      <h3>Datenschutz & Anonymität (DSGVO)</h3>
+      <p><strong>Datensparsamkeit:</strong> SPRAYMAP verzichtet bewusst auf Klarnamen und E-Mail-Adressen. Für ein Konto werden lediglich dein frei gewähltes Pseudonym (@Nutzername) und ein kryptografisch mit <code>scrypt</code> gehashtes Passwort gespeichert.</p>
+      <p><strong>EXIF- & GPS-Entfernung:</strong> Alle hochgeladenen Bilder werden sowohl im Browser als auch zusätzlich serverseitig auf Byte-Ebene von EXIF-, Kamera- und GPS-Metadaten befreit.</p>
+      <p><strong>Cookies:</strong> Wir setzen ausschließlich ein technisch notwendiges, verschlüsseltes <code>HttpOnly</code>-Sitzungscookie für deinen Login — keinerlei Werbe- oder Tracking-Cookies.</p>
+      <p><strong>Recht auf Löschung:</strong> Du kannst einzelne Beiträge sowie dein gesamtes Konto jederzeit in den Profil-Einstellungen sofort und dauerhaft löschen.</p>
+    `;
+  } else if (tab === 'rules') {
+    box.innerHTML = `
+      <h3>Nutzungsregeln, § 59 UrhG & DSA</h3>
+      <p><strong>Panoramafreiheit (§ 59 UrhG):</strong> Lade ausschließlich eigene Fotos hoch, die von öffentlich zugänglichen Wegen, Straßen oder Plätzen aufgenommen wurden.</p>
+      <p><strong>Schutz von Personen & Crews:</strong> Keine Gesichter unbeteiligter Personen, keine Kfz-Kennzeichen, kein Doxxing von Klarnamen oder privaten Adressen und keine Drohungen.</p>
+      <p><strong>Meldeverfahren (Digital Services Act):</strong> Jeder Beitrag und jedes Profil kann direkt über die Melden-Funktion gemeldet werden. Zusätzlich stehen Blockieren, Stummschalten, anonyme Uploads und abschaltbare Kommentare/DMs zur Verfügung.</p>
+    `;
+  } else {
+    box.innerHTML = `
+      <h3>Impressum (Vorlage vor Livegang ausfüllen)</h3>
+      <p><strong>Betreiber:</strong> [Dein Name / Projektname SPRAYMAP]<br/>[Straße & Hausnummer]<br/>[PLZ & Ort, Deutschland]</p>
+      <p><strong>Kontakt (DSA-Kontaktstelle):</strong> [kontakt@deine-domain.de]</p>
+      <p class="subtle-meta">Hinweis: Trage hier in <code>public/app.js</code> vor dem öffentlichen Start deine echten Betreiberangaben gemäß § 5 DDG ein.</p>
+    `;
+  }
+}
+
+function openLegalModal(tab = 'privacy') {
+  renderLegalTab(tab);
+  byId('legalModal').classList.remove('hidden');
+}
+
+// ==================== TOPBAR & NAVIGATION ====================
+function renderTopbar() {
+  const u = state.currentUser;
+  const switcherWrap = byId('userSwitcherWrap');
+  const guestBar = byId('guestAuthBar');
+  const notifBtn = byId('openModerationBtn');
+
+  if (!u) {
+    switcherWrap.classList.add('hidden');
+    notifBtn.classList.add('hidden');
+    guestBar.classList.remove('hidden');
+    return;
+  }
+
+  guestBar.classList.add('hidden');
+  switcherWrap.classList.remove('hidden');
+  notifBtn.classList.remove('hidden');
+
+  const topAvatar = byId('topUserAvatar');
+  topAvatar.textContent = u.avatar_initials;
+  topAvatar.style.background = u.avatar_color;
+  topAvatar.style.color = u.avatar_text || '#101215';
+  byId('topUserName').textContent = `@${u.username}`;
+
+  const pendingCount = getMyPendingApprovals().length;
+  const badge = byId('reportCountBadge');
+  badge.textContent = String(pendingCount);
+  badge.classList.toggle('hidden', pendingCount === 0);
+
+  const menu = byId('userSwitcherMenu');
+  menu.innerHTML = `
+    <div class="switcher-label">@${esc(u.username)}</div>
+    <button class="switcher-item" id="menuMyProfileBtn">Mein Profil</button>
+    <button class="switcher-item" id="menuSettingsBtn">Einstellungen & Privatsphäre</button>
+    <button class="switcher-item" id="menuLegalBtn">Datenschutz & Rechtliches</button>
+    <div class="switcher-divider"></div>
+    <button class="switcher-item" id="menuLogoutBtn" style="color:var(--red)">Abmelden</button>
+  `;
+  byId('menuMyProfileBtn').addEventListener('click', () => {
+    menu.classList.add('hidden');
+    state.profileUserId = state.activeUserId;
+    state.profileTab = 'found';
+    switchView('profile');
+    renderProfile();
+  });
+  byId('menuSettingsBtn').addEventListener('click', () => {
+    menu.classList.add('hidden');
+    state.profileUserId = state.activeUserId;
+    state.profileTab = 'safety';
+    switchView('profile');
+    renderProfile();
+  });
+  byId('menuLegalBtn').addEventListener('click', () => {
+    menu.classList.add('hidden');
+    openLegalModal('privacy');
+  });
+  byId('menuLogoutBtn').addEventListener('click', () => {
+    menu.classList.add('hidden');
+    logoutCurrentUser();
+  });
+}
+
+function switchView(viewName) {
+  state.activeView = viewName;
+  document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
+  if (viewName === 'map' && state.map && !state.useFallbackMap) {
+    requestAnimationFrame(() => {
+      state.map.resize();
+      updateTransitMapLayers();
+      renderMapPins();
+    });
+  }
+  if (viewName === 'profile' && !state.profileUserId) {
+    state.profileUserId = state.activeUserId;
+    renderProfile();
+  }
+  if (viewName === 'messages') renderMessages();
+}
+
+// ==================== STATIC EVENT BINDINGS ====================
+function bindStaticEvents() {
+  document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.view === 'profile') {
+        state.profileUserId = state.activeUserId;
+        renderProfile();
+      }
+      if (btn.dataset.view === 'messages' && isMobile()) {
+        state.mobileThreadOpen = false;
+      }
+      switchView(btn.dataset.view);
+    });
+  });
+
+  byId('brandHomeBtn').addEventListener('click', () => switchView('map'));
+  byId('closeDrawerBtn').addEventListener('click', closeSpotDrawer);
+  byId('openUploadBtn').addEventListener('click', () => openUploadModal());
+  byId('mobileUploadBtn').addEventListener('click', () => openUploadModal());
+  byId('openModerationBtn').addEventListener('click', () => openReportModal(null));
+
+  // Mobile Explore filter sidebar toggle
+  byId('openExploreFilterBtn').addEventListener('click', () => byId('exploreSidebar').classList.add('open'));
+  byId('closeExploreSidebarBtn').addEventListener('click', () => byId('exploreSidebar').classList.remove('open'));
+
+  // Map Filter Popover toggle
+  byId('mapFilterToggleBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    byId('mapFilterPopover').classList.toggle('hidden');
+  });
+
+  // Main-Map Click-to-Place Pin Mode
+  byId('pickOnMainMapBtn').addEventListener('click', () => setMainMapPickingMode(!state.pickingOnMainMap));
+  byId('cancelMapPickBtn').addEventListener('click', () => setMainMapPickingMode(false));
+  byId('pickFromUploadMainMapBtn').addEventListener('click', () => {
+    byId('uploadModal').classList.add('hidden');
+    closeSpotDrawer();
+    setMainMapPickingMode(true);
+  });
+
+  byId('userSwitcherBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    byId('userSwitcherMenu').classList.toggle('hidden');
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!byId('userSwitcherWrap').contains(e.target)) byId('userSwitcherMenu').classList.add('hidden');
+    if (!byId('globalSearchWrap').contains(e.target)) byId('searchDropdown').classList.add('hidden');
+    if (!byId('mapFilterPopoverWrap').contains(e.target)) byId('mapFilterPopover').classList.add('hidden');
+  });
+
+  const searchInput = byId('globalSearchInput');
+  searchInput.addEventListener('input', (e) => handleGlobalSearchInput(e.target.value));
+  searchInput.addEventListener('focus', (e) => { if (e.target.value.trim()) handleGlobalSearchInput(e.target.value); });
+
+  document.addEventListener('keydown', (e) => {
+    if (state.lightbox.open) {
+      if (e.key === 'Escape') closeLightbox();
+      else if (e.key === 'ArrowLeft') stepLightbox(-1);
+      else if (e.key === 'ArrowRight') stepLightbox(1);
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    }
+    if (e.key === 'Escape') {
+      if (state.pickingOnMainMap) setMainMapPickingMode(false);
+      byId('searchDropdown').classList.add('hidden');
+      byId('mapFilterPopover').classList.add('hidden');
+      document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+    }
+  });
+
+  // Lightbox controls + Mobile Touch Swipe
+  byId('closeLightboxBtn').addEventListener('click', closeLightbox);
+  byId('lightboxPrevBtn').addEventListener('click', () => stepLightbox(-1));
+  byId('lightboxNextBtn').addEventListener('click', () => stepLightbox(1));
+  byId('lightboxModal').addEventListener('click', (e) => {
+    if (e.target === byId('lightboxModal') || e.target === byId('lightboxStage')) closeLightbox();
+  });
+
+  let touchStartX = 0;
+  byId('lightboxStage').addEventListener('touchstart', (e) => { touchStartX = e.changedTouches[0].clientX; }, { passive: true });
+  byId('lightboxStage').addEventListener('touchend', (e) => {
+    const dx = e.changedTouches[0].clientX - touchStartX;
+    if (Math.abs(dx) > 45) stepLightbox(dx < 0 ? 1 : -1);
+  }, { passive: true });
+
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => btn.addEventListener('click', () => byId(btn.dataset.closeModal).classList.add('hidden')));
+  document.querySelectorAll('.modal-backdrop').forEach((b) => b.addEventListener('click', (e) => { if (e.target === b) b.classList.add('hidden'); }));
+
+  byId('mapCityJump').addEventListener('change', (e) => {
+    const city = CITY_VIEWS[e.target.value];
+    if (city && state.map && !state.useFallbackMap) {
+      if (city.isOverview || city.zoom < OSM_FETCH_MIN_ZOOM) {
+        state.focusedCityCenter = null;
+        abortActiveOsmFetches();
+        updateMapHintPill();
+      } else {
+        // Focus ONLY this city: abort previous city's requests & fetch this city immediately in parallel with flyTo!
+        state.focusedCityCenter = { lng: city.center[0], lat: city.center[1] };
+        scheduleOsmTransitFetch(true, state.focusedCityCenter, city.label, e.target.value);
+      }
+      state.map.flyTo({ center: city.center, zoom: city.zoom, padding: getMapPadding(), duration: 680 });
+    }
+  });
+
+  byId('mapStatusFilter').addEventListener('change', (e) => {
+    state.mapFilters.status = e.target.value;
+    renderMapFilters();
+    renderMapPins();
+  });
+  byId('toggleHistoryOnlyCheck').addEventListener('change', (e) => {
+    state.mapFilters.historyOnly = e.target.checked;
+    renderMapFilters();
+    renderMapPins();
+  });
+  byId('toggleStoresBtn').addEventListener('click', () => {
+    state.mapFilters.showStores = !state.mapFilters.showStores;
+    renderMapFilters();
+    renderMapPins();
+  });
+
+  byId('exploreQueryInput').addEventListener('input', (e) => { state.exploreFilters.query = e.target.value; renderExplore(); });
+  byId('exploreMinRating').addEventListener('change', (e) => { state.exploreFilters.minRating = Number(e.target.value); renderExplore(); });
+  byId('exploreSort').addEventListener('change', (e) => { state.exploreFilters.sort = e.target.value; renderExplore(); });
+  byId('resetExploreFiltersBtn').addEventListener('click', () => jumpToExploreFilter({}));
+
+  byId('newChatBtn').addEventListener('click', () => {
+    if (!requireSignedIn('Melde dich an, um einen Chat zu starten.')) return;
+    const others = state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id));
+    const next = others.find((u) => !state.conversations.some((c) => c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(u.id))) || others[0];
+    if (next) startOrOpenChatWith(next.id);
+    else toast('Aktuell sind noch keine anderen Nutzer verfügbar.', true);
+  });
+
+  // Auth & Legal triggers
+  byId('openLoginBtn').addEventListener('click', () => openAuthModal('login'));
+  byId('openRegisterBtn').addEventListener('click', () => openAuthModal('register'));
+  byId('openLegalBtn').addEventListener('click', () => openLegalModal('privacy'));
+
+  document.querySelectorAll('[data-auth-tab]').forEach((btn) => btn.addEventListener('click', () => setAuthModalTab(btn.dataset.authTab)));
+  document.querySelectorAll('[data-legal-tab]').forEach((btn) => btn.addEventListener('click', () => renderLegalTab(btn.dataset.legalTab)));
+
+  byId('authLoginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = byId('loginSubmitBtn');
+    btn.disabled = true;
+    btn.textContent = 'Wird geprüft…';
+    try {
+      const res = await api('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: byId('loginUsername').value.trim(),
+          password: byId('loginPassword').value
+        })
+      });
+      byId('authLoginForm').reset();
+      byId('authModal').classList.add('hidden');
+      state.profileUserId = res.user.id;
+      applyBootstrap(res.state);
+      toast(`Willkommen zurück, @${res.user.username}`);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Anmelden';
+    }
+  });
+
+  byId('authRegisterForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = byId('regSubmitBtn');
+    btn.disabled = true;
+    btn.textContent = 'Konto wird erstellt…';
+    try {
+      const res = await api('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: byId('regUsername').value.trim(),
+          password: byId('regPassword').value,
+          bio: byId('regBio').value.trim(),
+          avatar_color: byId('regAvatarColor').value
+        })
+      });
+      byId('authRegisterForm').reset();
+      byId('authModal').classList.add('hidden');
+      state.profileUserId = res.user.id;
+      applyBootstrap(res.state);
+      toast(`Anonymes Konto @${res.user.username} erstellt.`);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Anonymes Konto erstellen';
+    }
+  });
+
+  // Upload Dropzone
+  const dropzone = byId('uploadDropzone');
+  const fileInput = byId('uploadFileInput');
+  dropzone.addEventListener('click', () => fileInput.click());
+  byId('changePhotoBtn').addEventListener('click', (e) => { e.stopPropagation(); fileInput.click(); });
+  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+  dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    if (e.dataTransfer.files[0]) handleFileSelected(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) handleFileSelected(fileInput.files[0]); });
+
+  document.querySelectorAll('[data-target-mode]').forEach((btn) => btn.addEventListener('click', () => setUploadTargetMode(btn.dataset.targetMode)));
+
+  byId('useGeolocationBtn').addEventListener('click', () => {
+    if (!navigator.geolocation) {
+      toast('Standortabfrage wird von diesem Browser nicht unterstützt.', true);
+      return;
+    }
+    const geoBtn = byId('useGeolocationBtn');
+    geoBtn.disabled = true;
+    geoBtn.textContent = 'Suche Standort…';
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setUploadCoords(pos.coords.latitude, pos.coords.longitude, true);
+        runSpotMatchingCheck();
+        geoBtn.disabled = false;
+        geoBtn.textContent = 'Mein Standort (GPS)';
+        toast('Standort übernommen.');
+      },
+      () => {
+        geoBtn.disabled = false;
+        geoBtn.textContent = 'Mein Standort (GPS)';
+        toast('Standort konnte nicht ermittelt werden — setze den Pin einfach auf der Karte.', true);
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  });
+
+  byId('uploadForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!requireSignedIn('Bitte melde dich an, um deinen Beitrag zu veröffentlichen.')) return;
+    if (!state.upload.imageDataUrl) {
+      toast('Bitte wähle zuerst ein Foto aus.', true);
+      return;
+    }
+    const submitBtn = byId('submitUploadBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Wird gespeichert…';
+    try {
+      const isTransit = state.upload.targetMode === 'TRANSIT';
+      const selectedLineId = isTransit ? byId('uploadTransitLine').value : null;
+      const osmLineObj = selectedLineId && state.osmTransitLines.has(selectedLineId) ? state.osmTransitLines.get(selectedLineId) : null;
+
+      const payload = {
+        target_type: state.upload.targetMode,
+        image_data_url: state.upload.imageDataUrl,
+        thumbnail_data_url: state.upload.thumbnailDataUrl,
+        spot_id: !isTransit && state.upload.attachToMatched ? state.upload.selectedMatchedSpotId : null,
+        mark_previous_overpainted: !isTransit && state.upload.attachToMatched && state.upload.markPreviousOverpainted,
+        lat: parseFloat(byId('uploadLat').value),
+        lng: parseFloat(byId('uploadLng').value),
+        address_label: byId('uploadAddress').value,
+        district: byId('uploadDistrict').value,
+        transit_line_id: selectedLineId,
+        osm_line: osmLineObj
+          ? {
+              id: osmLineObj.id,
+              city: osmLineObj.city,
+              code: osmLineObj.code,
+              name: osmLineObj.name,
+              operator: osmLineObj.operator,
+              color: osmLineObj.color,
+              description: osmLineObj.description,
+              stations: osmLineObj.stations,
+              coordinates: osmLineObj.coordinates
+            }
+          : null,
+        rolling_stock: isTransit ? byId('uploadRollingStock').value : null,
+        train_format: isTransit ? byId('uploadTrainFormat').value : null,
+        sighting_station: isTransit ? byId('uploadSightingStation').value : null,
+        title: byId('uploadTitle').value,
+        style: isTransit ? 'Train' : byId('uploadStyle').value,
+        surface: isTransit ? 'Zug / S-Bahn' : byId('uploadSurface').value,
+        artist_name: byId('uploadArtist').value,
+        is_own_artwork: byId('uploadIsOwnArt').checked,
+        anonymous_upload: byId('uploadAnonymousCheck').checked,
+        comments_disabled: byId('uploadDisableCommentsCheck').checked,
+        tags: byId('uploadTags').value,
+        description: byId('uploadDescription').value,
+        captured_at: byId('uploadCapturedAt').value,
+        panorama_confirmed: byId('uploadPanoramaCheck').checked
+      };
+
+      const res = await api('/api/artworks', { method: 'POST', body: JSON.stringify(payload) });
+      byId('uploadModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      openArtworkOnMap(res.artwork.id);
+      toast('Beitrag veröffentlicht.');
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Veröffentlichen';
+    }
+  });
+
+  // Resize listener so MapLibre adapts smoothly on orientation change
+  window.addEventListener('resize', () => {
+    if (state.map && !state.useFallbackMap && state.activeView === 'map') {
+      state.map.resize();
+    }
+  });
+}
+
+function renderCanvasScaled(img, maxDim, quality) {
+  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * scale));
+  const h = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, w, h);
+
+  // Canvas re-encoding strips ALL EXIF, camera & GPS metadata client-side (server strips again as defense-in-depth)
+  let out = canvas.toDataURL('image/webp', quality);
+  if (!out.startsWith('data:image/webp')) {
+    out = canvas.toDataURL('image/jpeg', quality);
+  }
+  return out;
+}
+
+async function handleFileSelected(file) {
+  if (!file || !file.type.startsWith('image/')) {
+    toast('Bitte wähle eine gültige Bilddatei (JPEG, PNG oder WebP).', true);
+    return;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    toast('Datei ist größer als 20 MB.', true);
+    return;
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('Bild konnte nicht geladen werden.'));
+      i.src = objectUrl;
+    });
+    URL.revokeObjectURL(objectUrl);
+
+    const mainDataUrl = renderCanvasScaled(img, 1920, 0.84);
+    const thumbDataUrl = renderCanvasScaled(img, 380, 0.78);
+    const approxKb = Math.round((mainDataUrl.length * 0.75) / 1024);
+    const fmt = mainDataUrl.startsWith('data:image/webp') ? 'WebP' : 'JPEG';
+
+    state.upload.imageDataUrl = mainDataUrl;
+    state.upload.thumbnailDataUrl = thumbDataUrl;
+    state.upload.imageMetaText = `EXIF & GPS entfernt · optimiert auf ${approxKb} KB (${fmt})`;
+    setUploadPreview(mainDataUrl, state.upload.imageMetaText);
+  } catch (err) {
+    toast(err.message || 'Bildverarbeitung fehlgeschlagen.', true);
+  }
+}
+
+init();

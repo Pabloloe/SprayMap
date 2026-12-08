@@ -1,0 +1,20 @@
+{
+  "name": "spraymap",
+  "version": "2.0.0",
+  "private": true,
+  "description": "SPRAYMAP — Geobasiertes Street-Art-Archiv, Wand-Historie, ÖPNV-Train-Tracking & anonyme Community",
+  "engines": {
+    "node": ">=20.12.2"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "netlify dev",
+    "transit:sync": "node scripts/prefetch-transit.js",
+    "check": "node --check server.js && node --check public/app.js && node --check src/server/router.mjs"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.12",
+    "@netlify/database": "^2.0.4",
+    "@netlify/functions": "^6.2.0"
+  }
+}

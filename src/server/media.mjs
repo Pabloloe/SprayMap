@@ -1,0 +1,295 @@
+/**
+ * SPRAYMAP — Media Validation, Binary EXIF/GPS Stripping & Netlify Blobs / Local Storage Adapter
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { getDeployContext, isNetlifyRuntime } from './env.mjs';
+
+export const MAX_IMAGE_BYTES = 4.2 * 1024 * 1024; // Sicher unter Netlify 6 MB Function-Payload-Grenze
+const BLOBS_REGION = 'eu-central-1'; // Konsistente EU-Region für site-weite Blobs-Stores
+
+function getLocalUploadsDir() {
+  const dir = path.join(process.cwd(), 'data', 'local-uploads');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function getLocalTransitCacheDir() {
+  const dir = path.join(process.cwd(), 'data', 'transit-cache');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+async function getNetlifyBlobStore(baseName) {
+  const { getStore } = await import('@netlify/blobs');
+  // Kontext-isolierter Store-Name: Deploy Previews berühren NIEMALS Produktionsdaten!
+  const ctx = getDeployContext();
+  const suffix = ctx === 'production' ? 'prod' : 'preview';
+  return getStore({
+    name: `${baseName}-${suffix}`,
+    region: BLOBS_REGION
+  });
+}
+
+export function validateMagicBytes(buffer) {
+  if (!buffer || buffer.length < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg' };
+  }
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return { mime: 'image/png', ext: 'png' };
+  }
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', ext: 'webp' };
+  }
+  if (buffer.subarray(0, 3).toString('ascii') === 'GIF') {
+    return { mime: 'image/gif', ext: 'gif' };
+  }
+  return null;
+}
+
+/**
+ * Echtes binäres Entfernen von EXIF / GPS / XMP / IPTC / Kommentaren auf Byte-Ebene.
+ * Läuft ohne native C++-Binaries 100% deterministisch auf macOS & AWS Lambda (Netlify).
+ */
+export function stripImageMetadata(buffer, mime) {
+  try {
+    if (mime === 'image/jpeg') return stripJpegMetadata(buffer);
+    if (mime === 'image/png') return stripPngMetadata(buffer);
+    if (mime === 'image/webp') return stripWebpMetadata(buffer);
+  } catch (_) {
+    // Bei ungewöhnlicher Containerstruktur Originalbuffer nicht korrumpieren
+  }
+  return buffer;
+}
+
+function stripJpegMetadata(buf) {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return buf;
+  const chunks = [buf.subarray(0, 2)]; // SOI
+  let offset = 2;
+
+  while (offset < buf.length) {
+    if (buf[offset] !== 0xff) break;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) break;
+    const marker = buf[offset];
+    offset++;
+
+    // EOI oder Restart/Standalone-Marker ohne Länge
+    if (marker === 0xd9) {
+      chunks.push(Buffer.from([0xff, 0xd9]));
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      chunks.push(Buffer.from([0xff, marker]));
+      continue;
+    }
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) break;
+
+    // SOS (Start of Scan): ab hier folgen nur noch Bilddaten bis Dateiende
+    if (marker === 0xda) {
+      chunks.push(buf.subarray(offset - 2));
+      break;
+    }
+
+    // Alle APP1..APP15 (EXIF, XMP, IPTC, ICC, GPS) und COM (0xFE) entfernen!
+    // Nur APP0 (JFIF-Header ohne GPS/EXIF) oder Bildstruktur-Marker behalten.
+    const isMetadataMarker = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+    if (!isMetadataMarker) {
+      chunks.push(buf.subarray(offset - 2, offset + segLen));
+    }
+    offset += segLen;
+  }
+
+  const out = Buffer.concat(chunks);
+  return out.length >= 16 ? out : buf;
+}
+
+function stripPngMetadata(buf) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buf.length < 12 || !buf.subarray(0, 8).equals(sig)) return buf;
+  const keepTypes = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'sRGB', 'cHRM']);
+  const chunks = [sig];
+  let offset = 8;
+
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const total = 12 + length;
+    if (offset + total > buf.length) break;
+    if (keepTypes.has(type)) {
+      chunks.push(buf.subarray(offset, offset + total));
+    }
+    offset += total;
+    if (type === 'IEND') break;
+  }
+
+  const out = Buffer.concat(chunks);
+  return out.length >= 32 ? out : buf;
+}
+
+function stripWebpMetadata(buf) {
+  if (buf.length < 16 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    return buf;
+  }
+  const dropTypes = new Set(['EXIF', 'XMP ']);
+  const kept = [];
+  let offset = 12;
+
+  while (offset + 8 <= buf.length) {
+    const fourcc = buf.subarray(offset, offset + 4).toString('ascii');
+    const size = buf.readUInt32LE(offset + 4);
+    const padded = 8 + size + (size % 2);
+    if (offset + 8 + size > buf.length) break;
+
+    if (!dropTypes.has(fourcc)) {
+      const slice = Buffer.from(buf.subarray(offset, Math.min(offset + padded, buf.length)));
+      // In VP8X-Header die EXIF (bit 3 = 0x08) und XMP (bit 2 = 0x04) Flags löschen
+      if (fourcc === 'VP8X' && slice.length >= 12) {
+        slice[8] = slice[8] & ~(0x08 | 0x04);
+      }
+      kept.push(slice);
+    }
+    offset += padded;
+  }
+
+  if (kept.length === 0) return buf;
+  const body = Buffer.concat(kept);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + body.length, 4);
+  header.write('WEBP', 8, 'ascii');
+  return Buffer.concat([header, body]);
+}
+
+export function decodeDataUrlImage(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
+    return { ok: false, error: 'Ungültige Bilddaten.' };
+  }
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return { ok: false, error: 'Ungültiges Data-URL-Format.' };
+  const base64Part = dataUrl.slice(commaIdx + 1);
+  const rawBuf = Buffer.from(base64Part, 'base64');
+  if (rawBuf.length === 0) return { ok: false, error: 'Leere Bilddatei.' };
+  if (rawBuf.length > MAX_IMAGE_BYTES) {
+    return { ok: false, error: 'Bild ist zu groß (maximal 4 MB nach Komprimierung erlaubt).' };
+  }
+  const magic = validateMagicBytes(rawBuf);
+  if (!magic) {
+    return { ok: false, error: 'Ungültiges Bildformat (nur JPEG, PNG, WebP oder GIF erlaubt).' };
+  }
+  const cleanBuf = stripImageMetadata(rawBuf, magic.mime);
+  return { ok: true, buffer: cleanBuf, mime: magic.mime, ext: magic.ext };
+}
+
+export async function saveUploadedImage(dataUrl, prefix = 'art') {
+  const decoded = decodeDataUrlImage(dataUrl);
+  if (!decoded.ok) return decoded;
+
+  const key = `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${decoded.ext}`;
+
+  if (isNetlifyRuntime()) {
+    const store = await getNetlifyBlobStore('spraymap-media');
+    await store.set(key, decoded.buffer, {
+      metadata: {
+        contentType: decoded.mime,
+        uploadedAt: new Date().toISOString()
+      }
+    });
+  } else {
+    const dir = getLocalUploadsDir();
+    fs.writeFileSync(path.join(dir, key), decoded.buffer);
+    fs.writeFileSync(
+      path.join(dir, `${key}.meta.json`),
+      JSON.stringify({ contentType: decoded.mime, uploadedAt: new Date().toISOString() }),
+      'utf8'
+    );
+  }
+
+  return {
+    ok: true,
+    key,
+    url: `/api/media/${key}`,
+    mime: decoded.mime,
+    bytes: decoded.buffer.length
+  };
+}
+
+export async function readMediaObject(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (!/^[a-zA-Z0-9_.-]{6,120}$/.test(key) || key.includes('..')) return null;
+
+  if (isNetlifyRuntime()) {
+    const store = await getNetlifyBlobStore('spraymap-media');
+    const entry = await store.getWithMetadata(key, { type: 'arrayBuffer' });
+    if (entry === null) return null;
+    const contentType = entry.metadata?.contentType || 'application/octet-stream';
+    return { data: Buffer.from(entry.data), contentType };
+  }
+
+  const dir = getLocalUploadsDir();
+  const fullPath = path.join(dir, key);
+  if (!fs.existsSync(fullPath)) return null;
+  let contentType = 'application/octet-stream';
+  const metaPath = path.join(dir, `${key}.meta.json`);
+  if (fs.existsSync(metaPath)) {
+    try {
+      contentType = JSON.parse(fs.readFileSync(metaPath, 'utf8')).contentType || contentType;
+    } catch (_) {}
+  } else {
+    const ext = path.extname(key).toLowerCase();
+    if (ext === '.jpg' || ext === '.jpeg') contentType = 'image/jpeg';
+    else if (ext === '.png') contentType = 'image/png';
+    else if (ext === '.webp') contentType = 'image/webp';
+    else if (ext === '.gif') contentType = 'image/gif';
+  }
+  return { data: fs.readFileSync(fullPath), contentType };
+}
+
+export async function readCachedTransitCell(cellKey) {
+  const safeCell = String(cellKey || '').replace(/[^a-zA-Z0-9_,-]/g, '');
+  if (!safeCell) return null;
+
+  if (isNetlifyRuntime()) {
+    try {
+      const store = await getNetlifyBlobStore('spraymap-transit');
+      const data = await store.get(safeCell, { type: 'json' });
+      return data || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const filePath = path.join(getLocalTransitCacheDir(), `${safeCell}.json`);
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function writeCachedTransitCell(cellKey, record) {
+  const safeCell = String(cellKey || '').replace(/[^a-zA-Z0-9_,-]/g, '');
+  if (!safeCell) return false;
+
+  if (isNetlifyRuntime()) {
+    try {
+      const store = await getNetlifyBlobStore('spraymap-transit');
+      await store.setJSON(safeCell, record);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const filePath = path.join(getLocalTransitCacheDir(), `${safeCell}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(record), 'utf8');
+  return true;
+}

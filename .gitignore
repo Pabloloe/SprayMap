@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Netlify local state & build output (NEVER commit .netlify/state.json!)
+.netlify/
+
+# Environment variables & secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+
+# Local development database, uploads & dynamic transit cache
+data/db.json
+data/local-dev-db.json
+data/local-uploads/
+data/transit-cache/
+public/uploads/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
