@@ -68,7 +68,12 @@ export async function handleApiRequest(req, context = null) {
   try {
     // ==================== HEALTH CHECK ====================
     if (method === 'GET' && pathname === '/api/health') {
-      return jsonResponse({ ok: true, version: '2.0.0', time: new Date().toISOString() });
+      return jsonResponse({
+        ok: true,
+        version: '2.0.0',
+        db: store.constructor.name,
+        time: new Date().toISOString()
+      });
     }
 
     // ==================== MEDIA DELIVERY (Netlify Blobs / Local) ====================

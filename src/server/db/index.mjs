@@ -13,7 +13,12 @@ let singletonStore = null;
 
 export function getStoreAdapter() {
   if (singletonStore) return singletonStore;
-  const connStr = getEnv('DATABASE_URL') || getEnv('NETLIFY_DB_URL');
+  const raw = getEnv('DATABASE_URL') || getEnv('NETLIFY_DB_URL') || '';
+  const connStr = raw
+    .trim()
+    .replace(/^DATABASE_URL\s*=\s*/i, '')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
   if (connStr) {
     singletonStore = new PostgresStore(connStr);
   } else if (isNetlifyRuntime()) {
