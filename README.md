@@ -7,7 +7,7 @@ Geobasiertes Street-Art-Archiv mit Wand-Historie, europaweiten S- & U-Bahn-Linie
 | Komponente | Speicherort in Produktion | Zweck |
 | :--- | :--- | :--- |
 | **Quellcode & Statische Assets** | **GitHub / GitLab** → Netlify CDN | Frontend (`public/`), API (`netlify/functions/api.mts` + `src/server/`), SQL-Migrationen (`netlify/database/migrations/`), 46 vorgeladene ÖPNV-Netze (`public/data/transit/`) |
-| **Nutzer, Spots, Werke, Chats** | **Netlify Database** (PostgreSQL) | Vollständig verwaltetes Postgres via `@netlify/database` (`NETLIFY_DB_URL`), Migrationen werden bei jedem Deploy automatisch angewendet |
+| **Nutzer, Spots, Werke, Chats** | **PostgreSQL** (z. B. kostenloses Neon / Supabase via `DATABASE_URL`) | Standard-`pg`-Treiber mit automatischer Schema-Initialisierung beim ersten Start (`migrations/`) |
 | **Hochgeladene Fotos** | **Netlify Blobs** (EU `eu-central-1`) | Kontext-isolierte Blob-Stores (`spraymap-media-prod` / `spraymap-media-preview`), alle Bilder doppelt von EXIF-/GPS-Daten befreit |
 | **Geheimnisse** | **Netlify Environment Variables** | `SESSION_SECRET` (niemals in Git committen!) |
 
@@ -36,12 +36,12 @@ npm start
 2. **Auf Netlify verbinden:**
    - Öffne [app.netlify.com](https://app.netlify.com) → **Add new project → Import an existing project → GitHub** → wähle dein Repo `spraymap`.
    - Build-Einstellungen werden automatisch aus `netlify.toml` übernommen (`publish = "public"`, Functions aus `netlify/functions/`).
-3. **Umgebungsvariable setzen (wichtig für sichere Sessions):**
-   - Unter **Project configuration → Environment variables** füge hinzu (Scope: **Functions**, als Secret markieren):
+3. **Umgebungsvariablen in Netlify setzen:**
+   - Unter **Project configuration → Environment variables** füge hinzu:
      - `SESSION_SECRET`: langer Zufallswert (erzeugen mit `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`)
-4. **Automatisches Datenbank- & Blob-Provisioning:**
-   - Durch `@netlify/database` in `package.json` provisioniert Netlify beim Deploy automatisch die PostgreSQL-Datenbank und führt die Migrationen in `netlify/database/migrations/` aus (inkl. der 14 verifizierten deutschen Graffiti-Shops).
-   - Hinweis: Netlify Database ist auf Credit-basierten Netlify-Plänen verfügbar.
+     - `DATABASE_URL`: PostgreSQL Connection String (z. B. kostenlos bei [neon.tech](https://neon.tech) oder [supabase.com](https://supabase.com))
+4. **Automatische Tabellen-Initialisierung:**
+   - Beim allerersten Request nach dem Setzen von `DATABASE_URL` legt SPRAYMAP automatisch alle Tabellen, Indizes und die 14 verifizierten deutschen Graffiti-Shops idempotent in deiner PostgreSQL-Datenbank an.
 5. **Vor dem öffentlichen Start:**
    - Trage im Impressum ([public/app.js](public/app.js) in `renderLegalTab`) deine echten Betreiberangaben gemäß § 5 DDG ein.
 

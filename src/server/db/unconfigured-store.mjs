@@ -1,0 +1,83 @@
+/**
+ * SPRAYMAP — Graceful Read-Only Fallback when deployed on Netlify before `DATABASE_URL` is configured.
+ * Karte, alle 46 ÖPNV-Netze & alle 14 Graffiti-Shops funktionieren sofort — Schreibaktionen geben 503 mit klarer Anleitung.
+ */
+import { VERIFIED_STORES } from '../stores-data.mjs';
+
+function dbMissingError() {
+  return Object.assign(
+    new Error('Datenbank noch nicht verbunden: Bitte DATABASE_URL (z. B. kostenloses Neon oder Supabase PostgreSQL) in den Netlify Environment Variables eintragen.'),
+    { statusCode: 503 }
+  );
+}
+
+export class UnconfiguredStore {
+  async getUserBySessionTokenHash() { return null; }
+  async getUserByUsernameLower() { throw dbMissingError(); }
+  async getUserById() { return null; }
+  async createSession() { throw dbMissingError(); }
+  async deleteSession() { return; }
+  async createUser() { throw dbMissingError(); }
+  async updateUserProfile() { throw dbMissingError(); }
+  async deleteUserAccount() { throw dbMissingError(); }
+
+  async getBootstrapState() {
+    return {
+      currentUser: null,
+      db_configured: false,
+      users: [],
+      artists: [],
+      spots: [],
+      transit_lines: [],
+      stores: structuredClone(VERIFIED_STORES),
+      artworks: [],
+      ratings: [],
+      comments: [],
+      conversations: [],
+      messages: [],
+      status_requests: [],
+      reports: [],
+      saved_artworks: [],
+      muted_conversation_ids: [],
+      safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
+      facets: {
+        styles: ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'],
+        surfaces: ['Betonwand', 'Hall of Fame', 'Hausfassade', 'Brücke', 'Zug / S-Bahn'],
+        statuses: ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']
+      }
+    };
+  }
+
+  async findNearbySpots() { return []; }
+
+  async searchAll(q) {
+    const term = String(q || '').toLowerCase();
+    const stores = VERIFIED_STORES.filter(
+      (st) =>
+        st.name.toLowerCase().includes(term) ||
+        st.city.toLowerCase().includes(term) ||
+        st.address.toLowerCase().includes(term) ||
+        st.brands.some((b) => b.toLowerCase().includes(term)) ||
+        'shop'.includes(term) ||
+        'store'.includes(term)
+    ).slice(0, 5);
+    return { query: term, users: [], lines: [], stores, categories: [], artworks: [] };
+  }
+
+  async createArtwork() { throw dbMissingError(); }
+  async deleteArtwork() { throw dbMissingError(); }
+  async updateArtworkStatus() { throw dbMissingError(); }
+  async resolveStatusRequest() { throw dbMissingError(); }
+  async rateArtwork() { throw dbMissingError(); }
+  async addComment() { throw dbMissingError(); }
+  async toggleSaveArtwork() { throw dbMissingError(); }
+  async sendMessage() { throw dbMissingError(); }
+  async markConversationRead() { throw dbMissingError(); }
+  async setConversationMuted() { throw dbMissingError(); }
+  async deleteConversationForUser() { throw dbMissingError(); }
+  async blockUser() { throw dbMissingError(); }
+  async unblockUser() { throw dbMissingError(); }
+  async muteUser() { throw dbMissingError(); }
+  async unmuteUser() { throw dbMissingError(); }
+  async createReport() { throw dbMissingError(); }
+}

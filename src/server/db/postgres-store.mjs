@@ -1,13 +1,18 @@
 /**
- * SPRAYMAP — Production PostgreSQL Store (@netlify/database)
- * Verwendet ausschließlich parametrisierte Tagged-Template-Queries (`db.sql`) und `db.pool` für Transaktionen.
+ * SPRAYMAP — Production PostgreSQL Store (Standard `pg` driver via `DATABASE_URL`)
+ * Läuft mit jedem PostgreSQL (Neon, Supabase, Railway, RDS, lokal) auf jedem Netlify Plan (inkl. Free).
+ * Initialisiert beim ersten Request automatisch idempotent Schema + die 14 echten Graffiti-Shops.
  */
-import { getDatabase } from '@netlify/database';
+import pg from 'pg';
+import { INITIAL_SCHEMA_SQL } from './schema-sql.mjs';
+import { VERIFIED_STORES } from '../stores-data.mjs';
 import {
   distanceMeters,
   randomId,
   sanitizePublicUser
 } from '../security.mjs';
+
+const { Pool } = pg;
 
 function toIsoDate(val) {
   if (!val) return '';
@@ -51,103 +56,153 @@ function formatArtworkRow(row, viewerId) {
   };
 }
 
+function needsSsl(connectionString) {
+  const lower = String(connectionString || '').toLowerCase();
+  if (lower.includes('sslmode=disable')) return false;
+  if (lower.includes('localhost') || lower.includes('127.0.0.1')) return false;
+  return true;
+}
+
 export class PostgresStore {
-  constructor() {
-    this.db = getDatabase();
+  constructor(connectionString) {
+    this.pool = new Pool({
+      connectionString,
+      max: 4,
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 10000,
+      ssl: needsSsl(connectionString) ? { rejectUnauthorized: false } : undefined
+    });
+    this.schemaReadyPromise = null;
+  }
+
+  async ensureSchema() {
+    if (!this.schemaReadyPromise) {
+      this.schemaReadyPromise = (async () => {
+        const client = await this.pool.connect();
+        try {
+          await client.query(INITIAL_SCHEMA_SQL);
+          for (const st of VERIFIED_STORES) {
+            await client.query(
+              `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+               ON CONFLICT (id) DO NOTHING`,
+              [st.id, st.name, st.city, st.address, st.lat, st.lng, st.hours, JSON.stringify(st.brands), st.description]
+            );
+          }
+        } finally {
+          client.release();
+        }
+      })().catch((err) => {
+        this.schemaReadyPromise = null;
+        throw err;
+      });
+    }
+    return this.schemaReadyPromise;
+  }
+
+  async q(text, params = []) {
+    await this.ensureSchema();
+    const res = await this.pool.query(text, params);
+    return res.rows;
   }
 
   async isBlockedBetween(userA, userB) {
     if (!userA || !userB || userA === userB) return false;
-    const rows = await this.db.sql`
-      SELECT 1 FROM user_blocks
-      WHERE (blocker_id = ${userA} AND blocked_id = ${userB})
-         OR (blocker_id = ${userB} AND blocked_id = ${userA})
-      LIMIT 1
-    `;
+    const rows = await this.q(
+      `SELECT 1 FROM user_blocks
+       WHERE (blocker_id = $1 AND blocked_id = $2)
+          OR (blocker_id = $2 AND blocked_id = $1)
+       LIMIT 1`,
+      [userA, userB]
+    );
     return rows.length > 0;
   }
 
   async getUserBySessionTokenHash(tokenHash) {
-    const rows = await this.db.sql`
-      SELECT u.*
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ${tokenHash}
-        AND s.expires_at > NOW()
-      LIMIT 1
-    `;
+    const rows = await this.q(
+      `SELECT u.*
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1
+         AND s.expires_at > NOW()
+       LIMIT 1`,
+      [tokenHash]
+    );
     return rows[0] || null;
   }
 
   async createSession(userId, tokenHash, expiresAtIso) {
-    await this.db.sql`
-      INSERT INTO sessions (token_hash, user_id, expires_at)
-      VALUES (${tokenHash}, ${userId}, ${expiresAtIso})
-    `;
+    await this.q(
+      `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
+      [tokenHash, userId, expiresAtIso]
+    );
   }
 
   async deleteSession(tokenHash) {
-    await this.db.sql`DELETE FROM sessions WHERE token_hash = ${tokenHash}`;
+    await this.q(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash]);
   }
 
   async getUserByUsernameLower(lower) {
-    const rows = await this.db.sql`SELECT * FROM users WHERE username_lower = ${lower} LIMIT 1`;
+    const rows = await this.q(`SELECT * FROM users WHERE username_lower = $1 LIMIT 1`, [lower]);
     return rows[0] || null;
   }
 
   async getUserById(id) {
-    const rows = await this.db.sql`SELECT * FROM users WHERE id = ${id} LIMIT 1`;
+    const rows = await this.q(`SELECT * FROM users WHERE id = $1 LIMIT 1`, [id]);
     return rows[0] || null;
   }
 
   async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials }) {
     const id = randomId('usr');
-    const [row] = await this.db.sql`
-      INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms)
-      VALUES (${id}, ${username}, ${usernameLower}, ${passwordHash}, ${bio}, ${avatarColor}, ${avatarText}, ${avatarInitials}, 'USER', 'ALL')
-      RETURNING *
-    `;
+    const [row] = await this.q(
+      `INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL')
+       RETURNING *`,
+      [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials]
+    );
     return row;
   }
 
   async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash }) {
     const current = await this.getUserById(userId);
     if (!current) return null;
-    const nextBio = bio !== undefined ? bio : current.bio;
-    const nextColor = avatarColor !== undefined ? avatarColor : current.avatar_color;
-    const nextText = avatarText !== undefined ? avatarText : current.avatar_text;
-    const nextDms = allowDms !== undefined ? allowDms : current.allow_dms;
-    const nextPw = passwordHash !== undefined ? passwordHash : current.password_hash;
-
-    const [row] = await this.db.sql`
-      UPDATE users
-      SET bio = ${nextBio},
-          avatar_color = ${nextColor},
-          avatar_text = ${nextText},
-          allow_dms = ${nextDms},
-          password_hash = ${nextPw}
-      WHERE id = ${userId}
-      RETURNING *
-    `;
+    const [row] = await this.q(
+      `UPDATE users
+       SET bio = $2,
+           avatar_color = $3,
+           avatar_text = $4,
+           allow_dms = $5,
+           password_hash = $6
+       WHERE id = $1
+       RETURNING *`,
+      [
+        userId,
+        bio !== undefined ? bio : current.bio,
+        avatarColor !== undefined ? avatarColor : current.avatar_color,
+        avatarText !== undefined ? avatarText : current.avatar_text,
+        allowDms !== undefined ? allowDms : current.allow_dms,
+        passwordHash !== undefined ? passwordHash : current.password_hash
+      ]
+    );
     return row;
   }
 
   async deleteUserAccount(userId) {
-    await this.db.sql`DELETE FROM users WHERE id = ${userId}`;
+    await this.q(`DELETE FROM users WHERE id = $1`, [userId]);
     return { ok: true };
   }
 
   async getBootstrapState(viewerId = null) {
     const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows] =
       await Promise.all([
-        this.db.sql`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users ORDER BY created_at DESC LIMIT 500`,
-        this.db.sql`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`,
-        this.db.sql`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC`,
-        this.db.sql`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines`,
-        this.db.sql`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`,
-        this.db.sql`SELECT * FROM artworks ORDER BY created_at DESC LIMIT 1000`,
-        this.db.sql`SELECT user_id, artwork_id, score, created_at FROM ratings`,
-        this.db.sql`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC`
+        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users ORDER BY created_at DESC LIMIT 500`),
+        this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
+        this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC`),
+        this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines`),
+        this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`),
+        this.q(`SELECT * FROM artworks ORDER BY created_at DESC LIMIT 1000`),
+        this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings`),
+        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC`)
       ]);
 
     const currentUserRow = viewerId ? usersRows.find((u) => u.id === viewerId) || (await this.getUserById(viewerId)) : null;
@@ -171,32 +226,39 @@ export class PostgresStore {
         mutesRows,
         myReportsRows
       ] = await Promise.all([
-        this.db.sql`
-          SELECT cp.conversation_id, cp.user_id, cp.is_muted, cp.deleted_at, c.created_at
-          FROM conversation_participants cp
-          JOIN conversations c ON c.id = cp.conversation_id
-          WHERE cp.conversation_id IN (
-            SELECT conversation_id FROM conversation_participants
-            WHERE user_id = ${currentUser.id} AND deleted_at IS NULL
-          )
-        `,
-        this.db.sql`
-          SELECT sr.id, sr.artwork_id, sr.requester_id, sr.proposed_status, sr.reason, sr.state, sr.created_at
-          FROM status_requests sr
-          JOIN artworks a ON a.id = sr.artwork_id
-          WHERE sr.state = 'PENDING' AND (a.uploader_id = ${currentUser.id} OR sr.requester_id = ${currentUser.id})
-          ORDER BY sr.created_at DESC
-        `,
-        this.db.sql`
-          SELECT user_id, artwork_id, list_name, created_at
-          FROM saved_artworks
-          WHERE user_id = ${currentUser.id}
-          ORDER BY created_at DESC
-        `,
-        this.db.sql`SELECT blocked_id FROM user_blocks WHERE blocker_id = ${currentUser.id}`,
-        this.db.sql`SELECT blocker_id FROM user_blocks WHERE blocked_id = ${currentUser.id}`,
-        this.db.sql`SELECT muted_id FROM user_mutes WHERE muter_id = ${currentUser.id}`,
-        this.db.sql`SELECT id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status, created_at FROM reports WHERE reporter_id = ${currentUser.id} ORDER BY created_at DESC LIMIT 50`
+        this.q(
+          `SELECT cp.conversation_id, cp.user_id, cp.is_muted, cp.deleted_at, c.created_at
+           FROM conversation_participants cp
+           JOIN conversations c ON c.id = cp.conversation_id
+           WHERE cp.conversation_id IN (
+             SELECT conversation_id FROM conversation_participants
+             WHERE user_id = $1 AND deleted_at IS NULL
+           )`,
+          [currentUser.id]
+        ),
+        this.q(
+          `SELECT sr.id, sr.artwork_id, sr.requester_id, sr.proposed_status, sr.reason, sr.state, sr.created_at
+           FROM status_requests sr
+           JOIN artworks a ON a.id = sr.artwork_id
+           WHERE sr.state = 'PENDING' AND (a.uploader_id = $1 OR sr.requester_id = $1)
+           ORDER BY sr.created_at DESC`,
+          [currentUser.id]
+        ),
+        this.q(
+          `SELECT user_id, artwork_id, list_name, created_at
+           FROM saved_artworks
+           WHERE user_id = $1
+           ORDER BY created_at DESC`,
+          [currentUser.id]
+        ),
+        this.q(`SELECT blocked_id FROM user_blocks WHERE blocker_id = $1`, [currentUser.id]),
+        this.q(`SELECT blocker_id FROM user_blocks WHERE blocked_id = $1`, [currentUser.id]),
+        this.q(`SELECT muted_id FROM user_mutes WHERE muter_id = $1`, [currentUser.id]),
+        this.q(
+          `SELECT id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status, created_at
+           FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC LIMIT 50`,
+          [currentUser.id]
+        )
       ]);
 
       safety = {
@@ -222,15 +284,16 @@ export class PostgresStore {
       conversations = Array.from(convMap.values());
 
       if (conversations.length > 0) {
-        const msgRows = await this.db.sql`
-          SELECT id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at
-          FROM messages
-          WHERE conversation_id IN (
-            SELECT conversation_id FROM conversation_participants
-            WHERE user_id = ${currentUser.id} AND deleted_at IS NULL
-          )
-          ORDER BY created_at ASC
-        `;
+        const msgRows = await this.q(
+          `SELECT id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at
+           FROM messages
+           WHERE conversation_id IN (
+             SELECT conversation_id FROM conversation_participants
+             WHERE user_id = $1 AND deleted_at IS NULL
+           )
+           ORDER BY created_at ASC`,
+          [currentUser.id]
+        );
         messages = msgRows.map((m) => ({
           id: m.id,
           conversation_id: m.conversation_id,
@@ -278,8 +341,7 @@ export class PostgresStore {
       .map((a) => formatArtworkRow(a, viewerId));
 
     const defaultStyles = ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'];
-    const dynamicStyles = [...new Set(artworks.map((a) => a.style).filter(Boolean))];
-    const styles = [...new Set([...defaultStyles, ...dynamicStyles])];
+    const styles = [...new Set([...defaultStyles, ...artworks.map((a) => a.style).filter(Boolean)])];
     const defaultSurfaces = ['Betonwand', 'Hall of Fame', 'Hausfassade', 'Brücke', 'Zug / S-Bahn'];
     const surfaces = [...new Set([...defaultSurfaces, ...artworks.map((a) => a.surface).filter(Boolean)])];
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
@@ -351,22 +413,21 @@ export class PostgresStore {
     const deltaLat = (radiusM / 111000) * 2 + 0.0005;
     const deltaLng = (radiusM / (111000 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)))) * 2 + 0.0008;
 
-    const spotRows = await this.db.sql`
-      SELECT id, lat, lng, address_label, district, description, created_at
-      FROM spots
-      WHERE lat BETWEEN ${lat - deltaLat} AND ${lat + deltaLat}
-        AND lng BETWEEN ${lng - deltaLng} AND ${lng + deltaLng}
-    `;
+    const spotRows = await this.q(
+      `SELECT id, lat, lng, address_label, district, description, created_at
+       FROM spots
+       WHERE lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4`,
+      [lat - deltaLat, lat + deltaLat, lng - deltaLng, lng + deltaLng]
+    );
 
     const matches = [];
     for (const s of spotRows) {
       const dist = distanceMeters(lat, lng, Number(s.lat), Number(s.lng));
       if (dist > radiusM) continue;
-      const awRows = await this.db.sql`
-        SELECT * FROM artworks
-        WHERE spot_id = ${s.id}
-        ORDER BY captured_at DESC, created_at DESC
-      `;
+      const awRows = await this.q(
+        `SELECT * FROM artworks WHERE spot_id = $1 ORDER BY captured_at DESC, created_at DESC`,
+        [s.id]
+      );
       const latest = awRows.find((a) => a.status === 'ACTIVE') || awRows[0] || null;
       matches.push({
         spot: {
@@ -479,7 +540,8 @@ export class PostgresStore {
   }
 
   async createArtwork(userId, input) {
-    const client = await this.db.pool.connect();
+    await this.ensureSchema();
+    const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
@@ -539,7 +601,6 @@ export class PostgresStore {
         }
       }
 
-      // Resolve artist
       let artistId = null;
       const isOwnArt = Boolean(input.isOwnArtwork) && !input.anonymousUpload;
       if (isOwnArt) {
@@ -625,99 +686,96 @@ export class PostgresStore {
   }
 
   async deleteArtwork(userId, artworkId) {
-    const rows = await this.db.sql`SELECT id, uploader_id, spot_id FROM artworks WHERE id = ${artworkId} LIMIT 1`;
+    const rows = await this.q(`SELECT id, uploader_id, spot_id FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (rows[0].uploader_id !== userId) {
       throw Object.assign(new Error('Nur der Uploader kann dieses Werk löschen.'), { statusCode: 403 });
     }
-    await this.db.sql`DELETE FROM artworks WHERE id = ${artworkId}`;
-    // Cleanup empty spot if no artworks left
+    await this.q(`DELETE FROM artworks WHERE id = $1`, [artworkId]);
     if (rows[0].spot_id) {
-      const remaining = await this.db.sql`SELECT 1 FROM artworks WHERE spot_id = ${rows[0].spot_id} LIMIT 1`;
+      const remaining = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [rows[0].spot_id]);
       if (remaining.length === 0) {
-        await this.db.sql`DELETE FROM spots WHERE id = ${rows[0].spot_id}`;
+        await this.q(`DELETE FROM spots WHERE id = $1`, [rows[0].spot_id]);
       }
     }
     return { ok: true };
   }
 
   async updateArtworkStatus(userId, artworkId, { status, reason }) {
-    const rows = await this.db.sql`SELECT * FROM artworks WHERE id = ${artworkId} LIMIT 1`;
+    const rows = await this.q(`SELECT * FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     const aw = rows[0];
 
     if (aw.uploader_id === userId) {
-      const [updated] = await this.db.sql`UPDATE artworks SET status = ${status} WHERE id = ${artworkId} RETURNING *`;
-      await this.db.sql`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = ${artworkId} AND state = 'PENDING'`;
+      const [updated] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING *`, [artworkId, status]);
+      await this.q(`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = $1 AND state = 'PENDING'`, [artworkId]);
       return { statusCode: 200, pending_approval: false, artwork: formatArtworkRow(updated, userId) };
     }
 
-    const existing = await this.db.sql`
-      SELECT * FROM status_requests
-      WHERE artwork_id = ${artworkId} AND state = 'PENDING' AND proposed_status = ${status}
-      LIMIT 1
-    `;
+    const existing = await this.q(
+      `SELECT * FROM status_requests WHERE artwork_id = $1 AND state = 'PENDING' AND proposed_status = $2 LIMIT 1`,
+      [artworkId, status]
+    );
     if (existing.length > 0) {
       return { statusCode: 200, pending_approval: true, status_request: existing[0] };
     }
 
     const reqId = randomId('sreq');
-    const [reqRow] = await this.db.sql`
-      INSERT INTO status_requests (id, artwork_id, requester_id, proposed_status, reason, state)
-      VALUES (${reqId}, ${artworkId}, ${userId}, ${status}, ${reason || 'Status-Änderung vorgeschlagen'}, 'PENDING')
-      RETURNING *
-    `;
+    const [reqRow] = await this.q(
+      `INSERT INTO status_requests (id, artwork_id, requester_id, proposed_status, reason, state)
+       VALUES ($1, $2, $3, $4, $5, 'PENDING')
+       RETURNING *`,
+      [reqId, artworkId, userId, status, reason || 'Status-Änderung vorgeschlagen']
+    );
     return { statusCode: 202, pending_approval: true, status_request: reqRow };
   }
 
   async resolveStatusRequest(userId, requestId, action) {
-    const reqRows = await this.db.sql`SELECT * FROM status_requests WHERE id = ${requestId} LIMIT 1`;
+    const reqRows = await this.q(`SELECT * FROM status_requests WHERE id = $1 LIMIT 1`, [requestId]);
     if (reqRows.length === 0) throw Object.assign(new Error('Änderungsvorschlag nicht gefunden.'), { statusCode: 404 });
     const sr = reqRows[0];
 
-    const awRows = await this.db.sql`SELECT * FROM artworks WHERE id = ${sr.artwork_id} LIMIT 1`;
+    const awRows = await this.q(`SELECT * FROM artworks WHERE id = $1 LIMIT 1`, [sr.artwork_id]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (awRows[0].uploader_id !== userId) {
       throw Object.assign(new Error('Nur der ursprüngliche Uploader kann diese Status-Änderung freigeben.'), { statusCode: 403 });
     }
 
     const nextState = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
-    const [updatedSr] = await this.db.sql`
-      UPDATE status_requests SET state = ${nextState} WHERE id = ${requestId} RETURNING *
-    `;
+    const [updatedSr] = await this.q(`UPDATE status_requests SET state = $2 WHERE id = $1 RETURNING *`, [requestId, nextState]);
     let updatedAw = awRows[0];
     if (action === 'APPROVE') {
-      const [aw] = await this.db.sql`UPDATE artworks SET status = ${sr.proposed_status} WHERE id = ${sr.artwork_id} RETURNING *`;
+      const [aw] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING *`, [sr.artwork_id, sr.proposed_status]);
       updatedAw = aw;
     }
     return { status_request: updatedSr, artwork: formatArtworkRow(updatedAw, userId) };
   }
 
   async rateArtwork(userId, artworkId, score) {
-    const awRows = await this.db.sql`SELECT id FROM artworks WHERE id = ${artworkId} LIMIT 1`;
+    const awRows = await this.q(`SELECT id FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
 
-    await this.db.sql`
-      INSERT INTO ratings (user_id, artwork_id, score)
-      VALUES (${userId}, ${artworkId}, ${score})
-      ON CONFLICT (user_id, artwork_id)
-      DO UPDATE SET score = EXCLUDED.score, created_at = NOW()
-    `;
+    await this.q(
+      `INSERT INTO ratings (user_id, artwork_id, score)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, artwork_id)
+       DO UPDATE SET score = EXCLUDED.score, created_at = NOW()`,
+      [userId, artworkId, score]
+    );
 
-    const [agg] = await this.db.sql`
-      SELECT COUNT(*)::int AS cnt, ROUND(AVG(score)::numeric, 1)::float AS avg
-      FROM ratings WHERE artwork_id = ${artworkId}
-    `;
-    const [updated] = await this.db.sql`
-      UPDATE artworks SET rating_count = ${agg.cnt || 0}, rating_avg = ${agg.avg || 0}
-      WHERE id = ${artworkId}
-      RETURNING *
-    `;
+    const [agg] = await this.q(
+      `SELECT COUNT(*)::int AS cnt, ROUND(AVG(score)::numeric, 1)::float AS avg FROM ratings WHERE artwork_id = $1`,
+      [artworkId]
+    );
+    const [updated] = await this.q(
+      `UPDATE artworks SET rating_count = $2, rating_avg = $3 WHERE id = $1 RETURNING *`,
+      [artworkId, agg.cnt || 0, agg.avg || 0]
+    );
     return formatArtworkRow(updated, userId);
   }
 
   async addComment(userId, artworkId, { parentCommentId, content }) {
-    const awRows = await this.db.sql`SELECT id, uploader_id, comments_disabled FROM artworks WHERE id = ${artworkId} LIMIT 1`;
+    const awRows = await this.q(`SELECT id, uploader_id, comments_disabled FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (awRows[0].comments_disabled) {
       throw Object.assign(new Error('Kommentare sind für dieses Werk deaktiviert.'), { statusCode: 403 });
@@ -727,30 +785,33 @@ export class PostgresStore {
     }
 
     const id = randomId('cmt');
-    const [row] = await this.db.sql`
-      INSERT INTO comments (id, artwork_id, user_id, parent_comment_id, content)
-      VALUES (${id}, ${artworkId}, ${userId}, ${parentCommentId || null}, ${content})
-      RETURNING *
-    `;
+    const [row] = await this.q(
+      `INSERT INTO comments (id, artwork_id, user_id, parent_comment_id, content)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      [id, artworkId, userId, parentCommentId || null, content]
+    );
     return row;
   }
 
   async toggleSaveArtwork(userId, { artworkId, listName, forceSave, remove }) {
-    const existing = await this.db.sql`
-      SELECT * FROM saved_artworks WHERE user_id = ${userId} AND artwork_id = ${artworkId} LIMIT 1
-    `;
+    const existing = await this.q(
+      `SELECT * FROM saved_artworks WHERE user_id = $1 AND artwork_id = $2 LIMIT 1`,
+      [userId, artworkId]
+    );
     if (existing.length > 0 && (remove || (!forceSave && existing[0].list_name === listName))) {
-      await this.db.sql`DELETE FROM saved_artworks WHERE user_id = ${userId} AND artwork_id = ${artworkId}`;
+      await this.q(`DELETE FROM saved_artworks WHERE user_id = $1 AND artwork_id = $2`, [userId, artworkId]);
       return { saved: false, list_name: listName };
     }
     if (remove) return { saved: false, list_name: listName };
 
-    await this.db.sql`
-      INSERT INTO saved_artworks (user_id, artwork_id, list_name)
-      VALUES (${userId}, ${artworkId}, ${listName})
-      ON CONFLICT (user_id, artwork_id)
-      DO UPDATE SET list_name = EXCLUDED.list_name, created_at = NOW()
-    `;
+    await this.q(
+      `INSERT INTO saved_artworks (user_id, artwork_id, list_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, artwork_id)
+       DO UPDATE SET list_name = EXCLUDED.list_name, created_at = NOW()`,
+      [userId, artworkId, listName]
+    );
     return { saved: true, list_name: listName };
   }
 
@@ -759,9 +820,7 @@ export class PostgresStore {
     let convId = conversationId || null;
 
     if (convId) {
-      const parts = await this.db.sql`
-        SELECT user_id FROM conversation_participants WHERE conversation_id = ${convId}
-      `;
+      const parts = await this.q(`SELECT user_id FROM conversation_participants WHERE conversation_id = $1`, [convId]);
       if (!parts.some((p) => p.user_id === senderId)) {
         throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
       }
@@ -781,95 +840,88 @@ export class PostgresStore {
     }
 
     if (!convId) {
-      const existing = await this.db.sql`
-        SELECT cp1.conversation_id
-        FROM conversation_participants cp1
-        JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
-        WHERE cp1.user_id = ${senderId} AND cp2.user_id = ${targetUserId}
-        LIMIT 1
-      `;
+      const existing = await this.q(
+        `SELECT cp1.conversation_id
+         FROM conversation_participants cp1
+         JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
+         WHERE cp1.user_id = $1 AND cp2.user_id = $2
+         LIMIT 1`,
+        [senderId, targetUserId]
+      );
       if (existing.length > 0) {
         convId = existing[0].conversation_id;
-        await this.db.sql`
-          UPDATE conversation_participants SET deleted_at = NULL
-          WHERE conversation_id = ${convId}
-        `;
+        await this.q(`UPDATE conversation_participants SET deleted_at = NULL WHERE conversation_id = $1`, [convId]);
       } else {
         convId = randomId('conv');
-        await this.db.sql`INSERT INTO conversations (id) VALUES (${convId})`;
-        await this.db.sql`
-          INSERT INTO conversation_participants (conversation_id, user_id)
-          VALUES (${convId}, ${senderId}), (${convId}, ${targetUserId})
-        `;
+        await this.q(`INSERT INTO conversations (id) VALUES ($1)`, [convId]);
+        await this.q(
+          `INSERT INTO conversation_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`,
+          [convId, senderId, targetUserId]
+        );
       }
     }
 
     const msgId = randomId('msg');
-    const [msg] = await this.db.sql`
-      INSERT INTO messages (id, conversation_id, sender_id, body, shared_artwork_id)
-      VALUES (${msgId}, ${convId}, ${senderId}, ${body}, ${sharedArtworkId || null})
-      RETURNING *
-    `;
+    const [msg] = await this.q(
+      `INSERT INTO messages (id, conversation_id, sender_id, body, shared_artwork_id)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      [msgId, convId, senderId, body, sharedArtworkId || null]
+    );
     return { message: msg, conversation_id: convId };
   }
 
   async markConversationRead(userId, conversationId) {
-    await this.db.sql`
-      UPDATE messages
-      SET read_at = NOW()
-      WHERE conversation_id = ${conversationId}
-        AND sender_id <> ${userId}
-        AND read_at IS NULL
-    `;
+    await this.q(
+      `UPDATE messages SET read_at = NOW() WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL`,
+      [conversationId, userId]
+    );
   }
 
   async setConversationMuted(userId, conversationId, muted) {
-    await this.db.sql`
-      UPDATE conversation_participants
-      SET is_muted = ${Boolean(muted)}
-      WHERE conversation_id = ${conversationId} AND user_id = ${userId}
-    `;
+    await this.q(
+      `UPDATE conversation_participants SET is_muted = $3 WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, userId, Boolean(muted)]
+    );
   }
 
   async deleteConversationForUser(userId, conversationId) {
-    await this.db.sql`
-      UPDATE conversation_participants
-      SET deleted_at = NOW()
-      WHERE conversation_id = ${conversationId} AND user_id = ${userId}
-    `;
+    await this.q(
+      `UPDATE conversation_participants SET deleted_at = NOW() WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, userId]
+    );
   }
 
   async blockUser(userId, targetId) {
-    await this.db.sql`
-      INSERT INTO user_blocks (blocker_id, blocked_id)
-      VALUES (${userId}, ${targetId})
-      ON CONFLICT (blocker_id, blocked_id) DO NOTHING
-    `;
+    await this.q(
+      `INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2) ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
+      [userId, targetId]
+    );
   }
 
   async unblockUser(userId, targetId) {
-    await this.db.sql`DELETE FROM user_blocks WHERE blocker_id = ${userId} AND blocked_id = ${targetId}`;
+    await this.q(`DELETE FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2`, [userId, targetId]);
   }
 
   async muteUser(userId, targetId) {
-    await this.db.sql`
-      INSERT INTO user_mutes (muter_id, muted_id)
-      VALUES (${userId}, ${targetId})
-      ON CONFLICT (muter_id, muted_id) DO NOTHING
-    `;
+    await this.q(
+      `INSERT INTO user_mutes (muter_id, muted_id) VALUES ($1, $2) ON CONFLICT (muter_id, muted_id) DO NOTHING`,
+      [userId, targetId]
+    );
   }
 
   async unmuteUser(userId, targetId) {
-    await this.db.sql`DELETE FROM user_mutes WHERE muter_id = ${userId} AND muted_id = ${targetId}`;
+    await this.q(`DELETE FROM user_mutes WHERE muter_id = $1 AND muted_id = $2`, [userId, targetId]);
   }
 
   async createReport(reporterId, { targetType, artworkId, reportedUserId, reason, details }) {
     const id = randomId('rep');
-    const [row] = await this.db.sql`
-      INSERT INTO reports (id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status)
-      VALUES (${id}, ${targetType}, ${artworkId || null}, ${reportedUserId || null}, ${reporterId}, ${reason}, ${details || ''}, 'OPEN')
-      RETURNING *
-    `;
+    const [row] = await this.q(
+      `INSERT INTO reports (id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN')
+       RETURNING *`,
+      [id, targetType, artworkId || null, reportedUserId || null, reporterId, reason, details || '']
+    );
     return row;
   }
 }
