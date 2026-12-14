@@ -43,7 +43,7 @@ export class UnconfiguredStore {
       safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
       facets: {
         styles: ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'],
-        surfaces: ['Betonwand', 'Hall of Fame', 'Hausfassade', 'Brücke', 'Zug / S-Bahn'],
+        surfaces: ['Betonwand', 'Hall of Fame', 'Hausfassade', 'Brücke', 'Stromkasten', 'Zug / S-Bahn', 'Sonstige'],
         statuses: ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']
       }
     };
