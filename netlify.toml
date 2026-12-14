@@ -35,6 +35,12 @@
   [headers.values]
     Cache-Control = "public, max-age=604800, stale-while-revalidate=86400"
 
+# Self-hosted Vendor Assets (MapLibre GL — keine externen CDN-Aufrufe)
+[[headers]]
+  for = "/vendor/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
 # SPA-Fallback (statische Dateien und /api/* Functions haben automatisch Vorrang)
 [[redirects]]
   from = "/*"

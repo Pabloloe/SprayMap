@@ -16,7 +16,7 @@ const ARTWORK_COLUMNS = `
   id, uploader_id, spot_id, transit_line_id, train_meta, artist_id,
   image_url, thumbnail_url, title, description, captured_at, status,
   style, surface, tags, rating_avg, rating_count, exif_stripped,
-  panorama_confirmed, anonymous_upload, comments_disabled, created_at
+  panorama_confirmed, no_persons_confirmed, anonymous_upload, comments_disabled, created_at
 `;
 
 function toIsoDate(val) {
@@ -56,6 +56,7 @@ function formatArtworkRow(row, viewerId) {
     rating_count: Number(row.rating_count || 0),
     exif_stripped: Boolean(row.exif_stripped),
     panorama_confirmed: Boolean(row.panorama_confirmed),
+    no_persons_confirmed: row.no_persons_confirmed !== false,
     anonymous_upload: Boolean(row.anonymous_upload),
     comments_disabled: Boolean(row.comments_disabled)
   };
@@ -129,13 +130,13 @@ export class PostgresStore {
     return rows[0] || null;
   }
 
-  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials }) {
+  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion = '2026-12' }) {
     const id = randomId('usr');
     const [row] = await this.q(
-      `INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL')
-       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at`,
-      [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials]
+      `INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, terms_accepted_at, terms_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL', NOW(), $9)
+       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, terms_accepted_at, terms_version, created_at`,
+      [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion]
     );
     return row;
   }
@@ -164,9 +165,58 @@ export class PostgresStore {
     return row;
   }
 
-  async deleteUserAccount(userId) {
+  async deleteUserAccount(userId, { deleteUploads = true } = {}) {
+    const deletedMediaUrls = [];
+    if (deleteUploads) {
+      const ownArtworks = await this.q(
+        `SELECT id, spot_id, image_url, thumbnail_url FROM artworks WHERE uploader_id = $1`,
+        [userId]
+      );
+      const affectedSpotIds = new Set();
+      for (const aw of ownArtworks) {
+        if (aw.image_url) deletedMediaUrls.push(aw.image_url);
+        if (aw.thumbnail_url && aw.thumbnail_url !== aw.image_url) deletedMediaUrls.push(aw.thumbnail_url);
+        if (aw.spot_id) affectedSpotIds.add(aw.spot_id);
+      }
+      if (ownArtworks.length > 0) {
+        await this.q(`DELETE FROM artworks WHERE uploader_id = $1`, [userId]);
+        for (const spotId of affectedSpotIds) {
+          const rem = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [spotId]);
+          if (rem.length === 0) {
+            await this.q(`DELETE FROM spots WHERE id = $1`, [spotId]);
+          }
+        }
+      }
+    }
     await this.q(`DELETE FROM users WHERE id = $1`, [userId]);
-    return { ok: true };
+    return { ok: true, deletedMediaUrls };
+  }
+
+  async exportUserData(userId) {
+    const [userRows, artworksRows, commentsRows, ratingsRows, savedRows, reportsRows, msgRows] = await Promise.all([
+      this.q(
+        `SELECT id, username, bio, avatar_color, role, allow_dms, terms_accepted_at, terms_version, created_at
+         FROM users WHERE id = $1 LIMIT 1`,
+        [userId]
+      ),
+      this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE uploader_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT id, artwork_id, parent_comment_id, content, created_at FROM comments WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT artwork_id, score, created_at FROM ratings WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT artwork_id, list_name, created_at FROM saved_artworks WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT id, target_type, artwork_id, comment_id, reported_user_id, reason, details, status, created_at FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT id, conversation_id, body, shared_artwork_id, created_at FROM messages WHERE sender_id = $1 ORDER BY created_at DESC`, [userId])
+    ]);
+    return {
+      exported_at: new Date().toISOString(),
+      legal_basis: 'Art. 15 & Art. 20 DSGVO (Selbstauskunft & Datenübertragbarkeit)',
+      account: userRows[0] || null,
+      artworks: artworksRows.map((a) => formatArtworkRow(a, userId)),
+      comments: commentsRows,
+      ratings: ratingsRows,
+      saved_artworks: savedRows,
+      reports: reportsRows,
+      sent_messages: msgRows
+    };
   }
 
   async getBootstrapState(viewerId = null) {
@@ -191,9 +241,11 @@ export class PostgresStore {
     let reports = [];
     let savedArtworks = [];
     let mutedConversationIds = [];
+    let moderationOpenCount = 0;
     let safety = { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
 
     if (currentUser) {
+      const isMod = currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN';
       const [
         partRows,
         statusReqRows,
@@ -201,7 +253,8 @@ export class PostgresStore {
         blocksOutRows,
         blocksInRows,
         mutesRows,
-        myReportsRows
+        myReportsRows,
+        modOpenRows
       ] = await Promise.all([
         this.q(
           `SELECT cp.conversation_id, cp.user_id, cp.is_muted, c.created_at
@@ -232,11 +285,14 @@ export class PostgresStore {
         this.q(`SELECT blocker_id FROM user_blocks WHERE blocked_id = $1`, [currentUser.id]),
         this.q(`SELECT muted_id FROM user_mutes WHERE muter_id = $1`, [currentUser.id]),
         this.q(
-          `SELECT id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status, created_at
+          `SELECT id, target_type, artwork_id, reported_user_id, comment_id, reporter_id, reason, details, status, created_at
            FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC LIMIT 50`,
           [currentUser.id]
-        )
+        ),
+        isMod ? this.q(`SELECT COUNT(*)::int AS cnt FROM reports WHERE status = 'OPEN'`) : Promise.resolve([{ cnt: 0 }])
       ]);
+
+      moderationOpenCount = Number(modOpenRows[0]?.cnt || 0);
 
       safety = {
         blocked_ids: blocksOutRows.map((r) => r.blocked_id),
@@ -381,6 +437,7 @@ export class PostgresStore {
       reports,
       saved_artworks: savedArtworks,
       muted_conversation_ids: mutedConversationIds,
+      moderation_open_count: moderationOpenCount,
       safety,
       facets: { styles, surfaces, statuses }
     };
@@ -626,11 +683,11 @@ export class PostgresStore {
         `INSERT INTO artworks (
           id, uploader_id, spot_id, transit_line_id, train_meta, artist_id,
           image_url, thumbnail_url, title, description, captured_at, status,
-          style, surface, tags, exif_stripped, panorama_confirmed, anonymous_upload, comments_disabled
+          style, surface, tags, exif_stripped, panorama_confirmed, no_persons_confirmed, anonymous_upload, comments_disabled
         ) VALUES (
           $1, $2, $3, $4, $5::jsonb, $6,
           $7, $8, $9, $10, $11, $12,
-          $13, $14, $15::jsonb, TRUE, TRUE, $16, $17
+          $13, $14, $15::jsonb, TRUE, TRUE, TRUE, $16, $17
         ) RETURNING ${ARTWORK_COLUMNS}`,
         [
           artworkId,
@@ -664,11 +721,18 @@ export class PostgresStore {
     }
   }
 
-  async deleteArtwork(userId, artworkId) {
-    const rows = await this.q(`SELECT id, uploader_id, spot_id FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+  async deleteArtwork(userId, artworkId, { forceModerator = false } = {}) {
+    const rows = await this.q(
+      `SELECT id, uploader_id, spot_id, image_url, thumbnail_url FROM artworks WHERE id = $1 LIMIT 1`,
+      [artworkId]
+    );
     if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
-    if (rows[0].uploader_id !== userId) {
+    if (!forceModerator && rows[0].uploader_id !== userId) {
       throw Object.assign(new Error('Nur der Uploader kann dieses Werk löschen.'), { statusCode: 403 });
+    }
+    const deletedMediaUrls = [rows[0].image_url];
+    if (rows[0].thumbnail_url && rows[0].thumbnail_url !== rows[0].image_url) {
+      deletedMediaUrls.push(rows[0].thumbnail_url);
     }
     await this.q(`DELETE FROM artworks WHERE id = $1`, [artworkId]);
     if (rows[0].spot_id) {
@@ -677,6 +741,16 @@ export class PostgresStore {
         await this.q(`DELETE FROM spots WHERE id = $1`, [rows[0].spot_id]);
       }
     }
+    return { ok: true, deletedMediaUrls };
+  }
+
+  async deleteComment(userId, commentId, { forceModerator = false } = {}) {
+    const rows = await this.q(`SELECT id, user_id FROM comments WHERE id = $1 LIMIT 1`, [commentId]);
+    if (rows.length === 0) throw Object.assign(new Error('Kommentar nicht gefunden.'), { statusCode: 404 });
+    if (!forceModerator && rows[0].user_id !== userId) {
+      throw Object.assign(new Error('Nur der Verfasser oder die Moderation kann diesen Kommentar löschen.'), { statusCode: 403 });
+    }
+    await this.q(`DELETE FROM comments WHERE id = $1`, [commentId]);
     return { ok: true };
   }
 
@@ -900,14 +974,104 @@ export class PostgresStore {
     await this.q(`DELETE FROM user_mutes WHERE muter_id = $1 AND muted_id = $2`, [userId, targetId]);
   }
 
-  async createReport(reporterId, { targetType, artworkId, reportedUserId, reason, details }) {
+  async createReport(
+    reporterId,
+    { targetType, artworkId, reportedUserId, commentId, targetUrl, reporterContact, goodFaithConfirmed = true, reason, details }
+  ) {
     const id = randomId('rep');
     const [row] = await this.q(
-      `INSERT INTO reports (id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN')
-       RETURNING id, target_type, artwork_id, reported_user_id, reporter_id, reason, details, status, created_at`,
-      [id, targetType, artworkId || null, reportedUserId || null, reporterId, reason, details || '']
+      `INSERT INTO reports (
+         id, target_type, artwork_id, reported_user_id, comment_id, reporter_id,
+         target_url, reporter_contact, good_faith_confirmed, reason, details, status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'OPEN')
+       RETURNING id, target_type, artwork_id, reported_user_id, comment_id, reporter_id,
+                 target_url, reason, details, status, created_at`,
+      [
+        id,
+        targetType,
+        artworkId || null,
+        reportedUserId || null,
+        commentId || null,
+        reporterId || null,
+        targetUrl || '',
+        reporterContact || '',
+        Boolean(goodFaithConfirmed),
+        reason,
+        details || ''
+      ]
     );
     return row;
+  }
+
+  async listModerationReports() {
+    const rows = await this.q(
+      `SELECT r.id, r.target_type, r.artwork_id, r.reported_user_id, r.comment_id, r.reporter_id,
+              r.target_url, r.reporter_contact, r.good_faith_confirmed, r.reason, r.details,
+              r.status, r.resolution_note, r.resolved_at, r.created_at,
+              a.title AS artwork_title, a.thumbnail_url AS artwork_thumbnail_url,
+              c.content AS comment_content,
+              ru.username AS reported_username,
+              rep.username AS reporter_username
+       FROM reports r
+       LEFT JOIN artworks a ON a.id = r.artwork_id
+       LEFT JOIN comments c ON c.id = r.comment_id
+       LEFT JOIN users ru ON ru.id = r.reported_user_id
+       LEFT JOIN users rep ON rep.id = r.reporter_id
+       ORDER BY (r.status = 'OPEN') DESC, r.created_at DESC
+       LIMIT 100`
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      target_type: r.target_type,
+      artwork_id: r.artwork_id || null,
+      artwork_title: r.artwork_title || null,
+      artwork_thumbnail_url: r.artwork_thumbnail_url || null,
+      comment_id: r.comment_id || null,
+      comment_content: r.comment_content || null,
+      reported_user_id: r.reported_user_id || null,
+      reported_username: r.reported_username || null,
+      reporter_id: r.reporter_id || null,
+      reporter_username: r.reporter_username || null,
+      target_url: r.target_url || '',
+      reporter_contact: r.reporter_contact || '',
+      good_faith_confirmed: Boolean(r.good_faith_confirmed),
+      reason: r.reason,
+      details: r.details || '',
+      status: r.status,
+      resolution_note: r.resolution_note || '',
+      resolved_at: toIsoTs(r.resolved_at),
+      created_at: toIsoTs(r.created_at)
+    }));
+  }
+
+  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '' }) {
+    const rows = await this.q(
+      `SELECT id, target_type, artwork_id, comment_id FROM reports WHERE id = $1 LIMIT 1`,
+      [reportId]
+    );
+    if (rows.length === 0) throw Object.assign(new Error('Meldung nicht gefunden.'), { statusCode: 404 });
+    const rep = rows[0];
+
+    let deletedMediaUrls = [];
+    if (action === 'DELETE_ARTWORK' && rep.artwork_id) {
+      const del = await this.deleteArtwork(moderatorId, rep.artwork_id, { forceModerator: true }).catch(() => null);
+      if (del?.deletedMediaUrls) deletedMediaUrls = del.deletedMediaUrls;
+    } else if (action === 'DELETE_COMMENT' && rep.comment_id) {
+      await this.deleteComment(moderatorId, rep.comment_id, { forceModerator: true }).catch(() => null);
+    }
+
+    const nextStatus = status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
+    const [updated] = await this.q(
+      `UPDATE reports
+       SET status = $2,
+           resolution_note = $3,
+           resolved_at = NOW(),
+           resolved_by = $4
+       WHERE id = $1
+       RETURNING id, status, resolution_note, resolved_at`,
+      [reportId, nextStatus, resolutionNote || '', moderatorId]
+    );
+    return { report: updated, deletedMediaUrls };
   }
 }

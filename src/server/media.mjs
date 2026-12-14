@@ -264,6 +264,39 @@ export async function readMediaObject(rawKey) {
   return { data: fs.readFileSync(fullPath), contentType };
 }
 
+export function extractMediaKey(urlOrKey) {
+  const raw = String(urlOrKey || '').trim();
+  const key = raw.startsWith('/api/media/') ? raw.slice('/api/media/'.length) : raw;
+  if (!/^[a-zA-Z0-9_.-]{6,120}$/.test(key) || key.includes('..')) return null;
+  return key;
+}
+
+export async function deleteMediaObject(urlOrKey) {
+  const key = extractMediaKey(urlOrKey);
+  if (!key) return false;
+
+  if (isNetlifyRuntime()) {
+    try {
+      const store = await getNetlifyBlobStore('spraymap-media');
+      await store.delete(key);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  try {
+    const dir = getLocalUploadsDir();
+    const fullPath = path.join(dir, key);
+    const metaPath = path.join(dir, `${key}.meta.json`);
+    if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 export async function readCachedTransitCell(cellKey) {
   const safeCell = String(cellKey || '').replace(/[^a-zA-Z0-9_,-]/g, '');
   if (!safeCell) return null;

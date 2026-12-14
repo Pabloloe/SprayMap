@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=11" />
+  <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
+  <link rel="stylesheet" href="/styles.css?v=12" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -71,10 +68,11 @@
           <div class="switcher-menu hidden" id="userSwitcherMenu"></div>
         </div>
 
+        <button class="icon-btn" id="openLegalBtn" title="Datenschutz, AGB & Meldestelle" aria-label="Datenschutz, AGB und Meldestelle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </button>
+
         <div class="guest-auth-bar" id="guestAuthBar">
-          <button class="icon-btn" id="openLegalBtn" title="Datenschutz & Rechtliches" aria-label="Datenschutz und Rechtliches">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          </button>
           <button class="btn btn-sm btn-ghost" id="openLoginBtn">Anmelden</button>
           <button class="btn btn-sm btn-primary" id="openRegisterBtn">Konto erstellen</button>
         </div>
@@ -93,6 +91,35 @@
         <div class="map-container-wrap">
           <div id="mapCanvas" class="map-canvas"></div>
           <div id="fallbackMap" class="fallback-map hidden"></div>
+
+          <!-- DSGVO Two-Click Consent Gate for External Map Tiles (CARTO / OSM) -->
+          <div id="mapConsentGate" class="map-consent-gate hidden" role="region" aria-label="Datenschutzhinweis zur interaktiven Karte">
+            <div class="map-consent-card">
+              <div class="map-consent-badge">Datenschutz & Transparenz</div>
+              <h2>Interaktive Stadtkarte laden</h2>
+              <p>
+                Für die Kartendarstellung werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code>, OpenStreetMap-Daten) geladen.
+                Dabei wird deine IP-Adresse an den Kartendienst übertragen. SPRAYMAP setzt <strong>keine Werbe- oder Tracking-Cookies</strong>.
+              </p>
+              <p class="subtle-meta">
+                Ohne Zustimmung werden keinerlei Verbindungen zu externen Kartendiensten aufgebaut — du kannst die Seite auch über „Entdecken“ nutzen.
+                Deine Wahl lässt sich jederzeit in den Datenschutz-Einstellungen widerrufen.
+              </p>
+              <div class="map-consent-actions">
+                <button type="button" class="btn btn-primary" id="acceptMapPersistBtn">Karte laden (merken)</button>
+                <button type="button" class="btn btn-ghost" id="acceptMapSessionBtn">Nur für diese Sitzung</button>
+              </div>
+              <div class="map-consent-links">
+                <button type="button" class="text-link" data-open-legal="privacy">Datenschutzerklärung</button>
+                <span>·</span>
+                <button type="button" class="text-link" data-open-legal="terms">AGB & Regeln</button>
+                <span>·</span>
+                <button type="button" class="text-link" data-open-legal="disclaimer">Disclaimer</button>
+                <span>·</span>
+                <button type="button" class="text-link" data-open-legal="report">Inhalt melden (ohne Konto)</button>
+              </div>
+            </div>
+          </div>
 
           <!-- Clean Top Map Controls -->
           <div class="map-overlay-top">
@@ -516,10 +543,17 @@
             </div>
           </details>
 
-          <label class="inline-check legal-check">
-            <input type="checkbox" id="uploadPanoramaCheck" required checked />
-            <span>Selbst fotografiert von öffentlich zugänglichem Ort (§ 59 UrhG).</span>
-          </label>
+          <div class="legal-check-group">
+            <div class="mini-label" style="margin-bottom:6px;color:var(--text)">Pflichtbestätigungen vor Veröffentlichung *</div>
+            <label class="inline-check legal-check">
+              <input type="checkbox" id="uploadPanoramaCheck" required />
+              <span><strong>Eigenaufnahme & § 59 UrhG:</strong> Selbst vom öffentlich zugänglichen Raum fotografiert (kein Privatgrundstück / kein Gleisbetreten, keine fremden Fotos).</span>
+            </label>
+            <label class="inline-check legal-check">
+              <input type="checkbox" id="uploadNoPersonsCheck" required />
+              <span><strong>Keine erkennbaren Personen & keine Hassrede (§ 22 KUG / DSGVO):</strong> Keine Gesichter/Personen, keine Kfz-Kennzeichen, keine privaten Wohnräume und keine Hassrede oder verbotenen Symbole im Bild.</span>
+            </label>
+          </div>
 
           <div class="modal-footer-inline">
             <button type="button" class="btn btn-ghost" data-close-modal="uploadModal">Abbrechen</button>
@@ -652,24 +686,51 @@
             <div class="color-swatches" id="regAvatarSwatches"></div>
             <input type="hidden" id="regAvatarColor" value="#30a46c" />
           </div>
+          <div class="legal-check-group">
+            <label class="inline-check legal-check">
+              <input type="checkbox" id="regMinAgeCheck" required />
+              <span>Ich bin mindestens <strong>16 Jahre alt</strong> (Art. 8 DSGVO).</span>
+            </label>
+            <label class="inline-check legal-check">
+              <input type="checkbox" id="regTermsCheck" required />
+              <span>
+                Ich akzeptiere die <button type="button" class="text-link" data-open-legal="terms">AGB & Community-Regeln</button>
+                (u. a. Verbot von Hassrede & erkennbaren Personen) und habe die
+                <button type="button" class="text-link" data-open-legal="privacy">Datenschutzerklärung</button>
+                und den <button type="button" class="text-link" data-open-legal="disclaimer">Disclaimer</button> gelesen.
+              </span>
+            </label>
+          </div>
           <button type="submit" class="btn btn-primary" id="regSubmitBtn" style="width:100%;margin-top:4px">Anonymes Konto erstellen</button>
         </form>
       </div>
     </div>
   </div>
 
-  <!-- ==================== MODAL: LEGAL (DATENSCHUTZ / REGELN / IMPRESSUM) ==================== -->
+  <!-- ==================== ALWAYS-VISIBLE LEGAL & DSA REPORT BAR (USERS & NON-USERS) ==================== -->
+  <footer class="legal-corner-bar" aria-label="Rechtliches und Meldestelle">
+    <button type="button" data-open-legal="privacy">Datenschutz</button>
+    <span aria-hidden="true">·</span>
+    <button type="button" data-open-legal="terms">AGB</button>
+    <span aria-hidden="true">·</span>
+    <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+    <span aria-hidden="true">·</span>
+    <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+  </footer>
+
+  <!-- ==================== MODAL: LEGAL (DATENSCHUTZ / AGB / DISCLAIMER / MELDESTELLE) ==================== -->
   <div class="modal-backdrop hidden" id="legalModal">
-    <div class="modal modal-md">
+    <div class="modal modal-lg">
       <div class="modal-header">
-        <h2>Datenschutz, Regeln & Impressum</h2>
+        <h2>Datenschutz, AGB, Disclaimer & Meldestelle</h2>
         <button class="icon-close" data-close-modal="legalModal" aria-label="Schließen">✕</button>
       </div>
       <div class="modal-body">
         <div class="profile-tabs" style="margin-bottom:14px">
-          <button type="button" class="btn-chip active" data-legal-tab="privacy">Datenschutz</button>
-          <button type="button" class="btn-chip" data-legal-tab="rules">Regeln & § 59 UrhG</button>
-          <button type="button" class="btn-chip" data-legal-tab="imprint">Impressum</button>
+          <button type="button" class="btn-chip active" data-legal-tab="privacy">Datenschutz (DSGVO)</button>
+          <button type="button" class="btn-chip" data-legal-tab="terms">AGB & Regeln</button>
+          <button type="button" class="btn-chip" data-legal-tab="disclaimer">Disclaimer & Moderation</button>
+          <button type="button" class="btn-chip" data-legal-tab="report">Inhalt melden (ohne Konto)</button>
         </div>
         <div id="legalTabContent" class="legal-content"></div>
       </div>
@@ -678,7 +739,7 @@
 
   <div id="toastStack" class="toast-stack"></div>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-  <script src="/app.js?v=11"></script>
+  <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
+  <script src="/app.js?v=12"></script>
 </body>
 </html>

@@ -26,13 +26,33 @@ import {
   verifyPassword
 } from './security.mjs';
 import {
+  deleteMediaObject,
   readCachedTransitCell,
   readMediaObject,
   saveUploadedImage,
   writeCachedTransitCell
 } from './media.mjs';
+import {
+  ALLOWED_REPORT_REASONS,
+  TERMS_VERSION,
+  checkContentSafety,
+  isModerator
+} from './moderation.mjs';
 
 const ALLOWED_STATUSES = new Set(['ACTIVE', 'OVERPAINTED', 'REMOVED', 'FADED', 'ROLLING', 'BUFFED']);
+
+async function purgeMediaUrls(urls) {
+  if (!Array.isArray(urls) || urls.length === 0) return;
+  await Promise.all(urls.filter(Boolean).map((u) => deleteMediaObject(u).catch(() => false)));
+}
+
+function requireModerator(user) {
+  const me = requireAuth(user);
+  if (!isModerator(me)) {
+    throw Object.assign(new Error('Nur für die Moderation freigeschaltet.'), { statusCode: 403 });
+  }
+  return me;
+}
 
 async function readJson(req) {
   try {
@@ -133,10 +153,19 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Zu viele Registrierungsversuche. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
+      if (body.terms_accepted !== true) {
+        return jsonResponse({ error: 'Bitte akzeptiere die Nutzungsbedingungen (AGB) und nimm die Datenschutzerklärung zur Kenntnis.' }, 400);
+      }
+      if (body.min_age_confirmed !== true) {
+        return jsonResponse({ error: 'Für die Registrierung musst du mindestens 16 Jahre alt sein (Art. 8 DSGVO).' }, 400);
+      }
       const uCheck = validateUsername(body.username);
       if (!uCheck.ok) return jsonResponse({ error: uCheck.error }, 400);
       const pCheck = validatePassword(body.password);
       if (!pCheck.ok) return jsonResponse({ error: pCheck.error }, 400);
+      const cleanBio = sanitizeText(body.bio, 240);
+      const safetyCheck = checkContentSafety(uCheck.username, cleanBio);
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
 
       const existing = await store.getUserByUsernameLower(uCheck.lower);
       if (existing) {
@@ -152,10 +181,11 @@ export async function handleApiRequest(req, context = null) {
         username: uCheck.username,
         usernameLower: uCheck.lower,
         passwordHash,
-        bio: sanitizeText(body.bio, 240),
+        bio: cleanBio,
         avatarColor,
         avatarText,
-        avatarInitials: makeInitials(uCheck.username)
+        avatarInitials: makeInitials(uCheck.username),
+        termsVersion: TERMS_VERSION
       });
 
       const rawToken = generateSessionToken();
@@ -214,7 +244,11 @@ export async function handleApiRequest(req, context = null) {
       const body = await readJson(req);
 
       const patch = {};
-      if (body.bio !== undefined) patch.bio = sanitizeText(body.bio, 240);
+      if (body.bio !== undefined) {
+        patch.bio = sanitizeText(body.bio, 240);
+        const safetyCheck = checkContentSafety(patch.bio);
+        if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+      }
       if (body.avatar_color !== undefined) {
         patch.avatarColor = sanitizeHexColor(body.avatar_color, me.avatar_color);
         patch.avatarText = getContrastingTextColor(patch.avatarColor);
@@ -236,13 +270,23 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ok: true, state });
     }
 
+    if (method === 'GET' && pathname === '/api/users/me/export') {
+      const me = requireAuth(authUser);
+      const exported = await store.exportUserData(me.id);
+      return jsonResponse(exported, 200, {
+        'Content-Disposition': `attachment; filename="spraymap-datenexport-${me.username}.json"`
+      });
+    }
+
     if (method === 'DELETE' && pathname === '/api/users/me') {
       const me = requireAuth(authUser);
       const body = await readJson(req);
       if (!verifyPassword(String(body.password || ''), me.password_hash)) {
         return jsonResponse({ error: 'Passwort zur Bestätigung ist nicht korrekt.' }, 403);
       }
-      await store.deleteUserAccount(me.id);
+      const deleteUploads = body.delete_uploads !== false;
+      const result = await store.deleteUserAccount(me.id, { deleteUploads });
+      await purgeMediaUrls(result?.deletedMediaUrls);
       const state = await store.getBootstrapState(null);
       return jsonResponse(
         { ok: true, state },
@@ -288,12 +332,29 @@ export async function handleApiRequest(req, context = null) {
       const body = await readJson(req);
       const title = sanitizeText(body.title, 90);
       if (!title) return jsonResponse({ error: 'Titel ist erforderlich.' }, 400);
-      if (!body.panorama_confirmed) {
+      if (body.panorama_confirmed !== true) {
         return jsonResponse({ error: 'Bitte bestätige Eigenaufnahme & Panoramafreiheit (§ 59 UrhG).' }, 400);
+      }
+      if (body.no_persons_confirmed !== true) {
+        return jsonResponse({ error: 'Bitte bestätige, dass keine erkennbaren Personen, keine Kfz-Kennzeichen und keine verbotenen Inhalte im Bild sind (§ 22 KUG / DSGVO).' }, 400);
       }
       if (!body.image_data_url) {
         return jsonResponse({ error: 'Bitte wähle ein Foto zum Hochladen aus.' }, 400);
       }
+
+      const descriptionClean = sanitizeText(body.description, 1000);
+      const addressClean = sanitizeText(body.address_label, 120) || 'Kartierter Spot';
+      const districtClean = sanitizeText(body.district, 60);
+      const artistClean = sanitizeText(body.artist_name, 60);
+      const crewClean = sanitizeText(body.crew, 40);
+      const tags = String(body.tags || '')
+        .split(',')
+        .map((t) => t.trim().replace(/^#/, '').toLowerCase().slice(0, 32))
+        .filter(Boolean)
+        .slice(0, 12);
+
+      const safetyCheck = checkContentSafety(title, descriptionClean, addressClean, districtClean, artistClean, crewClean, tags.join(' '));
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
 
       const savedMain = await saveUploadedImage(body.image_data_url, 'art');
       if (!savedMain.ok) return jsonResponse({ error: savedMain.error }, 400);
@@ -311,12 +372,6 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Gültige GPS-Koordinaten auf der Karte wählen.' }, 400);
       }
 
-      const tags = String(body.tags || '')
-        .split(',')
-        .map((t) => t.trim().replace(/^#/, '').toLowerCase().slice(0, 32))
-        .filter(Boolean)
-        .slice(0, 12);
-
       const capturedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(body.captured_at || ''))
         ? String(body.captured_at)
         : new Date().toISOString().slice(0, 10);
@@ -329,8 +384,8 @@ export async function handleApiRequest(req, context = null) {
         markPreviousOverpainted: Boolean(body.mark_previous_overpainted),
         lat,
         lng,
-        addressLabel: sanitizeText(body.address_label, 120) || 'Kartierter Spot',
-        district: sanitizeText(body.district, 60),
+        addressLabel: addressClean,
+        district: districtClean,
         spotDescription: sanitizeText(body.spot_description, 240),
         transitLineId: body.transit_line_id || null,
         osmLine: body.osm_line || null,
@@ -338,12 +393,12 @@ export async function handleApiRequest(req, context = null) {
         trainFormat: sanitizeText(body.train_format, 40),
         sightingStation: sanitizeText(body.sighting_station, 80),
         title,
-        description: sanitizeText(body.description, 1000),
+        description: descriptionClean,
         capturedAt,
         style: sanitizeText(body.style, 40),
         surface: sanitizeText(body.surface, 40),
-        artistName: sanitizeText(body.artist_name, 60),
-        crew: sanitizeText(body.crew, 40),
+        artistName: artistClean,
+        crew: crewClean,
         isOwnArtwork: Boolean(body.is_own_artwork),
         anonymousUpload: Boolean(body.anonymous_upload),
         commentsDisabled: Boolean(body.comments_disabled),
@@ -354,11 +409,12 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ artwork, state }, 201);
     }
 
-    // ==================== DELETE OWN ARTWORK ====================
+    // ==================== DELETE OWN ARTWORK (OR MODERATOR TAKEDOWN) ====================
     const deleteAwMatch = pathname.match(/^\/api\/artworks\/([^/]+)$/);
     if (method === 'DELETE' && deleteAwMatch) {
       const me = requireAuth(authUser);
-      await store.deleteArtwork(me.id, deleteAwMatch[1]);
+      const delRes = await store.deleteArtwork(me.id, deleteAwMatch[1], { forceModerator: isModerator(me) });
+      await purgeMediaUrls(delRes?.deletedMediaUrls);
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, state });
     }
@@ -413,12 +469,22 @@ export async function handleApiRequest(req, context = null) {
       const body = await readJson(req);
       const content = sanitizeText(body.content, 600);
       if (!content) return jsonResponse({ error: 'Kommentar darf nicht leer sein.' }, 400);
+      const safetyCheck = checkContentSafety(content);
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
       const comment = await store.addComment(me.id, commentMatch[1], {
         parentCommentId: body.parent_comment_id || null,
         content
       });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ comment, state }, 201);
+    }
+
+    const deleteCmtMatch = pathname.match(/^\/api\/comments\/([^/]+)$/);
+    if (method === 'DELETE' && deleteCmtMatch) {
+      const me = requireAuth(authUser);
+      await store.deleteComment(me.id, deleteCmtMatch[1], { forceModerator: isModerator(me) });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, state });
     }
 
     // ==================== SAVED LISTS ====================
@@ -449,6 +515,8 @@ export async function handleApiRequest(req, context = null) {
       if (!text && !sharedArtworkId) {
         return jsonResponse({ error: 'Nachricht oder geteilter Beitrag erforderlich.' }, 400);
       }
+      const safetyCheck = checkContentSafety(text);
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
       const result = await store.sendMessage(me.id, {
         recipientId: body.recipient_id || null,
         conversationId: body.conversation_id || null,
@@ -526,22 +594,81 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ state });
     }
 
+    // ==================== DSA ART. 16 NOTICE-AND-TAKEDOWN (NUTZER & NICHT-NUTZER!) ====================
     if (method === 'POST' && pathname === '/api/reports') {
-      const me = requireAuth(authUser);
-      if (!checkRateLimit(`rep:${me.id}`, 10, 15 * 60 * 1000)) {
-        return jsonResponse({ error: 'Zu viele Meldungen in kurzer Zeit.' }, 429);
+      const rateKey = authUser ? `rep:${authUser.id}` : `rep:ip:${ip}`;
+      if (!checkRateLimit(rateKey, 10, 15 * 60 * 1000)) {
+        return jsonResponse({ error: 'Zu viele Meldungen in kurzer Zeit. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
-      const targetType = body.target_type === 'USER' ? 'USER' : 'ARTWORK';
-      const report = await store.createReport(me.id, {
+      const rawType = String(body.target_type || 'GENERAL').toUpperCase();
+      const targetType = ['ARTWORK', 'USER', 'COMMENT', 'GENERAL'].includes(rawType) ? rawType : 'GENERAL';
+      const rawReason = String(body.reason || 'SONSTIGES').toUpperCase();
+      const reason = ALLOWED_REPORT_REASONS.has(rawReason) ? rawReason : 'SONSTIGES';
+      const details = sanitizeText(body.details, 1200);
+      const targetUrl = sanitizeText(body.target_url, 300);
+      const reporterContact = sanitizeText(body.reporter_contact, 160);
+
+      if (body.good_faith_confirmed === false) {
+        return jsonResponse({ error: 'Bitte bestätige die Richtigkeit deiner Angaben nach bestem Wissen und Gewissen (Art. 16 DSA).' }, 400);
+      }
+      if (targetType === 'GENERAL' && details.length < 10) {
+        return jsonResponse({ error: 'Bitte beschreibe kurz (mind. 10 Zeichen), welcher Inhalt oder Verstoß gemeldet wird.' }, 400);
+      }
+
+      const report = await store.createReport(authUser ? authUser.id : null, {
         targetType,
-        artworkId: targetType === 'ARTWORK' ? body.artwork_id : null,
-        reportedUserId: targetType === 'USER' ? body.reported_user_id : null,
-        reason: sanitizeText(body.reason, 60) || 'SONSTIGES',
-        details: sanitizeText(body.details, 600)
+        artworkId: targetType === 'ARTWORK' && body.artwork_id ? String(body.artwork_id) : null,
+        reportedUserId: targetType === 'USER' && body.reported_user_id ? String(body.reported_user_id) : null,
+        commentId: targetType === 'COMMENT' && body.comment_id ? String(body.comment_id) : null,
+        targetUrl,
+        reporterContact,
+        goodFaithConfirmed: true,
+        reason,
+        details
       });
-      const state = await store.getBootstrapState(me.id);
-      return jsonResponse({ report, state }, 201);
+      const state = await store.getBootstrapState(authUser ? authUser.id : null);
+      return jsonResponse({ report, receipt_id: report.id, state }, 201);
+    }
+
+    // ==================== MODERATION QUEUE & TAKEDOWN (MODERATOR / ADMIN) ====================
+    if (method === 'GET' && pathname === '/api/moderation/reports') {
+      requireModerator(authUser);
+      const reports = await store.listModerationReports();
+      return jsonResponse({ reports });
+    }
+
+    const resolveModReportMatch = pathname.match(/^\/api\/moderation\/reports\/([^/]+)\/resolve$/);
+    if (method === 'POST' && resolveModReportMatch) {
+      const mod = requireModerator(authUser);
+      const body = await readJson(req);
+      const action = ['DELETE_ARTWORK', 'DELETE_COMMENT', 'NONE'].includes(body.action) ? body.action : 'NONE';
+      const status = body.status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
+      const result = await store.resolveModerationReport(mod.id, resolveModReportMatch[1], {
+        status,
+        action,
+        resolutionNote: sanitizeText(body.resolution_note, 500)
+      });
+      await purgeMediaUrls(result?.deletedMediaUrls);
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, report: result.report, state });
+    }
+
+    const modDelAwMatch = pathname.match(/^\/api\/moderation\/artworks\/([^/]+)$/);
+    if (method === 'DELETE' && modDelAwMatch) {
+      const mod = requireModerator(authUser);
+      const delRes = await store.deleteArtwork(mod.id, modDelAwMatch[1], { forceModerator: true });
+      await purgeMediaUrls(delRes?.deletedMediaUrls);
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, state });
+    }
+
+    const modDelCmtMatch = pathname.match(/^\/api\/moderation\/comments\/([^/]+)$/);
+    if (method === 'DELETE' && modDelCmtMatch) {
+      const mod = requireModerator(authUser);
+      await store.deleteComment(mod.id, modDelCmtMatch[1], { forceModerator: true });
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, state });
     }
 
     return jsonResponse({ error: 'Endpunkt nicht gefunden.' }, 404);

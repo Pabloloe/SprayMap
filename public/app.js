@@ -66,11 +66,13 @@ const CITY_VIEWS = {
   zagreb: { label: 'Zagreb', center: [15.982, 45.815], zoom: 12.3 }
 };
 
+// Nur EU-nahe Overpass-Endpunkte (keine Drittland-Server wie mail.ru)
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+  'https://overpass.kumi.systems/api/interpreter'
 ];
+
+const MAP_CONSENT_KEY = 'spraymap_map_consent_v1';
 
 const SVG = {
   bookmark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
@@ -104,6 +106,8 @@ const state = {
   messages: [],
   statusRequests: [],
   reports: [],
+  moderationOpenCount: 0,
+  sessionMapConsent: false,
   savedArtworks: [],
   mutedConversationIds: [],
   safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
@@ -457,6 +461,7 @@ function applyBootstrap(data) {
   state.messages = data.messages || [];
   state.statusRequests = data.status_requests || [];
   state.reports = data.reports || [];
+  state.moderationOpenCount = Number(data.moderation_open_count || 0);
   state.savedArtworks = data.saved_artworks || [];
   state.mutedConversationIds = data.muted_conversation_ids || [];
   state.safety = data.safety || { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
@@ -474,14 +479,70 @@ function applyBootstrap(data) {
   renderProfile();
 }
 
+function isModeratorUser() {
+  return Boolean(state.currentUser && (state.currentUser.role === 'MODERATOR' || state.currentUser.role === 'ADMIN'));
+}
+
+function hasMapConsent() {
+  if (state.sessionMapConsent) return true;
+  try {
+    return window.localStorage.getItem(MAP_CONSENT_KEY) === 'granted';
+  } catch (_) {
+    return false;
+  }
+}
+
+function updateMapConsentGateUI() {
+  const gate = byId('mapConsentGate');
+  if (!gate) return;
+  gate.classList.toggle('hidden', hasMapConsent());
+}
+
+function grantMapConsent(persist = true) {
+  state.sessionMapConsent = true;
+  if (persist) {
+    try {
+      window.localStorage.setItem(MAP_CONSENT_KEY, 'granted');
+    } catch (_) {}
+  }
+  updateMapConsentGateUI();
+  if (!state.map && !state.useFallbackMap) {
+    initMap();
+  }
+  toast(persist ? 'Interaktive Karte geladen (Einwilligung gespeichert).' : 'Interaktive Karte für diese Sitzung geladen.');
+}
+
+function revokeMapConsent() {
+  state.sessionMapConsent = false;
+  try {
+    window.localStorage.removeItem(MAP_CONSENT_KEY);
+  } catch (_) {}
+  abortActiveOsmFetches();
+  if (state.map) {
+    try { state.map.remove(); } catch (_) {}
+    state.map = null;
+    state.mapStyleLoaded = false;
+  }
+  if (state.miniMap) {
+    try { state.miniMap.remove(); } catch (_) {}
+    state.miniMap = null;
+    state.miniMapMarker = null;
+  }
+  updateMapConsentGateUI();
+  toast('Karten-Einwilligung widerrufen. Es werden keine externen Kartendienste mehr geladen.');
+}
+
 // ==================== INIT ====================
 async function init() {
   loadOsmCacheFromStorage();
   bindStaticEvents();
+  updateMapConsentGateUI();
   try {
     const data = await api('/api/bootstrap');
     applyBootstrap(data);
-    initMap();
+    if (hasMapConsent()) {
+      initMap();
+    }
 
     // Optionaler Deep-Link ?profile=username
     const params = new URLSearchParams(window.location.search);
@@ -714,7 +775,8 @@ async function fetchOsmTransitForViewport(overrideCenter = null, overrideLabel =
   } catch (_) {}
 
   // STEP 2: Fallback to live Overpass ONLY for unknown towns outside the 48 pre-fetched local cities,
-  // then persist result permanently to the local server disk cache!
+  // and ONLY if the visitor explicitly consented to external map services!
+  if (!hasMapConsent()) return;
   const bbox = `${s},${w},${n},${e}`;
   const query = `[out:json][timeout:15];
 (
@@ -1939,9 +2001,16 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
         </button>
         <button class="btn btn-sm btn-ghost" id="shareArtworkBtn">${SVG.share}<span>Teilen</span></button>
         ${
-          artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId)
-            ? `<button class="btn btn-sm btn-danger" id="deleteArtworkBtn" aria-label="Werk löschen">Löschen</button>`
-            : `<button class="btn btn-sm btn-ghost" id="reportArtworkBtn" aria-label="Melden">${SVG.flag}</button>`
+          artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId) || isModeratorUser()
+            ? `<button class="btn btn-sm btn-danger" id="deleteArtworkBtn" aria-label="Werk löschen">${
+                isModeratorUser() && !artwork.is_mine && artwork.uploader_id !== state.activeUserId ? 'Mod: Entfernen' : 'Löschen'
+              }</button>`
+            : ''
+        }
+        ${
+          !(artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId))
+            ? `<button class="btn btn-sm btn-ghost" id="reportArtworkBtn" title="Inhalt melden (auch ohne Konto)" aria-label="Inhalt melden">${SVG.flag}</button>`
+            : ''
         }
       </div>
     </div>
@@ -2008,6 +2077,18 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
   container.querySelectorAll('[data-unmute-user]').forEach((btn) => btn.addEventListener('click', () => unmuteUser(btn.dataset.unmuteUser)));
   container.querySelectorAll('[data-block-user]').forEach((btn) => btn.addEventListener('click', () => confirmBlockUser(btn.dataset.blockUser)));
   container.querySelectorAll('[data-report-user]').forEach((btn) => btn.addEventListener('click', () => openReportModal({ type: 'USER', userId: btn.dataset.reportUser })));
+  container.querySelectorAll('[data-report-comment]').forEach((btn) =>
+    btn.addEventListener('click', () => openReportModal({ type: 'COMMENT', commentId: btn.dataset.reportComment, artworkId: artwork.id }))
+  );
+  container.querySelectorAll('[data-delete-comment]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/comments/${encodeURIComponent(btn.dataset.deleteComment)}`, { method: 'DELETE' });
+        applyBootstrap(res.state);
+        toast('Kommentar entfernt.');
+      } catch (err) { toast(err.message, true); }
+    })
+  );
 
   container.querySelectorAll('[data-reply-to]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2234,7 +2315,7 @@ function confirmDeleteArtwork(artwork) {
   const body = byId('confirmBody');
   body.innerHTML = `
     <p class="muted" style="margin-bottom:16px">
-      „${esc(artwork.title)}“ inklusive aller Kommentare und Bewertungen wird dauerhaft entfernt.
+      „${esc(artwork.title)}“ inklusive Bilddatei, aller Kommentare und Bewertungen wird dauerhaft entfernt.
     </p>
     <div style="display:flex;justify-content:flex-end;gap:8px">
       <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
@@ -2335,19 +2416,29 @@ function renderCommentThread(comment, allComments) {
       <p class="comment-body">${esc(comment.content)}</p>
       <div class="comment-footer">
         <button type="button" class="text-link" data-reply-to="${esc(comment.id)}">Antworten</button>
-        ${
-          !isMe
-            ? `<span class="comment-safety-actions">
-                <button type="button" class="comment-safety-btn" data-mute-user="${esc(comment.user_id)}">Stumm</button>
-                <button type="button" class="comment-safety-btn" data-block-user="${esc(comment.user_id)}">Blockieren</button>
-                <button type="button" class="comment-safety-btn" data-report-user="${esc(comment.user_id)}">Melden</button>
-              </span>`
-            : ''
-        }
+        <span class="comment-safety-actions">
+          ${
+            !isMe && isSignedIn()
+              ? `<button type="button" class="comment-safety-btn" data-mute-user="${esc(comment.user_id)}">Stumm</button>
+                 <button type="button" class="comment-safety-btn" data-block-user="${esc(comment.user_id)}">Blockieren</button>`
+              : ''
+          }
+          ${
+            !isMe
+              ? `<button type="button" class="comment-safety-btn" data-report-comment="${esc(comment.id)}">Melden</button>`
+              : ''
+          }
+          ${
+            isMe || isModeratorUser()
+              ? `<button type="button" class="comment-safety-btn" style="color:var(--red)" data-delete-comment="${esc(comment.id)}">${isModeratorUser() && !isMe ? 'Mod: Löschen' : 'Löschen'}</button>`
+              : ''
+          }
+        </span>
       </div>
       ${replies
         .map((r) => {
           const rAuthor = getUser(r.user_id);
+          const rIsMe = r.user_id === state.activeUserId;
           if (isUserMuted(r.user_id)) return `<div class="muted-placeholder" style="margin-left:18px;margin-top:8px">Antwort ausgeblendet</div>`;
           return `
           <div class="comment-item comment-reply">
@@ -2359,6 +2450,12 @@ function renderCommentThread(comment, allComments) {
               <span class="subtle-meta">${formatDateDE(r.created_at)}</span>
             </div>
             <p class="comment-body">${esc(r.content)}</p>
+            <div class="comment-footer" style="margin-top:4px">
+              <span class="comment-safety-actions">
+                ${!rIsMe ? `<button type="button" class="comment-safety-btn" data-report-comment="${esc(r.id)}">Melden</button>` : ''}
+                ${rIsMe || isModeratorUser() ? `<button type="button" class="comment-safety-btn" style="color:var(--red)" data-delete-comment="${esc(r.id)}">Löschen</button>` : ''}
+              </span>
+            </div>
           </div>
         `;
         })
@@ -2927,7 +3024,7 @@ function renderProfile() {
           <button type="button" class="btn btn-primary" id="profGuestRegisterBtn">Konto erstellen</button>
           <button type="button" class="btn btn-ghost" id="profGuestLoginBtn">Anmelden</button>
         </div>
-        <button type="button" class="text-link" id="profGuestLegalBtn" style="margin-top:8px">Datenschutz, Regeln & Impressum</button>
+        <button type="button" class="text-link" id="profGuestLegalBtn" style="margin-top:8px">Datenschutz, AGB, Disclaimer & Meldestelle</button>
       </div>
     `;
     byId('profGuestRegisterBtn')?.addEventListener('click', () => openAuthModal('register'));
@@ -3115,6 +3212,27 @@ function renderProfile() {
   });
 
   byId('settingsLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
+  byId('settingsExportDataBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/users/me/export', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error('Datenexport fehlgeschlagen.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `spraymap-datenexport-${state.currentUser ? state.currentUser.username : 'konto'}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast('Datenexport heruntergeladen (Art. 20 DSGVO).');
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('settingsMapConsentBtn')?.addEventListener('click', () => {
+    if (hasMapConsent()) revokeMapConsent();
+    else grantMapConsent(true);
+    renderProfile();
+  });
   byId('settingsLogoutBtn')?.addEventListener('click', () => logoutCurrentUser());
   byId('settingsDeleteAccountBtn')?.addEventListener('click', () => confirmDeleteAccount());
 }
@@ -3215,10 +3333,14 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
       </div>
 
       <div class="safety-card danger-zone" style="grid-column:1 / -1">
-        <h3>Konto & Rechtliches</h3>
+        <h3>Konto, Datenschutz & Rechte (DSGVO)</h3>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn btn-sm btn-ghost" id="settingsLegalBtn">Datenschutz, Regeln & Impressum</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="settingsLegalBtn">Datenschutz, AGB & Meldestelle</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="settingsExportDataBtn">Daten exportieren (JSON)</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="settingsMapConsentBtn">${
+              hasMapConsent() ? 'Karten-Einwilligung widerrufen' : 'Externe Karte aktivieren'
+            }</button>
             <button type="button" class="btn btn-sm btn-ghost" id="settingsLogoutBtn">Abmelden</button>
           </div>
           <button type="button" class="btn btn-sm btn-danger" id="settingsDeleteAccountBtn">Konto dauerhaft löschen</button>
@@ -3234,9 +3356,13 @@ function confirmDeleteAccount() {
   const body = byId('confirmBody');
   body.innerHTML = `
     <p class="muted" style="margin-bottom:12px">
-      Dein Account (@${esc(state.currentUser.username)}), deine gespeicherten Listen, Chats und Sitzungen werden dauerhaft entfernt.
+      Dein Account (@${esc(state.currentUser.username)}), deine gespeicherten Listen, Chats, Kommentare und Sitzungen werden dauerhaft entfernt (Art. 17 DSGVO).
     </p>
     <form id="confirmDeleteAccountForm" style="display:flex;flex-direction:column;gap:12px">
+      <label class="inline-check">
+        <input type="checkbox" id="deleteAccountUploadsCheck" checked />
+        <span>Auch alle meine hochgeladenen Fotos & Bilddateien endgültig löschen</span>
+      </label>
       <div>
         <label class="mini-label">Passwort zur Bestätigung *</label>
         <input type="password" id="deleteAccountPassword" class="input-dark" required autocomplete="current-password" />
@@ -3253,14 +3379,17 @@ function confirmDeleteAccount() {
     try {
       const res = await api('/api/users/me', {
         method: 'DELETE',
-        body: JSON.stringify({ password: byId('deleteAccountPassword').value })
+        body: JSON.stringify({
+          password: byId('deleteAccountPassword').value,
+          delete_uploads: byId('deleteAccountUploadsCheck').checked
+        })
       });
       byId('confirmModal').classList.add('hidden');
       state.profileUserId = null;
       state.activeConversationId = null;
       applyBootstrap(res.state);
       switchView('map');
-      toast('Konto wurde gelöscht.');
+      toast('Konto und Daten wurden dauerhaft gelöscht.');
     } catch (err) {
       toast(err.message, true);
     }
@@ -3450,7 +3579,9 @@ function openUploadModal(opts = {}) {
 
   byId('uploadForm').reset();
   byId('uploadCapturedAt').value = new Date().toISOString().slice(0, 10);
-  byId('uploadPanoramaCheck').checked = true;
+  // Pflichtbestätigungen niemals vorangekreuzt (BGH / EuGH Planet49: aktive Einwilligung erforderlich)
+  byId('uploadPanoramaCheck').checked = false;
+  byId('uploadNoPersonsCheck').checked = false;
   if (startTransit) byId('uploadAnonymousCheck').checked = true;
 
   byId('artistDatalist').innerHTML = state.artists.map((a) => `<option value="${esc(a.name)}"></option>`).join('');
@@ -3508,6 +3639,20 @@ function initUploadMiniMap(lat, lng) {
   const container = byId('uploadMiniMap');
   if (typeof window.maplibregl === 'undefined') {
     container.innerHTML = `<div class="muted" style="padding:18px;text-align:center">Karte nicht verfügbar.</div>`;
+    return;
+  }
+  if (!hasMapConsent()) {
+    container.innerHTML = `
+      <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:14px;text-align:center">
+        <span class="muted" style="font-size:12px">Für die Karten-Vorschau werden Kacheln von CARTO geladen.</span>
+        <button type="button" class="btn btn-sm btn-ghost" id="miniMapConsentBtn">Karten-Vorschau laden</button>
+      </div>
+    `;
+    byId('miniMapConsentBtn')?.addEventListener('click', () => {
+      grantMapConsent(false);
+      container.innerHTML = '';
+      initUploadMiniMap(lat, lng);
+    });
     return;
   }
 
@@ -3711,36 +3856,83 @@ function openShareModal(artworkId) {
   byId('shareModal').classList.remove('hidden');
 }
 
+const REPORT_REASONS_HTML = `
+  <option value="PERSON_ERKENNBAR">Erkennbare Person, Gesicht oder Kfz-Kennzeichen (§ 22 KUG / DSGVO)</option>
+  <option value="HASSREDE_SYMBOLE">Hassrede, Volksverhetzung oder verfassungsfeindliche Symbole (§§ 86a, 130 StGB)</option>
+  <option value="STRAFTAT_GEWALT">Bedrohung, Gewaltverherrlichung oder Aufruf zu Straftaten</option>
+  <option value="DOXXING_PRIVATSPHAERE">Veröffentlichung privater Daten, Klarnamen oder Privatgrundstücke</option>
+  <option value="URHEBERRECHT">Urheberrechtsverletzung / keine Panoramafreiheit (§ 59 UrhG)</option>
+  <option value="BELEIDIGUNG_SPAM">Beleidigung, Belästigung oder Spam</option>
+  <option value="SONSTIGES">Sonstiger Rechtsverstoß / Löschantrag</option>
+`;
+
+const REPORT_REASON_LABELS = {
+  PERSON_ERKENNBAR: 'Erkennbare Person / Kennzeichen (§ 22 KUG)',
+  HASSREDE_SYMBOLE: 'Hassrede / Verbotene Symbole (§§ 86a, 130 StGB)',
+  STRAFTAT_GEWALT: 'Drohung / Gewalt / Straftat',
+  DOXXING_PRIVATSPHAERE: 'Privatsphäre / Doxxing',
+  DOXXING_KLARNAMEN: 'Privatsphäre / Klarnamen',
+  URHEBERRECHT: 'Urheberrecht (§ 59 UrhG)',
+  BELEIDIGUNG_SPAM: 'Beleidigung / Spam',
+  BELAESTIGUNG: 'Belästigung',
+  CREW_BEDROHUNG: 'Drohung / Einschüchterung',
+  SONSTIGES: 'Sonstiger Hinweis'
+};
+
 function openReportModal(target = null) {
-  if (!requireSignedIn('Melde dich an, um Inhalte zu melden oder Freigaben zu verwalten.')) return;
   const body = byId('reportModalBody');
   const titleEl = byId('reportModalTitle');
 
-  if (target && target.type === 'USER') {
-    const usr = getUser(target.userId);
-    titleEl.textContent = `@${usr ? usr.username : 'Nutzer'} melden`;
+  // Meldeformular steht ausdrücklich ALLEN offen — auch Nicht-Nutzern ohne Konto (Art. 16 DSA)!
+  if (target && (target.type === 'ARTWORK' || target.type === 'COMMENT' || target.type === 'USER')) {
+    const aw = target.artworkId ? getArtwork(target.artworkId) : null;
+    const usr = target.userId ? getUser(target.userId) : null;
+    const cmt = target.commentId ? state.comments.find((c) => c.id === target.commentId) : null;
+
+    if (target.type === 'ARTWORK') titleEl.textContent = 'Beitrag / Foto melden (Art. 16 DSA)';
+    else if (target.type === 'COMMENT') titleEl.textContent = 'Kommentar melden (Art. 16 DSA)';
+    else titleEl.textContent = `@${usr ? usr.username : 'Nutzer'} melden (Art. 16 DSA)`;
+
+    const contextSummary =
+      target.type === 'ARTWORK'
+        ? `Beitrag: „${esc(aw ? aw.title : target.artworkId)}“ (ID: ${esc(target.artworkId)})`
+        : target.type === 'COMMENT'
+          ? `Kommentar: „${esc(cmt ? cmt.content.slice(0, 140) : target.commentId)}“`
+          : `Profil: @${esc(usr ? usr.username : target.userId)}`;
+
     body.innerHTML = `
+      <div class="legal-callout" style="margin-bottom:12px">
+        <strong>Meldestelle für Nutzer & Nicht-Nutzer:</strong> Du kannst Verstöße — insbesondere erkennbare Personen/Kennzeichen, Hassrede oder verbotene Symbole — <strong>auch ohne Benutzerkonto</strong> melden. Die Moderation prüft Hinweise nach bestem Wissen und Gewissen und entfernt rechtswidrige Inhalte umgehend.
+      </div>
+      <p class="muted" style="margin-bottom:10px">${contextSummary}</p>
       <form id="submitReportForm" style="display:flex;flex-direction:column;gap:12px">
         <div>
-          <label class="mini-label">Grund</label>
-          <select id="reportReason" class="input-dark">
-            <option value="CREW_BEDROHUNG">Drohung oder Einschüchterung</option>
-            <option value="DOXXING_KLARNAMEN">Veröffentlichen privater Daten / Klarnamen</option>
-            <option value="BELAESTIGUNG">Belästigung oder Spam</option>
-            <option value="HASSREDE_SYMBOLE">Hassrede oder verbotene Symbole</option>
-          </select>
+          <label class="mini-label">Art des Verstoßes *</label>
+          <select id="reportReason" class="input-dark">${REPORT_REASONS_HTML}</select>
         </div>
         <div>
-          <label class="mini-label">Details (optional)</label>
-          <textarea id="reportDetails" class="input-dark" rows="3"></textarea>
+          <label class="mini-label">Begründung / Hinweise für die Moderation</label>
+          <textarea id="reportDetails" class="input-dark" rows="3" placeholder="Beschreibe kurz den Verstoß (z. B. Person links im Bild erkennbar, Hassrede, Urheberrecht)…"></textarea>
         </div>
-        <label class="inline-check">
-          <input type="checkbox" id="alsoBlockUserCheck" checked />
-          <span>@${esc(usr ? usr.username : 'nutzer')} gleichzeitig blockieren</span>
+        <div>
+          <label class="mini-label">Freiwilliger Kontakt für Rückmeldung (optional, z. B. E-Mail)</label>
+          <input type="text" id="reportContact" class="input-dark" maxlength="160" placeholder="Optional — wird nur zur Bearbeitung dieser Meldung genutzt" />
+        </div>
+        ${
+          target.type === 'USER' && isSignedIn()
+            ? `<label class="inline-check">
+                 <input type="checkbox" id="alsoBlockUserCheck" checked />
+                 <span>@${esc(usr ? usr.username : 'nutzer')} gleichzeitig für mich blockieren</span>
+               </label>`
+            : ''
+        }
+        <label class="inline-check legal-check">
+          <input type="checkbox" id="reportGoodFaithCheck" required />
+          <span>Ich versichere nach bestem Wissen und Gewissen, dass die Angaben in dieser Meldung richtig und vollständig sind (Art. 16 Abs. 2 lit. d DSA).</span>
         </label>
         <div style="display:flex;justify-content:flex-end;gap:8px">
           <button type="button" class="btn btn-ghost" data-close-modal="reportModal">Abbrechen</button>
-          <button type="submit" class="btn btn-danger">Melden</button>
+          <button type="submit" class="btn btn-danger">Meldung absenden</button>
         </div>
       </form>
     `;
@@ -3751,63 +3943,30 @@ function openReportModal(target = null) {
         const res = await api('/api/reports', {
           method: 'POST',
           body: JSON.stringify({
-            target_type: 'USER',
-            reported_user_id: target.userId,
+            target_type: target.type,
+            artwork_id: target.artworkId || null,
+            comment_id: target.commentId || null,
+            reported_user_id: target.userId || null,
+            target_url: window.location.href,
             reason: byId('reportReason').value,
-            details: byId('reportDetails').value
+            details: byId('reportDetails').value.trim(),
+            reporter_contact: byId('reportContact').value.trim(),
+            good_faith_confirmed: byId('reportGoodFaithCheck').checked
           })
         });
         applyBootstrap(res.state);
-        if (byId('alsoBlockUserCheck').checked) await blockUser(target.userId);
+        if (target.type === 'USER' && isSignedIn() && byId('alsoBlockUserCheck')?.checked) {
+          await blockUser(target.userId);
+        }
         byId('reportModal').classList.add('hidden');
-        toast('Meldung gesendet.');
-      } catch (err) { toast(err.message, true); }
-    });
-  } else if (target && target.type === 'ARTWORK') {
-    const aw = getArtwork(target.artworkId);
-    titleEl.textContent = 'Beitrag melden';
-    body.innerHTML = `
-      <p class="muted" style="margin-bottom:12px">${esc(aw ? aw.title : '')}</p>
-      <form id="submitReportForm" style="display:flex;flex-direction:column;gap:12px">
-        <div>
-          <label class="mini-label">Grund</label>
-          <select id="reportReason" class="input-dark">
-            <option value="DOXXING_PRIVATSPHAERE">Gesichter, Kennzeichen oder private Daten sichtbar</option>
-            <option value="URHEBERRECHT">Urheberrecht (§ 59 UrhG)</option>
-            <option value="HASSREDE_SYMBOLE">Hassrede oder verbotene Symbole</option>
-          </select>
-        </div>
-        <div>
-          <label class="mini-label">Details (optional)</label>
-          <textarea id="reportDetails" class="input-dark" rows="3"></textarea>
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="button" class="btn btn-ghost" data-close-modal="reportModal">Abbrechen</button>
-          <button type="submit" class="btn btn-danger">Melden</button>
-        </div>
-      </form>
-    `;
-    body.querySelector('[data-close-modal]').addEventListener('click', () => byId('reportModal').classList.add('hidden'));
-    byId('submitReportForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      try {
-        const res = await api('/api/reports', {
-          method: 'POST',
-          body: JSON.stringify({
-            target_type: 'ARTWORK',
-            artwork_id: target.artworkId,
-            reason: byId('reportReason').value,
-            details: byId('reportDetails').value
-          })
-        });
-        byId('reportModal').classList.add('hidden');
-        applyBootstrap(res.state);
-        toast('Meldung gesendet.');
+        toast(`Meldung eingegangen (Ticket: ${res.receipt_id}). Die Moderation prüft den Hinweis zeitnah.`);
       } catch (err) { toast(err.message, true); }
     });
   } else {
+    if (!requireSignedIn('Melde dich an, um deine Freigaben zu verwalten — Inhalte melden geht jederzeit auch ohne Konto über „Inhalt melden“.')) return;
     const myPending = getMyPendingApprovals();
-    titleEl.textContent = 'Mitteilungen';
+    const isMod = isModeratorUser();
+    titleEl.textContent = isMod ? 'Moderation & Freigaben' : 'Mitteilungen & Freigaben';
     body.innerHTML = `
       ${
         myPending.length > 0
@@ -3834,12 +3993,14 @@ function openReportModal(target = null) {
                   .join('')}
               </div>
             </div>`
-          : `<p class="muted" style="margin-bottom:14px">Keine offenen Freigaben.</p>`
+          : `<p class="muted" style="margin-bottom:14px">Keine offenen Status-Freigaben.</p>`
       }
 
-      <div style="display:flex;justify-content:space-between;align-items:center;padding-top:12px;border-top:1px solid var(--border)">
+      ${isMod ? `<div id="modQueueSection" style="margin-bottom:16px"><p class="muted">Lade Moderations-Meldungen…</p></div>` : ''}
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--border)">
         <button type="button" class="btn btn-sm btn-ghost" id="jumpToSafetySettingsBtn">Einstellungen öffnen</button>
-        <button type="button" class="btn btn-sm btn-ghost" id="openLegalFromNotifBtn">Datenschutz & Regeln</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="openLegalFromNotifBtn">Datenschutz, AGB & Meldestelle</button>
       </div>
     `;
     body.querySelectorAll('[data-modal-resolve]').forEach((btn) => {
@@ -3859,9 +4020,95 @@ function openReportModal(target = null) {
       byId('reportModal').classList.add('hidden');
       openLegalModal('privacy');
     });
+
+    if (isMod) {
+      loadAndRenderModerationQueue();
+    }
   }
 
   byId('reportModal').classList.remove('hidden');
+}
+
+async function loadAndRenderModerationQueue() {
+  const wrap = byId('modQueueSection');
+  if (!wrap) return;
+  try {
+    const res = await api('/api/moderation/reports');
+    const list = res.reports || [];
+    if (list.length === 0) {
+      wrap.innerHTML = `<div class="facet-label" style="margin-bottom:6px">Moderations-Meldungen (0)</div><p class="muted">Aktuell liegen keine Meldungen vor.</p>`;
+      return;
+    }
+    const openCount = list.filter((r) => r.status === 'OPEN').length;
+    wrap.innerHTML = `
+      <div class="facet-label" style="margin-bottom:8px">Moderations-Queue (${openCount} offen / ${list.length} gesamt)</div>
+      <div style="display:flex;flex-direction:column;gap:10px;max-height:320px;overflow:auto">
+        ${list
+          .map((r) => {
+            const isOpen = r.status === 'OPEN';
+            const reasonTxt = REPORT_REASON_LABELS[r.reason] || r.reason;
+            const targetDesc =
+              r.target_type === 'ARTWORK'
+                ? `Beitrag: ${esc(r.artwork_title || r.artwork_id || 'gelöscht')}`
+                : r.target_type === 'COMMENT'
+                  ? `Kommentar: „${esc((r.comment_content || 'gelöscht').slice(0, 100))}“`
+                  : r.target_type === 'USER'
+                    ? `Nutzer: @${esc(r.reported_username || r.reported_user_id || 'unbekannt')}`
+                    : `Allgemeiner Hinweis`;
+            return `
+              <div class="mod-report-card">
+                <div class="mod-report-head">
+                  <strong>${esc(reasonTxt)}</strong>
+                  <span class="mod-status-pill${isOpen ? '' : ' resolved'}">${isOpen ? 'OFFEN' : esc(r.status)}</span>
+                </div>
+                <div class="subtle-meta">Ticket: <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${formatDateDE(r.created_at)}</div>
+                <div style="font-size:12.5px">${targetDesc}</div>
+                ${r.details ? `<div class="muted" style="font-size:12px">„${esc(r.details)}“</div>` : ''}
+                ${r.reporter_contact ? `<div class="subtle-meta">Kontakt: ${esc(r.reporter_contact)}</div>` : ''}
+                ${
+                  isOpen
+                    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+                        ${
+                          r.artwork_id
+                            ? `<button type="button" class="btn btn-sm btn-danger" data-mod-resolve="${esc(r.id)}" data-mod-action="DELETE_ARTWORK">Foto + Beitrag löschen</button>`
+                            : ''
+                        }
+                        ${
+                          r.comment_id
+                            ? `<button type="button" class="btn btn-sm btn-danger" data-mod-resolve="${esc(r.id)}" data-mod-action="DELETE_COMMENT">Kommentar löschen</button>`
+                            : ''
+                        }
+                        <button type="button" class="btn btn-sm btn-ghost" data-mod-resolve="${esc(r.id)}" data-mod-action="NONE">Als geprüft schließen</button>
+                      </div>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+    wrap.querySelectorAll('[data-mod-resolve]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const action = btn.dataset.modAction;
+          const res2 = await api(`/api/moderation/reports/${encodeURIComponent(btn.dataset.modResolve)}/resolve`, {
+            method: 'POST',
+            body: JSON.stringify({
+              status: 'RESOLVED',
+              action,
+              resolution_note: action === 'NONE' ? 'Geprüft und abgeschlossen' : 'Inhalt inkl. Mediendaten entfernt'
+            })
+          });
+          applyBootstrap(res2.state);
+          toast(action === 'NONE' ? 'Meldung als geprüft geschlossen.' : 'Inhalt entfernt und Meldung abgeschlossen.');
+          loadAndRenderModerationQueue();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+  } catch (err) {
+    wrap.innerHTML = `<p class="muted">Moderations-Queue konnte nicht geladen werden: ${esc(err.message)}</p>`;
+  }
 }
 
 // ==================== AUTH & LEGAL MODALS ====================
@@ -3919,31 +4166,202 @@ async function logoutCurrentUser() {
 }
 
 function renderLegalTab(tab) {
-  document.querySelectorAll('[data-legal-tab]').forEach((b) => b.classList.toggle('active', b.dataset.legalTab === tab));
+  const normalizedTab = ['privacy', 'terms', 'disclaimer', 'report'].includes(tab) ? tab : 'privacy';
+  document.querySelectorAll('[data-legal-tab]').forEach((b) => b.classList.toggle('active', b.dataset.legalTab === normalizedTab));
   const box = byId('legalTabContent');
-  if (tab === 'privacy') {
+
+  if (normalizedTab === 'privacy') {
+    const consented = hasMapConsent();
     box.innerHTML = `
-      <h3>Datenschutz & Anonymität (DSGVO)</h3>
-      <p><strong>Datensparsamkeit:</strong> SPRAYMAP verzichtet bewusst auf Klarnamen und E-Mail-Adressen. Für ein Konto werden lediglich dein frei gewähltes Pseudonym (@Nutzername) und ein kryptografisch mit <code>scrypt</code> gehashtes Passwort gespeichert.</p>
-      <p><strong>EXIF- & GPS-Entfernung:</strong> Alle hochgeladenen Bilder werden sowohl im Browser als auch zusätzlich serverseitig auf Byte-Ebene von EXIF-, Kamera- und GPS-Metadaten befreit.</p>
-      <p><strong>Cookies:</strong> Wir setzen ausschließlich ein technisch notwendiges, verschlüsseltes <code>HttpOnly</code>-Sitzungscookie für deinen Login — keinerlei Werbe- oder Tracking-Cookies.</p>
-      <p><strong>Recht auf Löschung:</strong> Du kannst einzelne Beiträge sowie dein gesamtes Konto jederzeit in den Profil-Einstellungen sofort und dauerhaft löschen.</p>
+      <div class="legal-callout">
+        <strong>Kurzfassung für alle Besucher & Nicht-Nutzer:</strong> SPRAYMAP erhebt weder Klarnamen noch E-Mail-Adressen, nutzt <strong>keine Tracking- oder Werbe-Cookies</strong>, bindet keine externen Google Fonts oder Dritt-CDNs ein und lädt externe Kartenkacheln erst nach deiner ausdrücklichen Zustimmung.
+      </div>
+
+      <h3>Datenschutzerklärung (DSGVO & TDDDG) — Stand: Dezember 2026</h3>
+
+      <h4>1. Grundsatz der Datensparsamkeit & Anonymität</h4>
+      <p>SPRAYMAP ist ein privates, nicht-kommerzielles Dokumentations- und Archivierungsprojekt für Kunst im öffentlichen Raum. Der reine Besuch zum Lesen und Entdecken ist ohne Konto möglich. Für ein freiwilliges Benutzerkonto werden ausschließlich ein frei gewähltes Pseudonym (<code>@Nutzername</code>) und ein kryptografisch mittels <code>scrypt</code> gehashtes Passwort benötigt — <strong>keine E-Mail-Adresse, kein Klarname, keine Telefonnummer</strong>.</p>
+
+      <h4>2. Verantwortlichkeit & Kontaktstelle</h4>
+      <p>Für sämtliche Datenschutz-, Auskunfts- und Löschanträge (auch von Nicht-Nutzern und abgebildeten Personen) steht die integrierte elektronische <button type="button" class="text-link" data-switch-legal="report">Melde- und Kontaktstelle (ohne Konto)</button> zur Verfügung. <em>Hinweis: Die Website befindet sich aktuell im Ausbau; ein vollständiges Impressum nach § 5 DDG wird vor dem dauerhaften öffentlichen Vollbetrieb ergänzt.</em></p>
+
+      <h4>3. Verarbeitete Daten, Empfänger & Rechtsgrundlagen</h4>
+      <ul>
+        <li><strong>Hosting & Auslieferung (Netlify, Inc., USA):</strong> Beim Abruf der Website verarbeitet der Hostinganbieter technisch bedingt Server-Zugriffsdaten (u. a. IP-Adresse, Zeitpunkt, aufgerufene URL, Browser-Kennung) zur sicheren Auslieferung und Abwehr von Missbrauch (Art. 6 Abs. 1 lit. f DSGVO; Drittlandtransfer abgesichert über EU-US Data Privacy Framework / Standardvertragsklauseln).</li>
+        <li><strong>Datenbank (Neon Inc., Serverstandort EU — Frankfurt / <code>eu-central-1</code>):</strong> Speichert pseudonyme Kontodaten, Einwilligungszeitstempel (AGB-Version & Mindestalter), Beiträge, Kommentare, Bewertungen, gespeicherte Listen, Direktnachrichten und Meldungen (Art. 6 Abs. 1 lit. b & f DSGVO).</li>
+        <li><strong>Bildspeicherung & doppelte EXIF-/GPS-Entfernung (Netlify Blobs, Region EU <code>eu-central-1</code>):</strong> Hochgeladene Fotos werden sowohl vorab im Browser als auch zusätzlich serverseitig auf Byte-Ebene vollständig von EXIF-, Kamera- und GPS-Metadaten befreit. Beim Löschen eines Beitrags oder Kontos werden auch die zugehörigen Bilddateien entfernt.</li>
+        <li><strong>Technisch notwendiges Sitzungscookie (<code>spraymap_sid</code>):</strong> Wird ausschließlich nach aktiver Anmeldung gesetzt (<code>HttpOnly</code>, <code>SameSite=Lax</code>, Laufzeit max. 30 Tage), um den Login-Status zu erhalten. Rechtsgrundlage: § 25 Abs. 2 Nr. 2 TDDDG, Art. 6 Abs. 1 lit. b DSGVO. Es werden <strong>keinerlei Analyse-, Marketing- oder Drittanbieter-Cookies</strong> gesetzt.</li>
+        <li><strong>Lokaler Browserspeicher (<code>localStorage</code>):</strong> Speichert nur deine freiwillige Karten-Einwilligung (<code>spraymap_map_consent_v1</code>) sowie ggf. einen temporären 24-Stunden-Cache für ÖPNV-Linien (§ 25 Abs. 2 Nr. 2 TDDDG).</li>
+        <li><strong>Externe Kartendienste — nur nach deiner Einwilligung (Art. 6 Abs. 1 lit. a DSGVO):</strong> Die Bibliothek MapLibre GL sowie 46 europäische ÖPNV-Netze werden direkt von unserem eigenen Server ausgeliefert (kein <code>unpkg.com</code>, keine Google Fonts). Erst wenn du aktiv auf „Karte laden“ klickst, werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code> / Fastly CDN, OpenStreetMap-Daten) sowie für Kleinstädte ggf. EU-Overpass-Server (<code>overpass-api.de</code>, <code>overpass.kumi.systems</code>) geladen. Dabei wird deine IP-Adresse an diese Dienste übermittelt.</li>
+        <li><strong>Optionale Browser-Standortabfrage (GPS):</strong> Erfolgt nur auf ausdrücklichen Klick auf „Mein Standort (GPS)“ und Browser-Freigabe (Art. 6 Abs. 1 lit. a DSGVO).</li>
+        <li><strong>Melde- & Abhilfeverfahren (Art. 16 DSA):</strong> Bei Meldungen speichern wir die angegebenen Gründe, Details sowie eine rein freiwillige Kontaktangabe ausschließlich zur Prüfung und Bearbeitung des gemeldeten Verstoßes (Art. 6 Abs. 1 lit. c i.V.m. Art. 16 DSA und Art. 6 Abs. 1 lit. f DSGVO).</li>
+      </ul>
+
+      <div class="legal-callout legal-callout-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <span><strong>Status externe Kartenkacheln (CARTO/OSM):</strong> ${consented ? 'Aktiviert (Einwilligung erteilt)' : 'Deaktiviert — keine Verbindung zu Kartendiensten'}</span>
+        <button type="button" class="btn btn-sm ${consented ? 'btn-danger' : 'btn-primary'}" id="legalToggleMapConsentBtn">
+          ${consented ? 'Einwilligung jetzt widerrufen' : 'Karte jetzt freigeben'}
+        </button>
+      </div>
+
+      <h4>4. Schutz abgebildeter Personen (§ 22 KUG / Art. 6 & 17 DSGVO)</h4>
+      <p>Das Hochladen von Fotos mit erkennbaren Personen, Gesichtern oder Kfz-Kennzeichen ist <strong>strikt untersagt</strong>. Solltest du selbst oder eine andere Person dennoch erkennbar auf einem Foto zu sehen sein, melde das Bild bitte sofort (auch ohne Konto) im Tab <button type="button" class="text-link" data-switch-legal="report">Inhalt melden</button> — wir löschen das Foto inkl. Bilddatei schnellstmöglich.</p>
+
+      <h4>5. Speicherdauer & Betroffenenrechte (Art. 15–21, 77 DSGVO)</h4>
+      <p>Du hast das Recht auf <strong>Auskunft</strong> (inkl. 1-Klick-JSON-Datenexport im Profil nach Art. 20 DSGVO), <strong>Berichtigung</strong>, <strong>unverzügliche Löschung</strong> einzelner Beiträge oder deines gesamten Kontos (Art. 17 DSGVO), <strong>Einschränkung der Verarbeitung</strong>, <strong>Widerspruch</strong>, <strong>jederzeitigen Widerruf</strong> erteilter Einwilligungen (Art. 7 Abs. 3 DSGVO) sowie auf <strong>Beschwerde bei einer Datenschutz-Aufsichtsbehörde</strong> (Art. 77 DSGVO).</p>
     `;
-  } else if (tab === 'rules') {
+    byId('legalToggleMapConsentBtn')?.addEventListener('click', () => {
+      if (hasMapConsent()) revokeMapConsent();
+      else grantMapConsent(true);
+      renderLegalTab('privacy');
+    });
+  } else if (normalizedTab === 'terms') {
     box.innerHTML = `
-      <h3>Nutzungsregeln, § 59 UrhG & DSA</h3>
-      <p><strong>Panoramafreiheit (§ 59 UrhG):</strong> Lade ausschließlich eigene Fotos hoch, die von öffentlich zugänglichen Wegen, Straßen oder Plätzen aufgenommen wurden.</p>
-      <p><strong>Schutz von Personen & Crews:</strong> Keine Gesichter unbeteiligter Personen, keine Kfz-Kennzeichen, kein Doxxing von Klarnamen oder privaten Adressen und keine Drohungen.</p>
-      <p><strong>Meldeverfahren (Digital Services Act):</strong> Jeder Beitrag und jedes Profil kann direkt über die Melden-Funktion gemeldet werden. Zusätzlich stehen Blockieren, Stummschalten, anonyme Uploads und abschaltbare Kommentare/DMs zur Verfügung.</p>
+      <h3>Allgemeine Nutzungsbedingungen (AGB) & Community-Regeln — Version 2026-12</h3>
+
+      <h4>§ 1 Charakter der Plattform & Geltungsbereich</h4>
+      <p>SPRAYMAP ist ein kostenloses, privates und nicht-kommerzielles Dokumentations- und Archivierungsprojekt für Street-Art und Graffiti im öffentlichen Raum. Die Plattform stellt ausschließlich technischen Speicherplatz für von Nutzern eigenverantwortlich hochgeladene Inhalte bereit (neutraler Hosting-Dienst).</p>
+
+      <h4>§ 2 Mindestalter & Benutzerkonto</h4>
+      <ul>
+        <li>Die Erstellung eines Benutzerkontos ist erst ab einem Mindestalter von <strong>16 Jahren</strong> gestattet (Art. 8 DSGVO).</li>
+        <li>Es besteht kein Rechtsanspruch auf Registrierung oder dauerhafte Verfügbarkeit. Da keine E-Mail-Adresse gespeichert wird, ist ein vergessenes Passwort nicht wiederherstellbar.</li>
+      </ul>
+
+      <h4>§ 3 Strenge Bild- & Upload-Regeln (Keine erkennbaren Personen!)</h4>
+      <div class="legal-callout legal-callout-danger">
+        <strong>Zwingende Vorgabe für jedes hochgeladene Foto:</strong> Es dürfen <strong>keine erkennbaren Personen, Gesichter, Kfz-Kennzeichen oder Einblicke in private Wohnräume</strong> auf den Bildern sichtbar sein (§ 22 KUG, Art. 6 DSGVO). Personen oder Kennzeichen müssen vor dem Upload vollständig entfernt oder unkenntlich gemacht werden.
+      </div>
+      <ul>
+        <li><strong>Ausschließlich Eigenaufnahmen & Panoramafreiheit (§ 59 UrhG):</strong> Du darfst nur Fotos hochladen, die du selbst von öffentlich zugänglichen Straßen, Wegen oder Plätzen aus aufgenommen hast — ohne Hilfsmittel wie Leitern oder Drohnen über Privatgrundstücken.</li>
+        <li><strong>Kein Hausfriedensbruch & keine Gefährdung (§§ 123, 315 StGB):</strong> Es dürfen keine Fotos hochgeladen werden, die durch unbefugtes Betreten von Privatgrundstücken, Dächern, Baustellen oder Bahnanlagen/Gleisbereichen entstanden sind.</li>
+        <li><strong>Kein Aufruf zu Straftaten:</strong> Jegliche Aufforderung, Anleitung, Planung oder Verherrlichung von Sachbeschädigung (§ 303 StGB) oder anderen Straftaten ist streng verboten.</li>
+      </ul>
+
+      <h4>§ 4 Null-Toleranz-Richtlinie gegen Hassrede & verbotene Inhalte</h4>
+      <ul>
+        <li>Strikt verboten sind insbesondere: <strong>Hassrede, Volksverhetzung (§ 130 StGB), Kennzeichen und Parolen verfassungswidriger oder terroristischer Organisationen (§ 86a StGB, z. B. NS-Symbole, Hakenkreuze, SS-Runen), Rassismus, Antisemitismus, Diskriminierung, Gewaltverherrlichung, Drohungen, Beleidigung/Verleumdung (§§ 185–187 StGB), Doxxing (Klarnamen/Privatadressen), pornografische oder jugendgefährdende Inhalte sowie Spam.</strong></li>
+        <li><strong>Ausdrückliche Distanzierung:</strong> SPRAYMAP und die Moderation identifizieren sich zu keinem Zeitpunkt mit solchen Inhalten und distanzieren sich ausdrücklich davon.</li>
+      </ul>
+
+      <h4>§ 5 Nutzungsrechte an hochgeladenen Inhalten</h4>
+      <p>Du behältst sämtliche Rechte an deinen eigenen Fotos. Mit dem Upload räumst du SPRAYMAP lediglich ein einfaches, unentgeltliches, räumlich unbegrenztes Recht zur Speicherung, technischen Komprimierung und Darstellung auf der Plattform ein. Durch Löschen deines Beitrags widerrufst du diese Einräumung mit Wirkung für die Zukunft sofort.</p>
+
+      <h4>§ 6 Moderation, sofortige Entfernung & Sperrung</h4>
+      <p>Die Moderation prüft Hinweise und Auffälligkeiten nach bestem Wissen und Gewissen. Bei Verstößen gegen diese AGB, gegen Gesetze oder gegen Rechte Dritter (insbesondere bei Hassrede, verbotenen Symbolen oder erkennbaren Personen) ist die Moderation berechtigt, betroffene Beiträge, Bilddateien und Kommentare <strong>unverzüglich und ohne Vorankündigung</strong> zu entfernen sowie Nutzerkonten dauerhaft zu sperren.</p>
+
+      <h4>§ 7 Eigenverantwortung & Freistellung</h4>
+      <p>Jeder Nutzer ist für die von ihm veröffentlichten Fotos, Texte, Kommentare und Nachrichten allein verantwortlich. Soweit gesetzlich zulässig, stellt der Nutzer den Betreiber im Innenverhältnis von begründeten Ansprüchen Dritter frei, die auf schuldhaft rechtswidrigen Inhalten des Nutzers beruhen.</p>
+
+      <h4>§ 8 Änderungen & Einstellung</h4>
+      <p>Da es sich um ein unentgeltliches Privatprojekt handelt, können Funktionen jederzeit angepasst, pausiert oder eingestellt werden.</p>
+    `;
+  } else if (normalizedTab === 'disclaimer') {
+    box.innerHTML = `
+      <h3>Disclaimer, Haftungsausschluss & Moderations-Transparenz</h3>
+
+      <div class="legal-callout legal-callout-warn">
+        <strong>Neutrale Hosting-Plattform & ausdrückliche Distanzierung:</strong> Sämtliche Fotos, Standortangaben, Kommentare und Profile stammen ausschließlich von den jeweiligen Nutzern. SPRAYMAP macht sich Nutzerinhalte <strong>nicht zu eigen</strong> und identifiziert sich nicht mit abgebildeten Motiven, politischen Aussagen, Symbolen oder Meinungen einzelner Nutzer.
+      </div>
+
+      <h4>1. Ausdrückliche Distanzierung von Hassrede & Rechtsverstößen</h4>
+      <p>SPRAYMAP dient ausschließlich der neutralen, zeitgeschichtlichen und künstlerischen Dokumentation bereits bestehender Street-Art im öffentlichen Raum. Wir distanzieren uns ausdrücklich von:</p>
+      <ul>
+        <li>Hassrede, Volksverhetzung, Extremismus, Rassismus, Antisemitismus, verfassungsfeindlichen Symbolen (§§ 86a, 130 StGB) und jeder Form von Diskriminierung oder Gewalt;</li>
+        <li>Sachbeschädigung (§ 303 StGB), Hausfriedensbruch (§ 123 StGB) sowie dem Betreten von Gleis- oder Betriebsanlagen;</li>
+        <li>Verletzungen von Persönlichkeitsrechten (insbesondere dem Recht am eigenen Bild nach § 22 KUG).</li>
+      </ul>
+
+      <h4>2. Haftungsprivilegierung als Hosting-Anbieter (Art. 6 Digital Services Act / DDG)</h4>
+      <p>Als Hosting-Anbieter besteht gemäß Art. 8 DSA keine allgemeine Verpflichtung zur proaktiven Vorab-Überwachung sämtlicher Nutzerinhalte. Dennoch setzen wir automatische Textfilter gegen offenkundige Hassrede ein und entfernen sämtliche rechtswidrigen, beleidigenden, verbotenen oder personenidentifizierenden Inhalte <strong>unverzüglich nach Kenntniserlangung oder Meldung nach bestem Wissen und Gewissen</strong>.</p>
+
+      <h4>3. Melde- und Abhilfeverfahren für ALLE — auch Nicht-Nutzer (Art. 16 DSA)</h4>
+      <p>Betroffene Personen, Grundstücks- oder Gebäudeeigentümer, Urheber, Behörden sowie alle Besucher — <strong>ausdrücklich auch ohne Benutzerkonto</strong> — können jeden problematischen Inhalt sofort über das elektronische Meldeformular melden. Nach Eingang erhältst du eine Ticket-Referenznummer; bei begründeten Hinweisen werden Beitrag und Bilddatei unverzüglich gelöscht.</p>
+      <div>
+        <button type="button" class="btn btn-sm btn-primary" data-switch-legal="report">Jetzt Inhalt oder Verstoß melden (ohne Konto)</button>
+      </div>
+
+      <h4>4. Haftung für externe Links & Kartendaten</h4>
+      <p>Externe Links (z. B. Routen-Links zu verzeichneten Graffiti-Shops) sowie externe Karten- und ÖPNV-Daten (OpenStreetMap / CARTO) liegen außerhalb unseres Einflussbereichs. Für fremde Inhalte übernehmen wir keine Gewähr; bei Bekanntwerden von Rechtsverstößen entfernen wir betroffene Verweise umgehend.</p>
+
+      <h4>5. Haftungsbegrenzung</h4>
+      <p>Für unentgeltlich bereitgestellte Inhalte und Funktionen dieses Privatprojekts haften wir nur bei Vorsatz und grober Fahrlässigkeit sowie bei der Verletzung von Leben, Körper oder Gesundheit oder nach zwingenden gesetzlichen Vorschriften.</p>
+
+      <h4>6. Hinweis zum Impressum</h4>
+      <p class="subtle-meta">Diese Plattform befindet sich aktuell in der Überarbeitung; ein Impressum ist hier bewusst noch nicht hinterlegt und wird vor dem dauerhaften öffentlichen Livebetrieb gemäß § 5 DDG ergänzt.</p>
     `;
   } else {
     box.innerHTML = `
-      <h3>Impressum (Vorlage vor Livegang ausfüllen)</h3>
-      <p><strong>Betreiber:</strong> [Dein Name / Projektname SPRAYMAP]<br/>[Straße & Hausnummer]<br/>[PLZ & Ort, Deutschland]</p>
-      <p><strong>Kontakt (DSA-Kontaktstelle):</strong> [kontakt@deine-domain.de]</p>
-      <p class="subtle-meta">Hinweis: Trage hier in <code>public/app.js</code> vor dem öffentlichen Start deine echten Betreiberangaben gemäß § 5 DDG ein.</p>
+      <h3>Meldestelle für Rechtsverstöße & Löschanträge (Art. 16 DSA)</h3>
+      <div class="legal-callout">
+        <strong>Für Nutzer & Nicht-Nutzer (kein Konto erforderlich):</strong> Melde hier erkennbare Personen oder Kfz-Kennzeichen (§ 22 KUG), Hassrede, verbotene Symbole, Urheberrechtsverstöße oder sonstige Rechtsverletzungen. Wir prüfen jede Meldung nach bestem Wissen und Gewissen und entfernen betroffene Inhalte inkl. Bilddateien unverzüglich.
+      </div>
+      <form id="legalGeneralReportForm" style="display:flex;flex-direction:column;gap:12px;margin-top:4px">
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">Art des Verstoßes *</label>
+            <select id="legalRepReason" class="input-dark">${REPORT_REASONS_HTML}</select>
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Betroffene URL, Beitrags-Titel oder ID (optional)</label>
+            <input type="text" id="legalRepUrl" class="input-dark" maxlength="300" placeholder="z. B. Titel des Bildes, Ort oder Link" value="${esc(window.location.href)}" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Genaue Beschreibung des Hinweises / Löschwunschs *</label>
+          <textarea id="legalRepDetails" class="input-dark" rows="4" required minlength="10" placeholder="Bitte beschreibe kurz, welches Bild, welcher Kommentar oder welcher Nutzer betroffen ist und warum der Inhalt entfernt werden soll (z. B. erkennbare Person, Hassrede, Urheberrecht)…"></textarea>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Kontakt für Rückmeldung (freiwillig, z. B. E-Mail)</label>
+          <input type="text" id="legalRepContact" class="input-dark" maxlength="160" placeholder="Optional — wird ausschließlich zur Beantwortung dieser Meldung verwendet" />
+        </div>
+        <label class="inline-check legal-check">
+          <input type="checkbox" id="legalRepGoodFaith" required />
+          <span>Ich versichere nach bestem Wissen und Gewissen, dass die gemachten Angaben richtig und vollständig sind (Art. 16 Abs. 2 lit. d DSA).</span>
+        </label>
+        <div id="legalRepSuccessBox" class="legal-callout hidden" style="border-color:rgba(48,164,108,0.45);background:rgba(48,164,108,0.12)"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="submit" class="btn btn-danger" id="legalRepSubmitBtn">Meldung verbindlich absenden</button>
+        </div>
+      </form>
     `;
+
+    byId('legalGeneralReportForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = byId('legalRepSubmitBtn');
+      btn.disabled = true;
+      btn.textContent = 'Wird übermittelt…';
+      try {
+        const res = await api('/api/reports', {
+          method: 'POST',
+          body: JSON.stringify({
+            target_type: 'GENERAL',
+            reason: byId('legalRepReason').value,
+            target_url: byId('legalRepUrl').value.trim(),
+            details: byId('legalRepDetails').value.trim(),
+            reporter_contact: byId('legalRepContact').value.trim(),
+            good_faith_confirmed: byId('legalRepGoodFaith').checked
+          })
+        });
+        applyBootstrap(res.state);
+        const okBox = byId('legalRepSuccessBox');
+        okBox.innerHTML = `<strong>Meldung erfolgreich eingegangen!</strong> Referenz-ID: <code>${esc(res.receipt_id)}</code>. Die Moderation prüft deinen Hinweis schnellstmöglich nach bestem Wissen und Gewissen.`;
+        okBox.classList.remove('hidden');
+        byId('legalRepDetails').value = '';
+        byId('legalRepGoodFaith').checked = false;
+        toast(`Meldung gesendet (${res.receipt_id}).`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Meldung verbindlich absenden';
+      }
+    });
   }
+
+  box.querySelectorAll('[data-switch-legal]').forEach((btn) => {
+    btn.addEventListener('click', () => renderLegalTab(btn.dataset.switchLegal));
+  });
 }
 
 function openLegalModal(tab = 'privacy') {
@@ -3975,17 +4393,18 @@ function renderTopbar() {
   topAvatar.style.color = u.avatar_text || '#101215';
   byId('topUserName').textContent = `@${u.username}`;
 
-  const pendingCount = getMyPendingApprovals().length;
+  const pendingCount = getMyPendingApprovals().length + (isModeratorUser() ? state.moderationOpenCount : 0);
   const badge = byId('reportCountBadge');
   badge.textContent = String(pendingCount);
   badge.classList.toggle('hidden', pendingCount === 0);
 
   const menu = byId('userSwitcherMenu');
   menu.innerHTML = `
-    <div class="switcher-label">@${esc(u.username)}</div>
+    <div class="switcher-label">@${esc(u.username)}${isModeratorUser() ? ' · MOD' : ''}</div>
     <button class="switcher-item" id="menuMyProfileBtn">Mein Profil</button>
     <button class="switcher-item" id="menuSettingsBtn">Einstellungen & Privatsphäre</button>
-    <button class="switcher-item" id="menuLegalBtn">Datenschutz & Rechtliches</button>
+    ${isModeratorUser() ? `<button class="switcher-item" id="menuModQueueBtn">Moderations-Queue (${state.moderationOpenCount})</button>` : ''}
+    <button class="switcher-item" id="menuLegalBtn">Datenschutz, AGB & Meldestelle</button>
     <div class="switcher-divider"></div>
     <button class="switcher-item" id="menuLogoutBtn" style="color:var(--red)">Abmelden</button>
   `;
@@ -4002,6 +4421,10 @@ function renderTopbar() {
     state.profileTab = 'safety';
     switchView('profile');
     renderProfile();
+  });
+  byId('menuModQueueBtn')?.addEventListener('click', () => {
+    menu.classList.add('hidden');
+    openReportModal(null);
   });
   byId('menuLegalBtn').addEventListener('click', () => {
     menu.classList.add('hidden');
@@ -4169,10 +4592,19 @@ function bindStaticEvents() {
     else toast('Aktuell sind noch keine anderen Nutzer verfügbar.', true);
   });
 
-  // Auth & Legal triggers
+  // Auth, Consent Gate & Legal triggers
+  byId('acceptMapPersistBtn')?.addEventListener('click', () => grantMapConsent(true));
+  byId('acceptMapSessionBtn')?.addEventListener('click', () => grantMapConsent(false));
   byId('openLoginBtn').addEventListener('click', () => openAuthModal('login'));
   byId('openRegisterBtn').addEventListener('click', () => openAuthModal('register'));
   byId('openLegalBtn').addEventListener('click', () => openLegalModal('privacy'));
+  document.addEventListener('click', (e) => {
+    const trigger = e.target.closest('[data-open-legal]');
+    if (trigger) {
+      e.preventDefault();
+      openLegalModal(trigger.dataset.openLegal || 'privacy');
+    }
+  });
 
   document.querySelectorAll('[data-auth-tab]').forEach((btn) => btn.addEventListener('click', () => setAuthModalTab(btn.dataset.authTab)));
   document.querySelectorAll('[data-legal-tab]').forEach((btn) => btn.addEventListener('click', () => renderLegalTab(btn.dataset.legalTab)));
@@ -4215,7 +4647,9 @@ function bindStaticEvents() {
           username: byId('regUsername').value.trim(),
           password: byId('regPassword').value,
           bio: byId('regBio').value.trim(),
-          avatar_color: byId('regAvatarColor').value
+          avatar_color: byId('regAvatarColor').value,
+          terms_accepted: byId('regTermsCheck').checked,
+          min_age_confirmed: byId('regMinAgeCheck').checked
         })
       });
       byId('authRegisterForm').reset();
@@ -4324,7 +4758,8 @@ function bindStaticEvents() {
         tags: byId('uploadTags').value,
         description: byId('uploadDescription').value,
         captured_at: byId('uploadCapturedAt').value,
-        panorama_confirmed: byId('uploadPanoramaCheck').checked
+        panorama_confirmed: byId('uploadPanoramaCheck').checked,
+        no_persons_confirmed: byId('uploadNoPersonsCheck').checked
       };
 
       const res = await api('/api/artworks', { method: 'POST', body: JSON.stringify(payload) });

@@ -113,7 +113,7 @@ export class LocalFileStore {
     return this.data.users.find((u) => u.id === id) || null;
   }
 
-  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials }) {
+  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion = '2026-12' }) {
     const user = {
       id: randomId('usr'),
       username,
@@ -125,6 +125,8 @@ export class LocalFileStore {
       avatar_initials: avatarInitials,
       role: 'USER',
       allow_dms: 'ALL',
+      terms_accepted_at: new Date().toISOString(),
+      terms_version: termsVersion,
       created_at: new Date().toISOString()
     };
     this.data.users.unshift(user);
@@ -144,14 +146,36 @@ export class LocalFileStore {
     return u;
   }
 
-  async deleteUserAccount(userId) {
+  async deleteUserAccount(userId, { deleteUploads = true } = {}) {
+    const deletedMediaUrls = [];
+    if (deleteUploads) {
+      const ownArtworks = this.data.artworks.filter((a) => a.uploader_id === userId);
+      const affectedSpotIds = new Set();
+      for (const aw of ownArtworks) {
+        if (aw.image_url) deletedMediaUrls.push(aw.image_url);
+        if (aw.thumbnail_url && aw.thumbnail_url !== aw.image_url) deletedMediaUrls.push(aw.thumbnail_url);
+        if (aw.spot_id) affectedSpotIds.add(aw.spot_id);
+      }
+      const ownIds = new Set(ownArtworks.map((a) => a.id));
+      this.data.artworks = this.data.artworks.filter((a) => a.uploader_id !== userId);
+      this.data.ratings = this.data.ratings.filter((r) => !ownIds.has(r.artwork_id));
+      this.data.comments = this.data.comments.filter((c) => !ownIds.has(c.artwork_id));
+      this.data.saved_artworks = this.data.saved_artworks.filter((s) => !ownIds.has(s.artwork_id));
+      this.data.status_requests = this.data.status_requests.filter((sr) => !ownIds.has(sr.artwork_id));
+      for (const spotId of affectedSpotIds) {
+        if (!this.data.artworks.some((a) => a.spot_id === spotId)) {
+          this.data.spots = this.data.spots.filter((s) => s.id !== spotId);
+        }
+      }
+    } else {
+      this.data.artworks.forEach((a) => {
+        if (a.uploader_id === userId) a.uploader_id = null;
+      });
+    }
     this.data.users = this.data.users.filter((u) => u.id !== userId);
     this.data.sessions = this.data.sessions.filter((s) => s.user_id !== userId);
     this.data.artists.forEach((a) => {
       if (a.linked_user_id === userId) a.linked_user_id = null;
-    });
-    this.data.artworks.forEach((a) => {
-      if (a.uploader_id === userId) a.uploader_id = null;
     });
     this.data.ratings = this.data.ratings.filter((r) => r.user_id !== userId);
     this.data.comments = this.data.comments.filter((c) => c.user_id !== userId);
@@ -163,7 +187,35 @@ export class LocalFileStore {
     const validConvIds = new Set(this.data.conversations.map((c) => c.id));
     this.data.messages = this.data.messages.filter((m) => validConvIds.has(m.conversation_id));
     this.save();
-    return { ok: true };
+    return { ok: true, deletedMediaUrls };
+  }
+
+  async exportUserData(userId) {
+    const user = this.data.users.find((u) => u.id === userId);
+    const safeAccount = user
+      ? {
+          id: user.id,
+          username: user.username,
+          bio: user.bio,
+          avatar_color: user.avatar_color,
+          role: user.role,
+          allow_dms: user.allow_dms,
+          terms_accepted_at: user.terms_accepted_at || null,
+          terms_version: user.terms_version || '',
+          created_at: user.created_at
+        }
+      : null;
+    return {
+      exported_at: new Date().toISOString(),
+      legal_basis: 'Art. 15 & Art. 20 DSGVO (Selbstauskunft & Datenübertragbarkeit)',
+      account: safeAccount,
+      artworks: this.data.artworks.filter((a) => a.uploader_id === userId).map((a) => formatArtworkForViewer(a, userId)),
+      comments: this.data.comments.filter((c) => c.user_id === userId),
+      ratings: this.data.ratings.filter((r) => r.user_id === userId),
+      saved_artworks: this.data.saved_artworks.filter((s) => s.user_id === userId),
+      reports: this.data.reports.filter((r) => r.reporter_id === userId),
+      sent_messages: this.data.messages.filter((m) => m.sender_id === userId)
+    };
   }
 
   async getBootstrapState(viewerId = null) {
@@ -237,6 +289,10 @@ export class LocalFileStore {
       reports,
       saved_artworks: savedArtworks,
       muted_conversation_ids: mutedConversationIds,
+      moderation_open_count:
+        currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN')
+          ? this.data.reports.filter((r) => r.status === 'OPEN').length
+          : 0,
       safety,
       facets: { styles, surfaces, statuses }
     };
@@ -453,6 +509,7 @@ export class LocalFileStore {
       rating_count: 0,
       exif_stripped: true,
       panorama_confirmed: true,
+      no_persons_confirmed: true,
       anonymous_upload: Boolean(input.anonymousUpload),
       comments_disabled: Boolean(input.commentsDisabled)
     };
@@ -461,12 +518,14 @@ export class LocalFileStore {
     return formatArtworkForViewer(newAw, userId);
   }
 
-  async deleteArtwork(userId, artworkId) {
+  async deleteArtwork(userId, artworkId, { forceModerator = false } = {}) {
     const aw = this.data.artworks.find((a) => a.id === artworkId);
     if (!aw) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
-    if (aw.uploader_id !== userId) {
+    if (!forceModerator && aw.uploader_id !== userId) {
       throw Object.assign(new Error('Nur der Uploader kann dieses Werk löschen.'), { statusCode: 403 });
     }
+    const deletedMediaUrls = [aw.image_url];
+    if (aw.thumbnail_url && aw.thumbnail_url !== aw.image_url) deletedMediaUrls.push(aw.thumbnail_url);
     this.data.artworks = this.data.artworks.filter((a) => a.id !== artworkId);
     this.data.ratings = this.data.ratings.filter((r) => r.artwork_id !== artworkId);
     this.data.comments = this.data.comments.filter((c) => c.artwork_id !== artworkId);
@@ -475,6 +534,17 @@ export class LocalFileStore {
     if (aw.spot_id && !this.data.artworks.some((a) => a.spot_id === aw.spot_id)) {
       this.data.spots = this.data.spots.filter((s) => s.id !== aw.spot_id);
     }
+    this.save();
+    return { ok: true, deletedMediaUrls };
+  }
+
+  async deleteComment(userId, commentId, { forceModerator = false } = {}) {
+    const cmt = this.data.comments.find((c) => c.id === commentId);
+    if (!cmt) throw Object.assign(new Error('Kommentar nicht gefunden.'), { statusCode: 404 });
+    if (!forceModerator && cmt.user_id !== userId) {
+      throw Object.assign(new Error('Nur der Verfasser oder die Moderation kann diesen Kommentar löschen.'), { statusCode: 403 });
+    }
+    this.data.comments = this.data.comments.filter((c) => c.id !== commentId && c.parent_comment_id !== commentId);
     this.save();
     return { ok: true };
   }
@@ -701,20 +771,64 @@ export class LocalFileStore {
     this.save();
   }
 
-  async createReport(reporterId, { targetType, artworkId, reportedUserId, reason, details }) {
+  async createReport(
+    reporterId,
+    { targetType, artworkId, reportedUserId, commentId, targetUrl, reporterContact, goodFaithConfirmed = true, reason, details }
+  ) {
     const rep = {
       id: randomId('rep'),
       target_type: targetType,
       artwork_id: artworkId || null,
       reported_user_id: reportedUserId || null,
-      reporter_id: reporterId,
+      comment_id: commentId || null,
+      reporter_id: reporterId || null,
+      target_url: targetUrl || '',
+      reporter_contact: reporterContact || '',
+      good_faith_confirmed: Boolean(goodFaithConfirmed),
       reason,
       details: details || '',
       status: 'OPEN',
+      resolution_note: '',
+      resolved_at: null,
       created_at: new Date().toISOString()
     };
     this.data.reports.unshift(rep);
     this.save();
     return rep;
+  }
+
+  async listModerationReports() {
+    return this.data.reports.slice(0, 100).map((r) => {
+      const aw = r.artwork_id ? this.data.artworks.find((a) => a.id === r.artwork_id) : null;
+      const cmt = r.comment_id ? this.data.comments.find((c) => c.id === r.comment_id) : null;
+      const ru = r.reported_user_id ? this.data.users.find((u) => u.id === r.reported_user_id) : null;
+      const rep = r.reporter_id ? this.data.users.find((u) => u.id === r.reporter_id) : null;
+      return {
+        ...r,
+        artwork_title: aw ? aw.title : null,
+        artwork_thumbnail_url: aw ? aw.thumbnail_url : null,
+        comment_content: cmt ? cmt.content : null,
+        reported_username: ru ? ru.username : null,
+        reporter_username: rep ? rep.username : null
+      };
+    });
+  }
+
+  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '' }) {
+    const rep = this.data.reports.find((r) => r.id === reportId);
+    if (!rep) throw Object.assign(new Error('Meldung nicht gefunden.'), { statusCode: 404 });
+    let deletedMediaUrls = [];
+    if (action === 'DELETE_ARTWORK' && rep.artwork_id) {
+      const del = await this.deleteArtwork(moderatorId, rep.artwork_id, { forceModerator: true }).catch(() => null);
+      if (del?.deletedMediaUrls) deletedMediaUrls = del.deletedMediaUrls;
+    } else if (action === 'DELETE_COMMENT' && rep.comment_id) {
+      await this.deleteComment(moderatorId, rep.comment_id, { forceModerator: true }).catch(() => null);
+    }
+    rep.status = status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
+    rep.resolution_note = resolutionNote || '';
+    rep.resolved_at = new Date().toISOString();
+    rep.resolved_by = moderatorId;
+    this.save();
+    return { report: rep, deletedMediaUrls };
   }
 }

@@ -66,6 +66,8 @@ export class UnconfiguredStore {
 
   async createArtwork() { throw dbMissingError(); }
   async deleteArtwork() { throw dbMissingError(); }
+  async deleteComment() { throw dbMissingError(); }
+  async exportUserData() { throw dbMissingError(); }
   async updateArtworkStatus() { throw dbMissingError(); }
   async resolveStatusRequest() { throw dbMissingError(); }
   async rateArtwork() { throw dbMissingError(); }
@@ -80,4 +82,6 @@ export class UnconfiguredStore {
   async muteUser() { throw dbMissingError(); }
   async unmuteUser() { throw dbMissingError(); }
   async createReport() { throw dbMissingError(); }
+  async listModerationReports() { throw dbMissingError(); }
+  async resolveModerationReport() { throw dbMissingError(); }
 }
