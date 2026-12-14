@@ -36,6 +36,7 @@ import {
   ALLOWED_REPORT_REASONS,
   TERMS_VERSION,
   checkContentSafety,
+  isAdmin,
   isModerator
 } from './moderation.mjs';
 
@@ -50,6 +51,14 @@ function requireModerator(user) {
   const me = requireAuth(user);
   if (!isModerator(me)) {
     throw Object.assign(new Error('Nur für die Moderation freigeschaltet.'), { statusCode: 403 });
+  }
+  return me;
+}
+
+function requireAdmin(user) {
+  const me = requireAuth(user);
+  if (!isAdmin(me)) {
+    throw Object.assign(new Error('Nur für Administratoren freigeschaltet.'), { statusCode: 403 });
   }
   return me;
 }
@@ -214,6 +223,10 @@ export async function handleApiRequest(req, context = null) {
       const found = await store.getUserByUsernameLower(rawUser);
       if (!found || !verifyPassword(rawPw, found.password_hash)) {
         return jsonResponse({ error: 'Nutzername oder Passwort ungültig.' }, 401);
+      }
+      if (found.is_suspended) {
+        const why = found.suspension_reason ? ` Grund: ${found.suspension_reason}` : '';
+        return jsonResponse({ error: `Dieses Konto wurde durch die Moderation gesperrt.${why}` }, 403);
       }
 
       const rawToken = generateSessionToken();
@@ -642,7 +655,9 @@ export async function handleApiRequest(req, context = null) {
     if (method === 'POST' && resolveModReportMatch) {
       const mod = requireModerator(authUser);
       const body = await readJson(req);
-      const action = ['DELETE_ARTWORK', 'DELETE_COMMENT', 'NONE'].includes(body.action) ? body.action : 'NONE';
+      const action = ['DELETE_ARTWORK', 'DELETE_COMMENT', 'SUSPEND_USER', 'NONE'].includes(body.action)
+        ? body.action
+        : 'NONE';
       const status = body.status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
       const result = await store.resolveModerationReport(mod.id, resolveModReportMatch[1], {
         status,
@@ -667,6 +682,84 @@ export async function handleApiRequest(req, context = null) {
     if (method === 'DELETE' && modDelCmtMatch) {
       const mod = requireModerator(authUser);
       await store.deleteComment(mod.id, modDelCmtMatch[1], { forceModerator: true });
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, state });
+    }
+
+    // ==================== FULL ADMIN MANAGEMENT CONSOLE (/api/admin/*) ====================
+    if (method === 'GET' && pathname === '/api/admin/overview') {
+      requireModerator(authUser);
+      const overview = await store.getAdminOverview();
+      return jsonResponse(overview);
+    }
+
+    const adminUserUploadsMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/uploads$/);
+    if (method === 'DELETE' && adminUserUploadsMatch) {
+      const admin = requireAdmin(authUser);
+      const targetId = adminUserUploadsMatch[1];
+      const delRes = await store.adminDeleteUserUploads(targetId);
+      await purgeMediaUrls(delRes?.deletedMediaUrls);
+      const state = await store.getBootstrapState(admin.id);
+      return jsonResponse({ ok: true, deleted_count: delRes.deletedCount, state });
+    }
+
+    const adminUserMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
+    if (method === 'PATCH' && adminUserMatch) {
+      const admin = requireAdmin(authUser);
+      const targetId = adminUserMatch[1];
+      if (targetId === admin.id) {
+        return jsonResponse({ error: 'Du kannst deine eigene Admin-Rolle oder Sperrung hier nicht ändern.' }, 400);
+      }
+      const body = await readJson(req);
+      const role = body.role && ['USER', 'MODERATOR', 'ADMIN'].includes(String(body.role).toUpperCase())
+        ? String(body.role).toUpperCase()
+        : undefined;
+      const isSuspended = body.is_suspended !== undefined ? Boolean(body.is_suspended) : undefined;
+      const suspensionReason = body.suspension_reason !== undefined ? sanitizeText(body.suspension_reason, 240) : undefined;
+      const updated = await store.adminUpdateUser(targetId, { role, isSuspended, suspensionReason });
+      const state = await store.getBootstrapState(admin.id);
+      return jsonResponse({ ok: true, user: updated, state });
+    }
+
+    if (method === 'DELETE' && adminUserMatch) {
+      const admin = requireAdmin(authUser);
+      const targetId = adminUserMatch[1];
+      if (targetId === admin.id) {
+        return jsonResponse({ error: 'Du kannst dein eigenes Admin-Konto nicht im Admin-Center löschen.' }, 400);
+      }
+      const body = await readJson(req).catch(() => ({}));
+      const deleteUploads = body.delete_uploads !== false;
+      const delRes = await store.deleteUserAccount(targetId, { deleteUploads });
+      await purgeMediaUrls(delRes?.deletedMediaUrls);
+      const state = await store.getBootstrapState(admin.id);
+      return jsonResponse({ ok: true, state });
+    }
+
+    const adminAwStatusMatch = pathname.match(/^\/api\/admin\/artworks\/([^/]+)\/status$/);
+    if (method === 'PATCH' && adminAwStatusMatch) {
+      const mod = requireModerator(authUser);
+      const body = await readJson(req);
+      if (!ALLOWED_STATUSES.has(body.status)) {
+        return jsonResponse({ error: 'Ungültiger Status.' }, 400);
+      }
+      const artwork = await store.adminSetArtworkStatus(adminAwStatusMatch[1], body.status);
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, artwork, state });
+    }
+
+    const adminAwMatch = pathname.match(/^\/api\/admin\/artworks\/([^/]+)$/);
+    if (method === 'DELETE' && adminAwMatch) {
+      const mod = requireModerator(authUser);
+      const delRes = await store.deleteArtwork(mod.id, adminAwMatch[1], { forceModerator: true });
+      await purgeMediaUrls(delRes?.deletedMediaUrls);
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, state });
+    }
+
+    const adminCmtMatch = pathname.match(/^\/api\/admin\/comments\/([^/]+)$/);
+    if (method === 'DELETE' && adminCmtMatch) {
+      const mod = requireModerator(authUser);
+      await store.deleteComment(mod.id, adminCmtMatch[1], { forceModerator: true });
       const state = await store.getBootstrapState(mod.id);
       return jsonResponse({ ok: true, state });
     }

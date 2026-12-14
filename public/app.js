@@ -108,6 +108,13 @@ const state = {
   reports: [],
   moderationOpenCount: 0,
   sessionMapConsent: false,
+  admin: {
+    tab: 'reports',
+    reportFilter: 'OPEN',
+    query: '',
+    data: null,
+    loading: false
+  },
   savedArtworks: [],
   mutedConversationIds: [],
   safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
@@ -481,6 +488,10 @@ function applyBootstrap(data) {
 
 function isModeratorUser() {
   return Boolean(state.currentUser && (state.currentUser.role === 'MODERATOR' || state.currentUser.role === 'ADMIN'));
+}
+
+function isAdminUser() {
+  return Boolean(state.currentUser && state.currentUser.role === 'ADMIN');
 }
 
 function hasMapConsent() {
@@ -4375,11 +4386,30 @@ function renderTopbar() {
   const switcherWrap = byId('userSwitcherWrap');
   const guestBar = byId('guestAuthBar');
   const notifBtn = byId('openModerationBtn');
+  const desktopAdminBtn = byId('desktopAdminNavBtn');
+  const mobileAdminBtn = byId('mobileAdminTabBtn');
+  const adminBadge = byId('adminOpenBadge');
+  const mobileAdminBadge = byId('mobileAdminBadge');
+
+  const isMod = isModeratorUser();
+  desktopAdminBtn?.classList.toggle('hidden', !isMod);
+  mobileAdminBtn?.classList.toggle('hidden', !isMod);
+
+  if (adminBadge) {
+    adminBadge.textContent = String(state.moderationOpenCount || 0);
+    adminBadge.classList.toggle('hidden', !isMod || !state.moderationOpenCount);
+  }
+  if (mobileAdminBadge) {
+    mobileAdminBadge.textContent = String(state.moderationOpenCount || 0);
+    mobileAdminBadge.classList.toggle('hidden', !isMod || !state.moderationOpenCount);
+  }
 
   if (!u) {
     switcherWrap.classList.add('hidden');
     notifBtn.classList.add('hidden');
     guestBar.classList.remove('hidden');
+    state.admin.data = null;
+    if (state.activeView === 'admin') switchView('map');
     return;
   }
 
@@ -4393,17 +4423,17 @@ function renderTopbar() {
   topAvatar.style.color = u.avatar_text || '#101215';
   byId('topUserName').textContent = `@${u.username}`;
 
-  const pendingCount = getMyPendingApprovals().length + (isModeratorUser() ? state.moderationOpenCount : 0);
+  const pendingCount = getMyPendingApprovals().length + (isMod ? state.moderationOpenCount : 0);
   const badge = byId('reportCountBadge');
   badge.textContent = String(pendingCount);
   badge.classList.toggle('hidden', pendingCount === 0);
 
   const menu = byId('userSwitcherMenu');
   menu.innerHTML = `
-    <div class="switcher-label">@${esc(u.username)}${isModeratorUser() ? ' · MOD' : ''}</div>
+    <div class="switcher-label">@${esc(u.username)}${isMod ? ` · ${esc(u.role)}` : ''}</div>
     <button class="switcher-item" id="menuMyProfileBtn">Mein Profil</button>
     <button class="switcher-item" id="menuSettingsBtn">Einstellungen & Privatsphäre</button>
-    ${isModeratorUser() ? `<button class="switcher-item" id="menuModQueueBtn">Moderations-Queue (${state.moderationOpenCount})</button>` : ''}
+    ${isMod ? `<button class="switcher-item" id="menuAdminCenterBtn">Admin-Center (${state.moderationOpenCount} offen)</button>` : ''}
     <button class="switcher-item" id="menuLegalBtn">Datenschutz, AGB & Meldestelle</button>
     <div class="switcher-divider"></div>
     <button class="switcher-item" id="menuLogoutBtn" style="color:var(--red)">Abmelden</button>
@@ -4422,9 +4452,9 @@ function renderTopbar() {
     switchView('profile');
     renderProfile();
   });
-  byId('menuModQueueBtn')?.addEventListener('click', () => {
+  byId('menuAdminCenterBtn')?.addEventListener('click', () => {
     menu.classList.add('hidden');
-    openReportModal(null);
+    switchView('admin');
   });
   byId('menuLegalBtn').addEventListener('click', () => {
     menu.classList.add('hidden');
@@ -4437,6 +4467,10 @@ function renderTopbar() {
 }
 
 function switchView(viewName) {
+  if (viewName === 'admin' && !isModeratorUser()) {
+    toast('Kein Zugriff: Nur für Administratoren & Moderatoren.', true);
+    viewName = 'map';
+  }
   state.activeView = viewName;
   document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
@@ -4452,6 +4486,637 @@ function switchView(viewName) {
     renderProfile();
   }
   if (viewName === 'messages') renderMessages();
+  if (viewName === 'admin') {
+    loadAdminOverview();
+  }
+}
+
+// ==================== ADMIN MANAGEMENT CENTER (ADMIN / MODERATOR) ====================
+async function loadAdminOverview(silent = false) {
+  if (!isModeratorUser()) return;
+  if (!silent) {
+    state.admin.loading = true;
+    renderAdminView();
+  }
+  try {
+    const data = await api('/api/admin/overview');
+    state.admin.data = data;
+    state.moderationOpenCount = Number(data.stats?.open_reports || 0);
+    renderTopbar();
+  } catch (err) {
+    toast(`Admin-Daten konnten nicht geladen werden: ${err.message}`, true);
+  } finally {
+    state.admin.loading = false;
+    if (state.activeView === 'admin') renderAdminView();
+  }
+}
+
+function renderAdminView() {
+  const container = byId('adminContainer');
+  if (!container) return;
+  if (!isModeratorUser()) {
+    container.innerHTML = `<div class="guest-empty-card"><h2>Kein Zugriff</h2><p>Dieser Bereich ist nur für Administratoren und Moderatoren freigeschaltet.</p></div>`;
+    return;
+  }
+
+  const data = state.admin.data;
+  const stats = data?.stats || {
+    total_users: 0,
+    suspended_users: 0,
+    total_artworks: 0,
+    total_spots: 0,
+    total_comments: 0,
+    total_messages: 0,
+    open_reports: 0,
+    total_reports: 0
+  };
+  const isAdmin = isAdminUser();
+  const q = (state.admin.query || '').trim().toLowerCase();
+
+  let tabBodyHtml = '';
+  if (state.admin.loading && !data) {
+    tabBodyHtml = `<div class="guest-empty-card"><p>Lade Admin-Übersicht…</p></div>`;
+  } else if (state.admin.tab === 'reports') {
+    const allReports = data?.reports || [];
+    const filtered = allReports.filter((r) => {
+      if (state.admin.reportFilter === 'OPEN' && r.status !== 'OPEN') return false;
+      if (!q) return true;
+      return (
+        String(r.id).toLowerCase().includes(q) ||
+        String(r.reason).toLowerCase().includes(q) ||
+        String(r.details).toLowerCase().includes(q) ||
+        String(r.artwork_title || '').toLowerCase().includes(q) ||
+        String(r.reported_username || '').toLowerCase().includes(q) ||
+        String(r.comment_content || '').toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="profile-tabs">
+          <button type="button" class="btn-chip${state.admin.reportFilter === 'OPEN' ? ' active' : ''}" data-admin-rep-filter="OPEN">Offen (${stats.open_reports})</button>
+          <button type="button" class="btn-chip${state.admin.reportFilter === 'ALL' ? ' active' : ''}" data-admin-rep-filter="ALL">Alle (${stats.total_reports})</button>
+        </div>
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Meldungen durchsuchen…" value="${esc(state.admin.query)}" />
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine passenden Meldungen vorhanden.</div>`
+            : filtered
+                .map((r) => {
+                  const isOpen = r.status === 'OPEN';
+                  const reasonTxt = REPORT_REASON_LABELS[r.reason] || r.reason;
+                  const targetDesc =
+                    r.target_type === 'ARTWORK'
+                      ? `Foto/Beitrag: ${esc(r.artwork_title || r.artwork_id || 'bereits entfernt')}`
+                      : r.target_type === 'COMMENT'
+                        ? `Kommentar: „${esc((r.comment_content || 'bereits entfernt').slice(0, 140))}“`
+                        : r.target_type === 'USER'
+                          ? `Nutzer: @${esc(r.reported_username || r.reported_user_id || 'gelöscht')}`
+                          : `Allgemeiner Hinweis (${esc(r.target_url || 'Website')})`;
+                  return `
+                    <div class="admin-row">
+                      <div class="admin-row-main">
+                        ${r.artwork_thumbnail_url ? `<img class="admin-thumb" src="${esc(r.artwork_thumbnail_url)}" alt="" />` : ''}
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <span>${esc(reasonTxt)}</span>
+                            <span class="mod-status-pill${isOpen ? '' : ' resolved'}">${isOpen ? 'OFFEN' : esc(r.status)}</span>
+                          </div>
+                          <div class="subtle-meta">Ticket <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${formatDateDE(r.created_at)}</div>
+                          <div style="font-size:13px">${targetDesc}</div>
+                          ${r.details ? `<div class="muted" style="font-size:12.5px">„${esc(r.details)}“</div>` : ''}
+                          ${r.reporter_contact ? `<div class="subtle-meta">Rückmelde-Kontakt: ${esc(r.reporter_contact)}</div>` : ''}
+                          ${r.resolution_note ? `<div class="subtle-meta">Notiz: ${esc(r.resolution_note)}</div>` : ''}
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        ${
+                          isOpen && r.artwork_id
+                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_ARTWORK">Foto löschen & schließen</button>`
+                            : ''
+                        }
+                        ${
+                          isOpen && r.comment_id
+                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_COMMENT">Kommentar löschen</button>`
+                            : ''
+                        }
+                        ${
+                          isOpen && isAdmin && r.reported_user_id && r.reported_user_id !== state.activeUserId
+                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="SUSPEND_USER">Nutzer sperren</button>`
+                            : ''
+                        }
+                        ${
+                          isOpen
+                            ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-rep="${esc(r.id)}" data-adm-act="NONE">Als geprüft schließen</button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
+  } else if (state.admin.tab === 'artworks') {
+    const allArtworks = data?.artworks || [];
+    const filtered = allArtworks.filter((a) => {
+      if (!q) return true;
+      return (
+        String(a.title).toLowerCase().includes(q) ||
+        String(a.uploader_username || '').toLowerCase().includes(q) ||
+        String(a.spot_label || '').toLowerCase().includes(q) ||
+        String(a.transit_code || '').toLowerCase().includes(q) ||
+        String(a.style || '').toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} von ${allArtworks.length} Uploads</div>
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Titel, @Uploader, Ort, Linie suchen…" value="${esc(state.admin.query)}" />
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine Uploads gefunden.</div>`
+            : filtered
+                .map((a) => {
+                  const loc = a.transit_code
+                    ? `${a.transit_city ? a.transit_city + ' · ' : ''}${a.transit_code}`
+                    : a.spot_label
+                      ? `${a.spot_label}${a.spot_district ? ' (' + a.spot_district + ')' : ''}`
+                      : 'Spot';
+                  return `
+                    <div class="admin-row">
+                      <div class="admin-row-main">
+                        <img class="admin-thumb" src="${esc(a.thumbnail_url)}" alt="${esc(a.title)}" />
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <span>${esc(a.title)}</span>
+                            <span class="role-badge">${esc(a.style)}</span>
+                            ${a.anonymous_upload ? `<span class="role-badge">Anonym gepostet</span>` : ''}
+                          </div>
+                          <div class="subtle-meta">
+                            Uploader: <strong>${a.uploader_username ? '@' + esc(a.uploader_username) : 'gelöschtes Konto'}</strong>
+                            · ${esc(loc)} · ${esc(a.captured_at)} · ${a.comment_count} Kommentare
+                          </div>
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        <select class="input-dark admin-inline-select" data-adm-aw-status="${esc(a.id)}" aria-label="Status ändern">
+                          ${['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']
+                            .map((st) => `<option value="${st}"${a.status === st ? ' selected' : ''}>${esc(statusLabel(st))}</option>`)
+                            .join('')}
+                        </select>
+                        <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-open="${esc(a.id)}">Ansehen</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-adm-aw-del="${esc(a.id)}">Runternehmen</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
+  } else if (state.admin.tab === 'users') {
+    const allUsers = data?.users || [];
+    const filtered = allUsers.filter((u) => {
+      if (!q) return true;
+      return (
+        String(u.username).toLowerCase().includes(q) ||
+        String(u.role).toLowerCase().includes(q) ||
+        String(u.bio || '').toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} von ${allUsers.length} registrierten Konten</div>
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="@Nutzername oder Rolle suchen…" value="${esc(state.admin.query)}" />
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine Nutzer gefunden.</div>`
+            : filtered
+                .map((u) => {
+                  const isSelf = u.id === state.activeUserId;
+                  return `
+                    <div class="admin-row${u.is_suspended ? ' suspended' : ''}">
+                      <div class="admin-row-main">
+                        ${avatarHtml(u, 'md')}
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <span>@${esc(u.username)}</span>
+                            <span class="role-badge ${esc(u.role)}">${esc(u.role)}</span>
+                            <span class="${u.is_suspended ? 'status-pill-suspended' : 'status-pill-active'}">${u.is_suspended ? 'GESPERRT' : 'AKTIV'}</span>
+                            ${isSelf ? `<span class="subtle-meta">(Du)</span>` : ''}
+                          </div>
+                          <div class="subtle-meta">
+                            ${u.artwork_count} Uploads · ${u.comment_count} Kommentare · ${u.times_reported}× gemeldet · Registriert: ${formatDateDE(u.created_at)}${u.terms_version ? ` · AGB ${esc(u.terms_version)}` : ''}
+                          </div>
+                          ${u.is_suspended && u.suspension_reason ? `<div class="subtle-meta" style="color:var(--red)">Sperrgrund: ${esc(u.suspension_reason)}</div>` : ''}
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        ${
+                          isAdmin && !isSelf
+                            ? `
+                              <select class="input-dark admin-inline-select" data-adm-user-role="${esc(u.id)}" aria-label="Rolle ändern">
+                                <option value="USER"${u.role === 'USER' ? ' selected' : ''}>USER</option>
+                                <option value="MODERATOR"${u.role === 'MODERATOR' ? ' selected' : ''}>MODERATOR</option>
+                                <option value="ADMIN"${u.role === 'ADMIN' ? ' selected' : ''}>ADMIN</option>
+                              </select>
+                              <button type="button" class="btn btn-sm ${u.is_suspended ? 'btn-primary' : 'btn-ghost'}" data-adm-user-suspend="${esc(u.id)}">
+                                ${u.is_suspended ? 'Entsperren' : 'Sperren'}
+                              </button>
+                              ${
+                                u.artwork_count > 0
+                                  ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-user-wipe-uploads="${esc(u.id)}">Uploads löschen (${u.artwork_count})</button>`
+                                  : ''
+                              }
+                              <button type="button" class="btn btn-sm btn-danger" data-adm-user-del="${esc(u.id)}">Konto löschen</button>
+                            `
+                            : `<span class="subtle-meta">${isSelf ? 'Eigenes Admin-Konto geschützt' : 'Nur für Admins bearbeitbar'}</span>`
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
+  } else if (state.admin.tab === 'comments') {
+    const allComments = data?.comments || [];
+    const filtered = allComments.filter((c) => {
+      if (!q) return true;
+      return (
+        String(c.content).toLowerCase().includes(q) ||
+        String(c.username).toLowerCase().includes(q) ||
+        String(c.artwork_title).toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} von ${allComments.length} Kommentaren</div>
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Kommentartext oder @Autor suchen…" value="${esc(state.admin.query)}" />
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine Kommentare gefunden.</div>`
+            : filtered
+                .map(
+                  (c) => `
+                    <div class="admin-row">
+                      <div class="admin-row-info" style="flex:1">
+                        <div class="admin-row-title">
+                          <span>@${esc(c.username)}</span>
+                          <span class="subtle-meta">zu „${esc(c.artwork_title || c.artwork_id)}“ · ${formatDateDE(c.created_at)}</span>
+                        </div>
+                        <div style="font-size:13px">${esc(c.content)}</div>
+                      </div>
+                      <div class="admin-row-actions">
+                        <button type="button" class="btn btn-sm btn-danger" data-adm-cmt-del="${esc(c.id)}">Löschen</button>
+                      </div>
+                    </div>
+                  `
+                )
+                .join('')
+        }
+      </div>
+    `;
+  } else {
+    tabBodyHtml = `
+      <div class="safety-grid">
+        <div class="safety-card">
+          <h3>Geschützter Testmodus (Passwort-Sperre)</h3>
+          <p class="muted">Die Website ist über die Netlify Edge Function <code>site-gate</code> geschützt. Solange die Umgebungsvariable <code>SITE_GATE_PASSWORD</code> in Netlify gesetzt ist, muss bei jeder neuen Browser-Sitzung das Test-Passwort eingegeben werden.</p>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <a href="/__gate/logout" class="btn btn-sm btn-danger" style="text-decoration:none">Test-Sitzung jetzt sperren</a>
+          </div>
+        </div>
+        <div class="safety-card">
+          <h3>Rechtliches & DSA-Meldestelle</h3>
+          <p class="muted">Alle Uploads verlangen aktive Bestätigung (§ 59 UrhG & § 22 KUG / keine Personen), EXIF/GPS werden zweifach entfernt, externe Kartenkacheln erst nach Einwilligung geladen und Nicht-Nutzer können Verstöße ohne Konto melden.</p>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-ghost" data-open-legal="privacy">Datenschutz prüfen</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-open-legal="terms">AGB prüfen</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-open-legal="disclaimer">Disclaimer prüfen</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  container.innerHTML = `
+    <div class="admin-header">
+      <div>
+        <h1>Admin-Center <span class="role-badge ${esc(state.currentUser.role)}">${esc(state.currentUser.role)}</span></h1>
+        <p class="muted">Uploads verwalten, Meldungen (DSA Art. 16) bearbeiten, Nutzer regulieren und Website absichern.</p>
+      </div>
+      <div class="admin-header-actions">
+        <button type="button" class="btn btn-sm btn-ghost" id="adminRefreshBtn">Aktualisieren</button>
+        <a href="/__gate/logout" class="btn btn-sm btn-ghost" style="text-decoration:none">Test-Zugang sperren</a>
+      </div>
+    </div>
+
+    <div class="admin-kpi-grid">
+      <div class="admin-kpi-card${stats.open_reports > 0 ? ' warn' : ''}">
+        <span class="admin-kpi-val">${stats.open_reports}</span>
+        <span class="admin-kpi-label">Offene Meldungen</span>
+      </div>
+      <div class="admin-kpi-card">
+        <span class="admin-kpi-val">${stats.total_artworks}</span>
+        <span class="admin-kpi-label">Uploads / Werke</span>
+      </div>
+      <div class="admin-kpi-card">
+        <span class="admin-kpi-val">${stats.total_users}</span>
+        <span class="admin-kpi-label">Nutzer gesamt</span>
+      </div>
+      <div class="admin-kpi-card${stats.suspended_users > 0 ? ' danger' : ''}">
+        <span class="admin-kpi-val">${stats.suspended_users}</span>
+        <span class="admin-kpi-label">Gesperrte Konten</span>
+      </div>
+      <div class="admin-kpi-card">
+        <span class="admin-kpi-val">${stats.total_comments}</span>
+        <span class="admin-kpi-label">Kommentare</span>
+      </div>
+      <div class="admin-kpi-card">
+        <span class="admin-kpi-val">${stats.total_spots}</span>
+        <span class="admin-kpi-label">Kartierte Spots</span>
+      </div>
+    </div>
+
+    <div class="profile-tabs">
+      <button type="button" class="btn-chip${state.admin.tab === 'reports' ? ' active' : ''}" data-admin-tab="reports">Meldungen (${stats.open_reports})</button>
+      <button type="button" class="btn-chip${state.admin.tab === 'artworks' ? ' active' : ''}" data-admin-tab="artworks">Uploads (${stats.total_artworks})</button>
+      <button type="button" class="btn-chip${state.admin.tab === 'users' ? ' active' : ''}" data-admin-tab="users">Nutzer (${stats.total_users})</button>
+      <button type="button" class="btn-chip${state.admin.tab === 'comments' ? ' active' : ''}" data-admin-tab="comments">Kommentare (${stats.total_comments})</button>
+      <button type="button" class="btn-chip${state.admin.tab === 'system' ? ' active' : ''}" data-admin-tab="system">Testmodus & Sicherheit</button>
+    </div>
+
+    ${tabBodyHtml}
+  `;
+
+  // Wire admin view events
+  byId('adminRefreshBtn')?.addEventListener('click', () => loadAdminOverview());
+  container.querySelectorAll('[data-admin-tab]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.admin.tab = btn.dataset.adminTab;
+      state.admin.query = '';
+      renderAdminView();
+    })
+  );
+  container.querySelectorAll('[data-admin-rep-filter]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.admin.reportFilter = btn.dataset.adminRepFilter;
+      renderAdminView();
+    })
+  );
+  const searchEl = byId('adminSearchInput');
+  if (searchEl) {
+    searchEl.addEventListener('input', (e) => {
+      const pos = e.target.selectionStart;
+      state.admin.query = e.target.value;
+      renderAdminView();
+      const again = byId('adminSearchInput');
+      if (again) {
+        again.focus();
+        try { again.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    });
+  }
+
+  // Report actions
+  container.querySelectorAll('[data-adm-rep]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const repId = btn.dataset.admRep;
+      const action = btn.dataset.admAct;
+      try {
+        const res = await api(`/api/moderation/reports/${encodeURIComponent(repId)}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({
+            status: 'RESOLVED',
+            action,
+            resolution_note:
+              action === 'DELETE_ARTWORK'
+                ? 'Beitrag inkl. Bilddatei durch Moderation entfernt'
+                : action === 'DELETE_COMMENT'
+                  ? 'Kommentar durch Moderation entfernt'
+                  : action === 'SUSPEND_USER'
+                    ? 'Konto durch Moderation wegen Regelverstoß gesperrt'
+                    : 'Geprüft und abgeschlossen'
+          })
+        });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast('Meldung bearbeitet.');
+      } catch (err) { toast(err.message, true); }
+    })
+  );
+
+  // Artwork status / open / delete
+  container.querySelectorAll('[data-adm-aw-status]').forEach((sel) =>
+    sel.addEventListener('change', async () => {
+      try {
+        const res = await api(`/api/admin/artworks/${encodeURIComponent(sel.dataset.admAwStatus)}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: sel.value })
+        });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast('Status aktualisiert.');
+      } catch (err) { toast(err.message, true); }
+    })
+  );
+  container.querySelectorAll('[data-adm-aw-open]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      openArtworkOnMap(btn.dataset.admAwOpen);
+    })
+  );
+  container.querySelectorAll('[data-adm-aw-del]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwDel);
+      if (aw) openAdminDeleteArtworkModal(aw);
+    })
+  );
+
+  // User role / suspend / wipe uploads / delete
+  container.querySelectorAll('[data-adm-user-role]').forEach((sel) =>
+    sel.addEventListener('change', async () => {
+      try {
+        const res = await api(`/api/admin/users/${encodeURIComponent(sel.dataset.admUserRole)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ role: sel.value })
+        });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast(`Rolle auf ${sel.value} geändert.`);
+      } catch (err) { toast(err.message, true); loadAdminOverview(true); }
+    })
+  );
+  container.querySelectorAll('[data-adm-user-suspend]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserSuspend);
+      if (u) openAdminSuspendModal(u);
+    })
+  );
+  container.querySelectorAll('[data-adm-user-wipe-uploads]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserWipeUploads);
+      if (u) openAdminWipeUploadsModal(u);
+    })
+  );
+  container.querySelectorAll('[data-adm-user-del]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserDel);
+      if (u) openAdminDeleteUserModal(u);
+    })
+  );
+
+  // Comment delete
+  container.querySelectorAll('[data-adm-cmt-del]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/admin/comments/${encodeURIComponent(btn.dataset.admCmtDel)}`, { method: 'DELETE' });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast('Kommentar gelöscht.');
+      } catch (err) { toast(err.message, true); }
+    })
+  );
+}
+
+function openAdminDeleteArtworkModal(aw) {
+  byId('confirmTitle').textContent = 'Upload endgültig runternehmen?';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:14px">
+      „${esc(aw.title)}“ (von ${aw.uploader_username ? '@' + esc(aw.uploader_username) : 'unbekannt'}) inklusive Bilddatei aus dem Speicher, Kommentaren und Bewertungen dauerhaft entfernen?
+    </p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="admConfirmDelAwBtn">Endgültig entfernen</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('admConfirmDelAwBtn').addEventListener('click', async () => {
+    try {
+      const res = await api(`/api/admin/artworks/${encodeURIComponent(aw.id)}`, { method: 'DELETE' });
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      await loadAdminOverview(true);
+      toast('Upload inkl. Bilddatei entfernt.');
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function openAdminSuspendModal(u) {
+  const willSuspend = !u.is_suspended;
+  byId('confirmTitle').textContent = willSuspend ? `@${u.username} sperren?` : `@${u.username} entsperren?`;
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:12px">
+      ${
+        willSuspend
+          ? 'Alle aktiven Sitzungen des Kontos werden sofort beendet. Der Nutzer kann sich nicht mehr anmelden oder Inhalte hochladen.'
+          : 'Das Konto wird wieder freigeschaltet und kann sich erneut anmelden.'
+      }
+    </p>
+    <form id="admSuspendForm" style="display:flex;flex-direction:column;gap:12px">
+      ${
+        willSuspend
+          ? `<div>
+               <label class="mini-label">Grund für die Sperrung (wird beim Login angezeigt)</label>
+               <input type="text" id="admSuspendReason" class="input-dark" maxlength="240" placeholder="z. B. Verstoß gegen AGB (Hassrede / Personen im Bild)" value="${esc(u.suspension_reason || '')}" />
+             </div>`
+          : ''
+      }
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn ${willSuspend ? 'btn-danger' : 'btn-primary'}">${willSuspend ? 'Jetzt sperren' : 'Jetzt entsperren'}</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('admSuspendForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const reason = willSuspend ? (byId('admSuspendReason')?.value.trim() || '') : '';
+      const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_suspended: willSuspend, suspension_reason: reason })
+      });
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      await loadAdminOverview(true);
+      toast(willSuspend ? `@${u.username} wurde gesperrt.` : `@${u.username} wurde entsperrt.`);
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function openAdminWipeUploadsModal(u) {
+  byId('confirmTitle').textContent = `Alle Uploads von @${u.username} löschen?`;
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:14px">
+      Alle <strong>${u.artwork_count}</strong> hochgeladenen Werke von @${esc(u.username)} inklusive Bilddateien werden dauerhaft entfernt. Das Benutzerkonto selbst bleibt bestehen.
+    </p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="admConfirmWipeBtn">Alle Uploads entfernen</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('admConfirmWipeBtn').addEventListener('click', async () => {
+    try {
+      const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}/uploads`, { method: 'DELETE' });
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      await loadAdminOverview(true);
+      toast(`${res.deleted_count} Uploads von @${u.username} entfernt.`);
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function openAdminDeleteUserModal(u) {
+  byId('confirmTitle').textContent = `Konto @${u.username} dauerhaft löschen?`;
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:12px">
+      Das Benutzerkonto @${esc(u.username)}, sämtliche Sitzungen, Kommentare, Bewertungen und Chats werden unwiderruflich entfernt.
+    </p>
+    <form id="admDelUserForm" style="display:flex;flex-direction:column;gap:12px">
+      <label class="inline-check">
+        <input type="checkbox" id="admDelUserUploadsCheck" checked />
+        <span>Auch alle ${u.artwork_count} hochgeladenen Fotos & Bilddateien löschen</span>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn btn-danger">Konto dauerhaft löschen</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('admDelUserForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ delete_uploads: byId('admDelUserUploadsCheck').checked })
+      });
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      await loadAdminOverview(true);
+      toast(`Konto @${u.username} wurde gelöscht.`);
+    } catch (err) { toast(err.message, true); }
+  });
+  byId('confirmModal').classList.remove('hidden');
 }
 
 // ==================== STATIC EVENT BINDINGS ====================

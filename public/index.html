@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -50,6 +50,11 @@
         <button class="nav-btn" data-view="profile">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           <span>Profil</span>
+        </button>
+        <button class="nav-btn hidden" id="desktopAdminNavBtn" data-view="admin">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Admin</span>
+          <span class="nav-badge hidden" id="adminOpenBadge">0</span>
         </button>
       </nav>
 
@@ -341,6 +346,11 @@
       <section class="view" id="view-profile">
         <div class="profile-container" id="profileContainer"></div>
       </section>
+
+      <!-- ==================== VIEW 5: ADMIN CENTER (NUR ADMIN / MODERATOR) ==================== -->
+      <section class="view" id="view-admin">
+        <div class="admin-container" id="adminContainer"></div>
+      </section>
     </main>
 
     <!-- MOBILE BOTTOM TAB BAR -->
@@ -366,6 +376,11 @@
       <button class="tab-item" data-view="profile">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
         <span>Profil</span>
+      </button>
+      <button class="tab-item hidden" id="mobileAdminTabBtn" data-view="admin">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Admin</span>
+        <span class="nav-badge mobile-badge hidden" id="mobileAdminBadge">0</span>
       </button>
     </nav>
   </div>
@@ -740,6 +755,6 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
 </body>
 </html>

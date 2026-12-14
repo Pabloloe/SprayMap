@@ -88,11 +88,13 @@ export class PostgresStore {
   async getUserBySessionTokenHash(tokenHash) {
     const rows = await this.q(
       `SELECT u.id, u.username, u.username_lower, u.password_hash, u.bio,
-              u.avatar_color, u.avatar_text, u.avatar_initials, u.role, u.allow_dms, u.created_at
+              u.avatar_color, u.avatar_text, u.avatar_initials, u.role, u.allow_dms,
+              u.is_suspended, u.suspension_reason, u.suspended_at, u.created_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = $1
          AND s.expires_at > NOW()
+         AND COALESCE(u.is_suspended, FALSE) = FALSE
        LIMIT 1`,
       [tokenHash]
     );
@@ -113,7 +115,8 @@ export class PostgresStore {
   async getUserByUsernameLower(lower) {
     const rows = await this.q(
       `SELECT id, username, username_lower, password_hash, bio,
-              avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at
+              avatar_color, avatar_text, avatar_initials, role, allow_dms,
+              is_suspended, suspension_reason, suspended_at, created_at
        FROM users WHERE username_lower = $1 LIMIT 1`,
       [lower]
     );
@@ -123,7 +126,8 @@ export class PostgresStore {
   async getUserById(id) {
     const rows = await this.q(
       `SELECT id, username, username_lower, password_hash, bio,
-              avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at
+              avatar_color, avatar_text, avatar_initials, role, allow_dms,
+              is_suspended, suspension_reason, suspended_at, created_at
        FROM users WHERE id = $1 LIMIT 1`,
       [id]
     );
@@ -1047,7 +1051,7 @@ export class PostgresStore {
 
   async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '' }) {
     const rows = await this.q(
-      `SELECT id, target_type, artwork_id, comment_id FROM reports WHERE id = $1 LIMIT 1`,
+      `SELECT id, target_type, artwork_id, comment_id, reported_user_id FROM reports WHERE id = $1 LIMIT 1`,
       [reportId]
     );
     if (rows.length === 0) throw Object.assign(new Error('Meldung nicht gefunden.'), { statusCode: 404 });
@@ -1059,6 +1063,11 @@ export class PostgresStore {
       if (del?.deletedMediaUrls) deletedMediaUrls = del.deletedMediaUrls;
     } else if (action === 'DELETE_COMMENT' && rep.comment_id) {
       await this.deleteComment(moderatorId, rep.comment_id, { forceModerator: true }).catch(() => null);
+    } else if (action === 'SUSPEND_USER' && rep.reported_user_id && rep.reported_user_id !== moderatorId) {
+      await this.adminUpdateUser(rep.reported_user_id, {
+        isSuspended: true,
+        suspensionReason: resolutionNote || 'Verstoß gegen Community-Regeln / AGB'
+      });
     }
 
     const nextStatus = status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
@@ -1073,5 +1082,187 @@ export class PostgresStore {
       [reportId, nextStatus, resolutionNote || '', moderatorId]
     );
     return { report: updated, deletedMediaUrls };
+  }
+
+  async getAdminOverview() {
+    const [statsRows, usersRows, artworksRows, commentsRows, reports] = await Promise.all([
+      this.q(`
+        SELECT
+          (SELECT COUNT(*)::int FROM users) AS total_users,
+          (SELECT COUNT(*)::int FROM users WHERE COALESCE(is_suspended, FALSE) = TRUE) AS suspended_users,
+          (SELECT COUNT(*)::int FROM artworks) AS total_artworks,
+          (SELECT COUNT(*)::int FROM spots) AS total_spots,
+          (SELECT COUNT(*)::int FROM comments) AS total_comments,
+          (SELECT COUNT(*)::int FROM messages) AS total_messages,
+          (SELECT COUNT(*)::int FROM reports WHERE status = 'OPEN') AS open_reports,
+          (SELECT COUNT(*)::int FROM reports) AS total_reports
+      `),
+      this.q(`
+        SELECT u.id, u.username, u.bio, u.avatar_color, u.avatar_text, u.avatar_initials,
+               u.role, u.allow_dms, COALESCE(u.is_suspended, FALSE) AS is_suspended,
+               COALESCE(u.suspension_reason, '') AS suspension_reason, u.suspended_at,
+               u.terms_version, u.terms_accepted_at, u.created_at,
+               (SELECT COUNT(*)::int FROM artworks a WHERE a.uploader_id = u.id) AS artwork_count,
+               (SELECT COUNT(*)::int FROM comments c WHERE c.user_id = u.id) AS comment_count,
+               (SELECT COUNT(*)::int FROM reports r WHERE r.reported_user_id = u.id) AS times_reported
+        FROM users u
+        ORDER BY u.created_at DESC
+        LIMIT 500
+      `),
+      this.q(`
+        SELECT a.id, a.title, a.description, a.status, a.style, a.surface,
+               a.image_url, a.thumbnail_url, a.captured_at, a.created_at,
+               a.anonymous_upload, a.comments_disabled, a.rating_avg, a.rating_count,
+               a.uploader_id, u.username AS uploader_username,
+               a.spot_id, s.address_label AS spot_label, s.district AS spot_district,
+               a.transit_line_id, t.code AS transit_code, t.city AS transit_city,
+               (SELECT COUNT(*)::int FROM comments c WHERE c.artwork_id = a.id) AS comment_count
+        FROM artworks a
+        LEFT JOIN users u ON u.id = a.uploader_id
+        LEFT JOIN spots s ON s.id = a.spot_id
+        LEFT JOIN transit_lines t ON t.id = a.transit_line_id
+        ORDER BY a.created_at DESC
+        LIMIT 500
+      `),
+      this.q(`
+        SELECT c.id, c.artwork_id, c.user_id, c.content, c.created_at,
+               u.username, a.title AS artwork_title
+        FROM comments c
+        LEFT JOIN users u ON u.id = c.user_id
+        LEFT JOIN artworks a ON a.id = c.artwork_id
+        ORDER BY c.created_at DESC
+        LIMIT 300
+      `),
+      this.listModerationReports()
+    ]);
+
+    return {
+      stats: statsRows[0] || {
+        total_users: 0,
+        suspended_users: 0,
+        total_artworks: 0,
+        total_spots: 0,
+        total_comments: 0,
+        total_messages: 0,
+        open_reports: 0,
+        total_reports: 0
+      },
+      users: usersRows.map((u) => ({
+        id: u.id,
+        username: u.username,
+        bio: u.bio || '',
+        avatar_color: u.avatar_color,
+        avatar_text: u.avatar_text,
+        avatar_initials: u.avatar_initials,
+        role: u.role,
+        allow_dms: u.allow_dms,
+        is_suspended: Boolean(u.is_suspended),
+        suspension_reason: u.suspension_reason || '',
+        suspended_at: toIsoTs(u.suspended_at),
+        terms_version: u.terms_version || '',
+        terms_accepted_at: toIsoTs(u.terms_accepted_at),
+        created_at: toIsoTs(u.created_at),
+        artwork_count: Number(u.artwork_count || 0),
+        comment_count: Number(u.comment_count || 0),
+        times_reported: Number(u.times_reported || 0)
+      })),
+      artworks: artworksRows.map((a) => ({
+        id: a.id,
+        title: a.title,
+        description: a.description || '',
+        status: a.status,
+        style: a.style,
+        surface: a.surface,
+        image_url: a.image_url,
+        thumbnail_url: a.thumbnail_url,
+        captured_at: toIsoDate(a.captured_at),
+        created_at: toIsoTs(a.created_at),
+        anonymous_upload: Boolean(a.anonymous_upload),
+        comments_disabled: Boolean(a.comments_disabled),
+        rating_avg: Number(a.rating_avg || 0),
+        rating_count: Number(a.rating_count || 0),
+        uploader_id: a.uploader_id || null,
+        uploader_username: a.uploader_username || null,
+        spot_id: a.spot_id || null,
+        spot_label: a.spot_label || null,
+        spot_district: a.spot_district || '',
+        transit_line_id: a.transit_line_id || null,
+        transit_code: a.transit_code || null,
+        transit_city: a.transit_city || '',
+        comment_count: Number(a.comment_count || 0)
+      })),
+      comments: commentsRows.map((c) => ({
+        id: c.id,
+        artwork_id: c.artwork_id,
+        artwork_title: c.artwork_title || '',
+        user_id: c.user_id,
+        username: c.username || 'nutzer',
+        content: c.content,
+        created_at: toIsoTs(c.created_at)
+      })),
+      reports
+    };
+  }
+
+  async adminUpdateUser(targetUserId, { role, isSuspended, suspensionReason }) {
+    const target = await this.getUserById(targetUserId);
+    if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+
+    const nextRole = role && ['USER', 'MODERATOR', 'ADMIN'].includes(role) ? role : target.role;
+    const nextSuspended = isSuspended !== undefined ? Boolean(isSuspended) : Boolean(target.is_suspended);
+    const nextReason =
+      isSuspended === false
+        ? ''
+        : suspensionReason !== undefined
+          ? String(suspensionReason)
+          : target.suspension_reason || '';
+
+    const [updated] = await this.q(
+      `UPDATE users
+       SET role = $2,
+           is_suspended = $3,
+           suspension_reason = $4,
+           suspended_at = CASE WHEN $3 = TRUE THEN COALESCE(suspended_at, NOW()) ELSE NULL END
+       WHERE id = $1
+       RETURNING id, username, role, is_suspended, suspension_reason, suspended_at`,
+      [targetUserId, nextRole, nextSuspended, nextReason]
+    );
+
+    if (nextSuspended) {
+      await this.q(`DELETE FROM sessions WHERE user_id = $1`, [targetUserId]);
+    }
+    return updated;
+  }
+
+  async adminDeleteUserUploads(targetUserId) {
+    const ownArtworks = await this.q(
+      `SELECT id, spot_id, image_url, thumbnail_url FROM artworks WHERE uploader_id = $1`,
+      [targetUserId]
+    );
+    const deletedMediaUrls = [];
+    const affectedSpotIds = new Set();
+    for (const aw of ownArtworks) {
+      if (aw.image_url) deletedMediaUrls.push(aw.image_url);
+      if (aw.thumbnail_url && aw.thumbnail_url !== aw.image_url) deletedMediaUrls.push(aw.thumbnail_url);
+      if (aw.spot_id) affectedSpotIds.add(aw.spot_id);
+    }
+    if (ownArtworks.length > 0) {
+      await this.q(`DELETE FROM artworks WHERE uploader_id = $1`, [targetUserId]);
+      for (const spotId of affectedSpotIds) {
+        const rem = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [spotId]);
+        if (rem.length === 0) await this.q(`DELETE FROM spots WHERE id = $1`, [spotId]);
+      }
+    }
+    return { ok: true, deletedCount: ownArtworks.length, deletedMediaUrls };
+  }
+
+  async adminSetArtworkStatus(artworkId, status) {
+    const rows = await this.q(
+      `UPDATE artworks SET status = $2 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`,
+      [artworkId, status]
+    );
+    if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
+    await this.q(`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = $1 AND state = 'PENDING'`, [artworkId]);
+    return formatArtworkRow(rows[0], null);
   }
 }

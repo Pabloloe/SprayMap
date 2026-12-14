@@ -23,6 +23,10 @@ export function isModerator(user) {
   return Boolean(user && (user.role === 'MODERATOR' || user.role === 'ADMIN'));
 }
 
+export function isAdmin(user) {
+  return Boolean(user && user.role === 'ADMIN');
+}
+
 // Direct prohibited unicode symbols (e.g. swastika / SS runes)
 const BANNED_SYMBOLS = /[卐卍]/u;
 

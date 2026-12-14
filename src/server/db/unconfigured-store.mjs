@@ -84,4 +84,8 @@ export class UnconfiguredStore {
   async createReport() { throw dbMissingError(); }
   async listModerationReports() { throw dbMissingError(); }
   async resolveModerationReport() { throw dbMissingError(); }
+  async getAdminOverview() { throw dbMissingError(); }
+  async adminUpdateUser() { throw dbMissingError(); }
+  async adminDeleteUserUploads() { throw dbMissingError(); }
+  async adminSetArtworkStatus() { throw dbMissingError(); }
 }

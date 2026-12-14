@@ -2190,3 +2190,159 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
 .danger-zone {
   border-color: rgba(229, 72, 77, 0.35);
 }
+
+/* ==================== ADMIN MANAGEMENT VIEW ==================== */
+.admin-container {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 24px 20px 80px;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.admin-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.admin-header h1 { font-size: 22px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.admin-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+.admin-kpi-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.admin-kpi-card.warn { border-color: rgba(245, 165, 36, 0.35); }
+.admin-kpi-card.danger { border-color: rgba(229, 72, 77, 0.35); }
+.admin-kpi-val { font-size: 22px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.admin-kpi-label { font-size: 12px; color: var(--text-muted); }
+
+.admin-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.admin-toolbar .input-dark {
+  max-width: 320px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.admin-row {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.admin-row.suspended {
+  border-color: rgba(229, 72, 77, 0.4);
+  background: rgba(229, 72, 77, 0.05);
+}
+
+.admin-row-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 240px;
+  flex: 1;
+}
+.admin-thumb {
+  width: 68px;
+  height: 52px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.admin-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.admin-row-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.admin-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.admin-inline-select {
+  width: auto;
+  min-width: 118px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.role-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+}
+.role-badge.ADMIN { background: rgba(212, 255, 51, 0.16); color: var(--accent); }
+.role-badge.MODERATOR { background: rgba(56, 189, 248, 0.16); color: var(--blue); }
+
+.status-pill-active {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(48, 164, 108, 0.16);
+  color: var(--green);
+}
+.status-pill-suspended {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(229, 72, 77, 0.18);
+  color: var(--red);
+}
+
+@media (max-width: 860px) {
+  .admin-container { padding: 16px 14px 96px; }
+  .admin-row { flex-direction: column; align-items: stretch; }
+  .admin-row-actions { justify-content: flex-start; }
+}
