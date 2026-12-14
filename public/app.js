@@ -3454,6 +3454,16 @@ function renderProfile() {
       }
     `
     }
+
+    <div class="inline-legal-footer">
+      <button type="button" data-open-legal="privacy">Datenschutz</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="terms">AGB</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+    </div>
   `;
 
   container.querySelectorAll('[data-prof-tab]').forEach((btn) => btn.addEventListener('click', () => { state.profileTab = btn.dataset.profTab; renderProfile(); }));
@@ -4863,7 +4873,7 @@ function renderAdminView() {
     });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="profile-tabs">
+        <div class="admin-subfilter-pills">
           <button type="button" class="btn-chip${state.admin.reportFilter === 'OPEN' ? ' active' : ''}" data-admin-rep-filter="OPEN">Offen (${stats.open_reports})</button>
           <button type="button" class="btn-chip${state.admin.reportFilter === 'ALL' ? ' active' : ''}" data-admin-rep-filter="ALL">Alle (${stats.total_reports})</button>
         </div>
@@ -5169,6 +5179,16 @@ function renderAdminView() {
     </div>
 
     ${tabBodyHtml}
+
+    <div class="inline-legal-footer">
+      <button type="button" data-open-legal="privacy">Datenschutz</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="terms">AGB</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+    </div>
   `;
 
   // Wire admin view events
