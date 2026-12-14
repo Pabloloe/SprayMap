@@ -11,7 +11,7 @@
     "dev": "netlify dev",
     "db:migrate": "node scripts/migrate-db.mjs",
     "transit:sync": "node scripts/prefetch-transit.js",
-    "check": "node --check server.js && node --check public/app.js && node --check src/server/router.mjs && node --check src/server/moderation.mjs && node --check src/server/db/postgres-store.mjs && node --check src/server/db/local-store.mjs && node --check scripts/migrate-db.mjs && node --check scripts/set-role.mjs"
+    "check": "node --check server.js && node --check public/e2ee.js && node --check public/app.js && node --check src/server/router.mjs && node --check src/server/security.mjs && node --check src/server/moderation.mjs && node --check src/server/db/postgres-store.mjs && node --check src/server/db/local-store.mjs && node --check scripts/migrate-db.mjs && node --check scripts/set-role.mjs"
   },
   "dependencies": {
     "@neon/config": "^1.14.18",

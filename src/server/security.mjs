@@ -198,8 +198,103 @@ export function sanitizePublicUser(u) {
     avatar_initials: u.avatar_initials || makeInitials(u.username),
     role: u.role || 'USER',
     allow_dms: u.allow_dms || 'ALL',
+    public_key: u.public_key || null,
     created_at: typeof u.created_at === 'string' ? u.created_at.slice(0, 10) : new Date(u.created_at).toISOString().slice(0, 10)
   };
+}
+
+export function sanitizeOwnUser(u) {
+  if (!u) return null;
+  return {
+    ...sanitizePublicUser(u),
+    encrypted_private_key: u.encrypted_private_key || null
+  };
+}
+
+export function validatePublicKeyJwkString(raw) {
+  if (raw === null || raw === undefined || raw === '') return { ok: true, value: null };
+  const str = String(raw).trim();
+  if (str.length > 1200) return { ok: false, error: 'Öffentlicher Schlüssel ist zu groß.' };
+  try {
+    const obj = JSON.parse(str);
+    if (!obj || obj.kty !== 'EC' || obj.crv !== 'P-256' || typeof obj.x !== 'string' || typeof obj.y !== 'string') {
+      return { ok: false, error: 'Ungültiges Public-Key-Format (ECDH P-256 erwartet).' };
+    }
+    if ('d' in obj) {
+      return { ok: false, error: 'Privater Schlüssel darf niemals als Public Key übertragen werden.' };
+    }
+    return { ok: true, value: JSON.stringify({ kty: 'EC', crv: 'P-256', x: obj.x, y: obj.y }) };
+  } catch (_) {
+    return { ok: false, error: 'Öffentlicher Schlüssel ist kein gültiges JSON.' };
+  }
+}
+
+export function validateEncryptedVaultString(raw) {
+  if (raw === null || raw === undefined || raw === '') return { ok: true, value: null };
+  const str = String(raw).trim();
+  if (str.length > 4096) return { ok: false, error: 'Schlüssel-Tresor ist zu groß.' };
+  try {
+    const obj = JSON.parse(str);
+    if (!obj || obj.v !== 1 || typeof obj.salt !== 'string' || typeof obj.iv !== 'string' || typeof obj.ct !== 'string') {
+      return { ok: false, error: 'Ungültiges Tresor-Format.' };
+    }
+    return { ok: true, value: str };
+  } catch (_) {
+    return { ok: false, error: 'Schlüssel-Tresor ist kein gültiges JSON.' };
+  }
+}
+
+export function validateWrappedKeyString(raw) {
+  const str = String(raw || '').trim();
+  if (!str || str.length > 2048) return { ok: false, error: 'Ungültige Größe des Schlüssel-Pakets.' };
+  try {
+    const obj = JSON.parse(str);
+    if (
+      !obj ||
+      obj.v !== 1 ||
+      !obj.epk ||
+      obj.epk.kty !== 'EC' ||
+      obj.epk.crv !== 'P-256' ||
+      'd' in obj.epk ||
+      typeof obj.salt !== 'string' ||
+      typeof obj.iv !== 'string' ||
+      typeof obj.ct !== 'string'
+    ) {
+      return { ok: false, error: 'Ungültiges E2EE-Schlüssel-Paket.' };
+    }
+    return { ok: true, value: str };
+  } catch (_) {
+    return { ok: false, error: 'E2EE-Schlüssel-Paket ist kein gültiges JSON.' };
+  }
+}
+
+export function validateKeyEnvelopesMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: true, value: null };
+  const out = {};
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return { ok: true, value: null };
+  if (entries.length > 60) return { ok: false, error: 'Zu viele Schlüssel-Empfänger.' };
+  for (const [uid, val] of entries) {
+    if (!uid) continue;
+    const chk = validateWrappedKeyString(val);
+    if (!chk.ok) return chk;
+    out[String(uid)] = chk.value;
+  }
+  return { ok: true, value: out };
+}
+
+export function validateEncryptedMessageBody(raw) {
+  const str = String(raw || '').trim();
+  if (!str || str.length > 8192) return { ok: false, error: 'Verschlüsselte Nachricht ist leer oder zu groß.' };
+  try {
+    const obj = JSON.parse(str);
+    if (!obj || obj.v !== 1 || typeof obj.iv !== 'string' || typeof obj.ct !== 'string' || !obj.iv || !obj.ct) {
+      return { ok: false, error: 'Ungültiges verschlüsseltes Nachrichtenformat.' };
+    }
+    return { ok: true, value: JSON.stringify({ v: 1, iv: obj.iv, ct: obj.ct }) };
+  } catch (_) {
+    return { ok: false, error: 'Verschlüsselte Nachricht ist kein gültiges JSON.' };
+  }
 }
 
 export function jsonResponse(data, status = 200, extraHeaders = {}) {

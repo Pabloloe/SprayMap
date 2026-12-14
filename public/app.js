@@ -85,7 +85,8 @@ const SVG = {
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
-  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
 };
 
 const state = {
@@ -161,6 +162,15 @@ const state = {
   draftChatRecipientId: null,
   mobileThreadOpen: false,
   dmInfoOpen: false,
+
+  e2ee: {
+    userId: null,
+    privateKey: null,
+    unlocked: false,
+    decryptedMap: new Map(), // msgId -> plaintext
+    failedMap: new Map(), // msgId -> reason
+    fingerprints: new Map() // userId -> 'A4F9 · ...'
+  },
 
   profileUserId: null,
   profileReturnView: null,
@@ -706,14 +716,28 @@ function renderUserListModal() {
       const submitBtn = byId('createGroupSubmitBtn');
       if (submitBtn) submitBtn.disabled = true;
       try {
+        let keyEnvelopes = null;
+        const memberIds = st.selectedIds.slice();
+        const allIds = [state.activeUserId, ...memberIds];
+        let rawGroupKey = null;
+        if (canEncryptForParticipants(allIds)) {
+          rawGroupKey = window.SprayMapE2EE.generateConversationKeyBytes();
+          const participants = getParticipantUsersWithKeys(allIds);
+          keyEnvelopes = await window.SprayMapE2EE.wrapConversationKeyForUsers(rawGroupKey, participants);
+        }
         const res = await api('/api/conversations/group', {
           method: 'POST',
           body: JSON.stringify({
             title,
-            member_ids: st.selectedIds,
-            avatar_color: st.groupColor || AVATAR_SWATCHES[1]
+            member_ids: memberIds,
+            avatar_color: st.groupColor || AVATAR_SWATCHES[1],
+            key_envelopes: keyEnvelopes
           })
         });
+        if (rawGroupKey && res.conversation_id) {
+          const aesKey = await window.SprayMapE2EE.importConversationAesKey(rawGroupKey);
+          window.SprayMapE2EE.cacheConversationAesKey(res.conversation_id, 1, aesKey);
+        }
         byId('userListModal').classList.add('hidden');
         state.draftChatRecipientId = null;
         state.activeConversationId = res.conversation_id;
@@ -721,7 +745,7 @@ function renderUserListModal() {
         state.dmInfoOpen = false;
         applyBootstrap(res.state);
         switchView('messages');
-        toast(`Gruppe „${title}“ erstellt.`);
+        toast(keyEnvelopes ? `🔒 Verschlüsselte Gruppe „${title}“ erstellt.` : `Gruppe „${title}“ erstellt.`);
       } catch (err) {
         toast(err.message, true);
         if (submitBtn) submitBtn.disabled = false;
@@ -804,9 +828,25 @@ function renderUserListModal() {
     );
     byId('confirmAddMembersBtn')?.addEventListener('click', async () => {
       try {
+        let keyEnvelopes = null;
+        const curVer = Number(conv.current_key_version || 0);
+        if (curVer > 0 && state.e2ee.unlocked && state.e2ee.privateKey && conv.my_key_envelopes?.[String(curVer)]) {
+          const newUsers = (st.selectedIds || []).map(getUser).filter((u) => u && u.public_key);
+          if (newUsers.length > 0) {
+            const rawBytes = await window.SprayMapE2EE.unwrapConversationKeyRaw(
+              conv.my_key_envelopes[String(curVer)],
+              state.e2ee.privateKey
+            );
+            keyEnvelopes = await window.SprayMapE2EE.wrapConversationKeyForUsers(rawBytes, newUsers);
+          }
+        }
         const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/members`, {
           method: 'POST',
-          body: JSON.stringify({ user_ids: st.selectedIds })
+          body: JSON.stringify({
+            user_ids: st.selectedIds,
+            key_version: curVer || 0,
+            key_envelopes: keyEnvelopes
+          })
         });
         byId('userListModal').classList.add('hidden');
         applyBootstrap(res.state);
@@ -977,6 +1017,324 @@ function applyBootstrap(data) {
   renderExplore();
   renderMessages();
   renderProfile();
+  syncE2eeSessionAndDecrypt();
+}
+
+// ==================== E2EE SESSION, DECRYPTION & SENDING ====================
+function hasE2eeSupport() {
+  return Boolean(window.SprayMapE2EE && window.SprayMapE2EE.isAvailable());
+}
+
+function resetLocalE2eeMemory() {
+  state.e2ee.userId = null;
+  state.e2ee.privateKey = null;
+  state.e2ee.unlocked = false;
+  state.e2ee.decryptedMap.clear();
+  state.e2ee.failedMap.clear();
+  if (window.SprayMapE2EE) window.SprayMapE2EE.clearConversationKeyCache();
+}
+
+function getParticipantUsersWithKeys(participantIds) {
+  return (participantIds || []).map((uid) => (uid === state.activeUserId ? state.currentUser : getUser(uid))).filter(Boolean);
+}
+
+function canEncryptForParticipants(participantIds) {
+  if (!hasE2eeSupport() || !state.e2ee.unlocked || !state.e2ee.privateKey || !state.currentUser?.public_key) return false;
+  const users = getParticipantUsersWithKeys(participantIds);
+  if (users.length < 2) return false;
+  return users.every((u) => Boolean(u && u.public_key));
+}
+
+function getDecryptedMessageState(msg) {
+  if (!msg) return { text: '', encrypted: false, locked: false, failed: false };
+  if (!msg.is_encrypted) return { text: msg.body || '', encrypted: false, locked: false, failed: false };
+  if (state.e2ee.decryptedMap.has(msg.id)) {
+    return { text: state.e2ee.decryptedMap.get(msg.id), encrypted: true, locked: false, failed: false };
+  }
+  if (!state.e2ee.unlocked) {
+    return { text: '', encrypted: true, locked: true, failed: false };
+  }
+  if (state.e2ee.failedMap.has(msg.id)) {
+    return { text: '', encrypted: true, locked: false, failed: true };
+  }
+  return { text: '', encrypted: true, locked: false, failed: false, pending: true };
+}
+
+let e2eeDecryptRunId = 0;
+async function syncE2eeSessionAndDecrypt() {
+  if (!hasE2eeSupport()) return;
+  const uid = state.activeUserId;
+  if (!uid || !state.currentUser) {
+    resetLocalE2eeMemory();
+    return;
+  }
+
+  const runId = ++e2eeDecryptRunId;
+
+  if (state.e2ee.userId !== uid || !state.e2ee.privateKey) {
+    const cachedKey = await window.SprayMapE2EE.loadPrivateKey(uid);
+    if (runId !== e2eeDecryptRunId) return;
+    if (cachedKey && state.currentUser.public_key) {
+      state.e2ee.userId = uid;
+      state.e2ee.privateKey = cachedKey;
+      state.e2ee.unlocked = true;
+    } else {
+      state.e2ee.userId = uid;
+      state.e2ee.privateKey = null;
+      state.e2ee.unlocked = false;
+    }
+  }
+
+  // Compute fingerprints lazily for current user & active chat partners
+  const fpTargets = [state.currentUser, ...state.users.filter((u) => u.public_key && !state.e2ee.fingerprints.has(u.id))].slice(0, 25);
+  let fpUpdated = false;
+  for (const u of fpTargets) {
+    if (!u || !u.public_key || state.e2ee.fingerprints.has(u.id)) continue;
+    try {
+      const fp = await window.SprayMapE2EE.fingerprintPublicKey(u.public_key);
+      state.e2ee.fingerprints.set(u.id, fp);
+      fpUpdated = true;
+    } catch (_) {}
+  }
+
+  if (!state.e2ee.unlocked || !state.e2ee.privateKey) {
+    if (fpUpdated && (state.activeView === 'messages' || state.activeView === 'profile')) {
+      renderMessages();
+      renderProfile();
+    }
+    return;
+  }
+
+  const convById = new Map(state.conversations.map((c) => [c.id, c]));
+  let anyChanged = fpUpdated;
+
+  for (const m of state.messages) {
+    if (!m.is_encrypted || state.e2ee.decryptedMap.has(m.id)) continue;
+    const conv = convById.get(m.conversation_id);
+    const keyVer = Number(m.key_version || conv?.current_key_version || 1);
+    const wrapped = conv?.my_key_envelopes?.[String(keyVer)];
+    if (!wrapped) {
+      state.e2ee.failedMap.set(m.id, 'no_key');
+      anyChanged = true;
+      continue;
+    }
+    try {
+      const aesKey = await window.SprayMapE2EE.getConversationAesKey(m.conversation_id, keyVer, wrapped, state.e2ee.privateKey);
+      const plain = await window.SprayMapE2EE.decryptMessage(aesKey, m.body, m.conversation_id, keyVer);
+      if (runId !== e2eeDecryptRunId) return;
+      state.e2ee.decryptedMap.set(m.id, plain);
+      state.e2ee.failedMap.delete(m.id);
+      anyChanged = true;
+    } catch (_) {
+      state.e2ee.failedMap.set(m.id, 'decrypt_error');
+      anyChanged = true;
+    }
+  }
+
+  if (anyChanged && runId === e2eeDecryptRunId) {
+    if (state.activeView === 'messages' || byId('dmConversationList')) renderMessages();
+    if (state.activeView === 'profile' && state.profileTab === 'safety') renderProfile();
+  }
+}
+
+async function ensureConversationAesKeyReady(convId, recipientId) {
+  // Returns { conversationId, aesKey, keyVersion } if E2EE is possible, otherwise null
+  if (!hasE2eeSupport() || !state.e2ee.unlocked || !state.e2ee.privateKey || !state.currentUser?.public_key) {
+    return null;
+  }
+
+  // Case 1: Draft 1:1 chat without conversationId yet
+  if (!convId && recipientId) {
+    const recipient = getUser(recipientId);
+    if (!recipient || !recipient.public_key) return null;
+    const rawBytes = window.SprayMapE2EE.generateConversationKeyBytes();
+    const keyEnvelopes = await window.SprayMapE2EE.wrapConversationKeyForUsers(rawBytes, [state.currentUser, recipient]);
+    const ensured = await api('/api/conversations/direct', {
+      method: 'POST',
+      body: JSON.stringify({ recipient_id: recipientId, key_envelopes: keyEnvelopes })
+    });
+    const finalConvId = ensured.conversation_id;
+    const keyVer = Number(ensured.current_key_version || 1);
+    const myWrapped = ensured.my_key_envelopes?.[String(keyVer)];
+    if (ensured.state) {
+      state.conversations = ensured.state.conversations || state.conversations;
+    }
+    if (myWrapped) {
+      const aesKey = await window.SprayMapE2EE.getConversationAesKey(finalConvId, keyVer, myWrapped, state.e2ee.privateKey);
+      return { conversationId: finalConvId, aesKey, keyVersion: keyVer };
+    }
+    return null;
+  }
+
+  // Case 2: Existing conversation (1:1 or Group)
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return null;
+  const curVer = Number(conv.current_key_version || 0);
+  if (curVer > 0 && conv.my_key_envelopes?.[String(curVer)]) {
+    const aesKey = await window.SprayMapE2EE.getConversationAesKey(
+      conv.id,
+      curVer,
+      conv.my_key_envelopes[String(curVer)],
+      state.e2ee.privateKey
+    );
+    return { conversationId: conv.id, aesKey, keyVersion: curVer };
+  }
+
+  // Upgrade unencrypted conversation to E2EE if all participants now have public keys!
+  if (curVer === 0 && canEncryptForParticipants(conv.participant_ids)) {
+    const participants = getParticipantUsersWithKeys(conv.participant_ids);
+    const rawBytes = window.SprayMapE2EE.generateConversationKeyBytes();
+    const keyEnvelopes = await window.SprayMapE2EE.wrapConversationKeyForUsers(rawBytes, participants);
+    const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ key_version: 1, key_envelopes: keyEnvelopes })
+    });
+    if (res.state) state.conversations = res.state.conversations || state.conversations;
+    const aesKey = await window.SprayMapE2EE.importConversationAesKey(rawBytes);
+    window.SprayMapE2EE.cacheConversationAesKey(conv.id, 1, aesKey);
+    return { conversationId: conv.id, aesKey, keyVersion: 1 };
+  }
+
+  return null;
+}
+
+async function sendChatMessage({ conversationId = null, recipientId = null, plaintext = '', sharedArtworkId = null }) {
+  const cleanText = String(plaintext || '').trim();
+  const conv = conversationId ? state.conversations.find((c) => c.id === conversationId) : null;
+
+  // Never downgrade an already encrypted chat if the user hasn't unlocked their key yet!
+  if (conv && Number(conv.current_key_version || 0) > 0 && !state.e2ee.unlocked && cleanText) {
+    openE2eeUnlockModal(state.currentUser?.encrypted_private_key ? 'unlock' : 'setup');
+    throw new Error('Bitte entsperre zuerst deinen Chat-Schlüssel, um verschlüsselt zu schreiben.');
+  }
+
+  let payload = {
+    conversation_id: conversationId || null,
+    recipient_id: conversationId ? null : recipientId || null,
+    body: cleanText,
+    shared_artwork_id: sharedArtworkId || null,
+    is_encrypted: false,
+    key_version: 0
+  };
+
+  if (cleanText) {
+    const keyCtx = await ensureConversationAesKeyReady(conversationId, recipientId);
+    if (keyCtx && keyCtx.aesKey) {
+      const ciphertext = await window.SprayMapE2EE.encryptMessage(keyCtx.aesKey, cleanText, keyCtx.conversationId, keyCtx.keyVersion);
+      payload = {
+        conversation_id: keyCtx.conversationId,
+        recipient_id: null,
+        body: ciphertext,
+        shared_artwork_id: sharedArtworkId || null,
+        is_encrypted: true,
+        key_version: keyCtx.keyVersion
+      };
+    }
+  }
+
+  const res = await api('/api/messages', { method: 'POST', body: JSON.stringify(payload) });
+  if (payload.is_encrypted && res.message?.id) {
+    state.e2ee.decryptedMap.set(res.message.id, cleanText);
+  }
+  return res;
+}
+
+async function rotateGroupKeyAfterRemoval(convId) {
+  if (!hasE2eeSupport() || !state.e2ee.unlocked || !state.e2ee.privateKey) return;
+  const conv = state.conversations.find((c) => c.id === convId && c.is_group);
+  if (!conv || Number(conv.current_key_version || 0) === 0) return;
+  if (!canEncryptForParticipants(conv.participant_ids)) return;
+  try {
+    const nextVer = Number(conv.current_key_version || 0) + 1;
+    const rawBytes = window.SprayMapE2EE.generateConversationKeyBytes();
+    const participants = getParticipantUsersWithKeys(conv.participant_ids);
+    const keyEnvelopes = await window.SprayMapE2EE.wrapConversationKeyForUsers(rawBytes, participants);
+    const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ key_version: nextVer, key_envelopes: keyEnvelopes })
+    });
+    const aesKey = await window.SprayMapE2EE.importConversationAesKey(rawBytes);
+    window.SprayMapE2EE.cacheConversationAesKey(conv.id, nextVer, aesKey);
+    applyBootstrap(res.state);
+  } catch (_) {}
+}
+
+function openE2eeUnlockModal(mode = 'unlock') {
+  if (!requireSignedIn() || !hasE2eeSupport()) return;
+  const isSetup = mode === 'setup' || !state.currentUser?.encrypted_private_key;
+  byId('confirmTitle').textContent = isSetup ? 'Ende-zu-Ende-Verschlüsselung aktivieren' : 'Chat-Schlüssel entsperren';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:12px">
+      ${
+        isSetup
+          ? 'Erstelle jetzt dein persönliches Schlüsselpaar (ECDH P-256 + AES-256-GCM). Dein privater Schlüssel wird ausschließlich lokal in deinem Browser mit deinem Passwort verschlüsselt – der Server kann deine Nachrichten niemals lesen.'
+          : 'Gib einmalig dein Account-Passwort ein, um deinen verschlüsselten Schlüssel-Tresor auf diesem Gerät lokal zu entsperren und deine Chats zu lesen.'
+      }
+    </p>
+    <form id="e2eeVaultForm" style="display:flex;flex-direction:column;gap:12px">
+      <div class="form-field">
+        <label class="mini-label">Dein Account-Passwort *</label>
+        <input type="password" id="e2eeVaultPassword" class="input-dark" autocomplete="current-password" placeholder="Passwort eingeben…" required />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn btn-primary" id="e2eeVaultSubmitBtn">${isSetup ? '🔒 E2EE jetzt aktivieren' : '🔓 Entsperren'}</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('e2eeVaultForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pw = byId('e2eeVaultPassword').value;
+    const btn = byId('e2eeVaultSubmitBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = isSetup ? 'Schlüssel wird erzeugt…' : 'Wird entsperrt…';
+    }
+    try {
+      if (isSetup) {
+        const bundle = await window.SprayMapE2EE.createVaultBundle(pw);
+        const res = await api('/api/users/me/keys', {
+          method: 'POST',
+          body: JSON.stringify({
+            password: pw,
+            public_key: bundle.publicKeyJson,
+            encrypted_private_key: bundle.encryptedPrivateKey
+          })
+        });
+        await window.SprayMapE2EE.storePrivateKey(state.activeUserId, bundle.nonExtractablePrivateKey);
+        state.e2ee.userId = state.activeUserId;
+        state.e2ee.privateKey = bundle.nonExtractablePrivateKey;
+        state.e2ee.unlocked = true;
+        byId('confirmModal').classList.add('hidden');
+        applyBootstrap(res.state);
+        toast('🔒 Ende-zu-Ende-Verschlüsselung aktiviert!');
+      } else {
+        const { nonExtractablePrivateKey } = await window.SprayMapE2EE.decryptPrivateKeyVault(
+          state.currentUser.encrypted_private_key,
+          pw
+        );
+        await window.SprayMapE2EE.storePrivateKey(state.activeUserId, nonExtractablePrivateKey);
+        state.e2ee.userId = state.activeUserId;
+        state.e2ee.privateKey = nonExtractablePrivateKey;
+        state.e2ee.unlocked = true;
+        state.e2ee.failedMap.clear();
+        byId('confirmModal').classList.add('hidden');
+        await syncE2eeSessionAndDecrypt();
+        renderMessages();
+        toast('🔓 Chat-Schlüssel auf diesem Gerät entsperrt.');
+      }
+    } catch (err) {
+      toast(err.message, true);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = isSetup ? '🔒 E2EE jetzt aktivieren' : '🔓 Entsperren';
+      }
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+  setTimeout(() => byId('e2eeVaultPassword')?.focus(), 40);
 }
 
 function isModeratorUser() {
@@ -2919,7 +3277,13 @@ function confirmDeleteConversation(convId, label, { isGroup = false, mode = 'aut
 function confirmDeleteMessage(msg) {
   if (!requireSignedIn() || !msg) return;
   byId('confirmTitle').textContent = 'Nachricht löschen?';
-  const preview = msg.body ? `„${esc(msg.body.slice(0, 120))}${msg.body.length > 120 ? '…' : ''}“` : 'Geteilter Beitrag';
+  const dec = getDecryptedMessageState(msg);
+  const shown = msg.is_encrypted
+    ? dec.text
+      ? dec.text
+      : 'Verschlüsselte Nachricht'
+    : msg.body || '';
+  const preview = shown ? `„${esc(shown.slice(0, 120))}${shown.length > 120 ? '…' : ''}“` : 'Geteilter Beitrag';
   const body = byId('confirmBody');
   body.innerHTML = `
     <p class="muted" style="margin-bottom:16px">Diese Nachricht wird endgültig für alle Chat-Teilnehmer gelöscht:<br/><strong>${preview}</strong></p>
@@ -3321,44 +3685,77 @@ function renderMessages() {
   byId('dmLayout').classList.toggle('mobile-thread-open', Boolean(state.mobileThreadOpen && (state.activeConversationId || state.draftChatRecipientId)));
 
   const listEl = byId('dmConversationList');
+  let e2eeBannerHtml = '';
+  if (hasE2eeSupport() && state.currentUser) {
+    if (!state.currentUser.public_key) {
+      e2eeBannerHtml = `
+        <div class="e2ee-banner">
+          <div class="e2ee-banner-text"><strong>${SVG.lock} E2EE aktivieren</strong><span>Schütze deine Chats Ende-zu-Ende mit deinem Passwort.</span></div>
+          <button type="button" class="btn btn-sm btn-primary" id="dmE2eeSetupBtn">Aktivieren</button>
+        </div>
+      `;
+    } else if (!state.e2ee.unlocked && state.currentUser.encrypted_private_key) {
+      e2eeBannerHtml = `
+        <div class="e2ee-banner">
+          <div class="e2ee-banner-text"><strong>${SVG.lock} Chats gesperrt</strong><span>Entsperre deinen Schlüssel lokal auf diesem Gerät.</span></div>
+          <button type="button" class="btn btn-sm btn-primary" id="dmE2eeUnlockBtn">Entsperren</button>
+        </div>
+      `;
+    }
+  }
+
   if (convs.length === 0) {
-    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats oder Gruppen. Starte oben einen neuen Chat oder erstelle eine Gruppe mit Freunden.</div>`;
+    listEl.innerHTML = `${e2eeBannerHtml}<div class="muted" style="padding:18px">Noch keine Chats oder Gruppen. Starte oben einen neuen Chat oder erstelle eine Gruppe mit Freunden.</div>`;
   } else {
-    listEl.innerHTML = convs
-      .map(({ conv, isGroup, lastMsg, otherUser, unread, blocked, chatMuted }) => {
-        let preview = '';
-        if (blocked) {
-          preview = 'Blockiert';
-        } else if (lastMsg) {
-          const senderObj = isGroup ? getUser(lastMsg.sender_id) : null;
-          const prefix = isGroup ? (lastMsg.sender_id === state.activeUserId ? 'Du: ' : senderObj ? `@${senderObj.username}: ` : '') : '';
-          preview = lastMsg.shared_artwork_id
-            ? `${prefix}Beitrag geteilt${lastMsg.body ? ' · ' + lastMsg.body : ''}`
-            : `${prefix}${lastMsg.body}`;
-        } else {
-          preview = isGroup ? `${conv.participant_ids.length} Mitglieder · Neue Gruppe` : 'Neuer Chat';
-        }
+    listEl.innerHTML =
+      e2eeBannerHtml +
+      convs
+        .map(({ conv, isGroup, lastMsg, otherUser, unread, blocked, chatMuted }) => {
+          let preview = '';
+          if (blocked) {
+            preview = 'Blockiert';
+          } else if (lastMsg) {
+            const senderObj = isGroup ? getUser(lastMsg.sender_id) : null;
+            const prefix = isGroup ? (lastMsg.sender_id === state.activeUserId ? 'Du: ' : senderObj ? `@${senderObj.username}: ` : '') : '';
+            const dec = getDecryptedMessageState(lastMsg);
+            const msgText = dec.locked
+              ? '🔒 Verschlüsselte Nachricht'
+              : dec.failed
+                ? '🔒 Nicht entschlüsselbar'
+                : dec.pending
+                  ? '🔒 Wird entschlüsselt…'
+                  : dec.text;
+            preview = lastMsg.shared_artwork_id
+              ? `${prefix}Beitrag geteilt${msgText ? ' · ' + msgText : ''}`
+              : `${prefix}${msgText}`;
+          } else {
+            preview = isGroup ? `${conv.participant_ids.length} Mitglieder · Neue Gruppe` : 'Neuer Chat';
+          }
 
-        const displayName = isGroup
-          ? `${conv.title || 'Gruppe'}${chatMuted ? ' · Stumm' : ''}`
-          : `@${otherUser ? otherUser.username : 'chat'}${chatMuted ? ' · Stumm' : ''}`;
+          const displayName = isGroup
+            ? `${conv.title || 'Gruppe'}${chatMuted ? ' · Stumm' : ''}`
+            : `@${otherUser ? otherUser.username : 'chat'}${chatMuted ? ' · Stumm' : ''}`;
+          const isE2eeConv = Number(conv.current_key_version || 0) > 0;
 
-        return `
-          <button class="dm-conv-item${state.activeConversationId === conv.id && !state.draftChatRecipientId ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
-            ${isGroup ? groupAvatarHtml(conv) : avatarHtml(otherUser)}
-            <div class="dm-conv-info">
-              <div class="dm-conv-top">
-                <span class="dm-conv-name">${isGroup ? `<span class="group-tag-pill">Gruppe</span> ` : ''}${esc(displayName)}</span>
-                ${unread > 0 ? `<span class="nav-badge">${unread}</span>` : `<span class="subtle-meta">${lastMsg ? formatTimeShort(lastMsg.created_at) : ''}</span>`}
+          return `
+            <button class="dm-conv-item${state.activeConversationId === conv.id && !state.draftChatRecipientId ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
+              ${isGroup ? groupAvatarHtml(conv) : avatarHtml(otherUser)}
+              <div class="dm-conv-info">
+                <div class="dm-conv-top">
+                  <span class="dm-conv-name">${isGroup ? `<span class="group-tag-pill">Gruppe</span> ` : ''}${isE2eeConv ? `<span class="e2ee-lock-inline" title="Ende-zu-Ende-verschlüsselt">${SVG.lock}</span> ` : ''}${esc(displayName)}</span>
+                  ${unread > 0 ? `<span class="nav-badge">${unread}</span>` : `<span class="subtle-meta">${lastMsg ? formatTimeShort(lastMsg.created_at) : ''}</span>`}
+                </div>
+                <div class="dm-conv-preview">${esc(preview)}</div>
               </div>
-              <div class="dm-conv-preview">${esc(preview)}</div>
-            </div>
-          </button>
-        `;
-      })
-      .join('');
+            </button>
+          `;
+        })
+        .join('');
     listEl.querySelectorAll('[data-open-conv]').forEach((btn) => btn.addEventListener('click', () => selectConversation(btn.dataset.openConv)));
   }
+
+  byId('dmE2eeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
+  byId('dmE2eeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
 
   renderActiveThread(convs);
 }
@@ -3409,6 +3806,19 @@ function renderActiveThread(convs) {
   const otherFollowers = otherUser ? getFollowerCount(otherUser.id) : 0;
   const myGroupAdmin = isGroup && (isGroupAdmin(conv) || isModeratorUser());
   const groupMembers = isGroup ? (conv.participant_ids || []).map(getUser).filter(Boolean) : [];
+  const participantIdsForE2ee = isGroup
+    ? conv.participant_ids || []
+    : otherUser
+      ? [state.activeUserId, otherUser.id]
+      : [];
+  const convKeyVer = Number(conv?.current_key_version || 0);
+  const e2eeActiveNow = (convKeyVer > 0 && state.e2ee.unlocked) || canEncryptForParticipants(participantIdsForE2ee);
+  const e2eeLockedForMe = (convKeyVer > 0 || msgs.some((m) => m.is_encrypted)) && !state.e2ee.unlocked;
+  const e2eeStatusPill = e2eeActiveNow
+    ? `<span class="e2ee-pill" title="Nachrichten werden lokal im Browser Ende-zu-Ende verschlüsselt (ECDH P-256 + AES-256-GCM)">${SVG.lock}<span>E2EE</span></span>`
+    : e2eeLockedForMe
+      ? `<button type="button" class="e2ee-pill warn" id="threadHeaderUnlockBtn" title="Schlüssel entsperren">${SVG.lock}<span>Entsperren</span></button>`
+      : '';
 
   const headerIdentityHtml = isGroup
     ? `
@@ -3418,6 +3828,7 @@ function renderActiveThread(convs) {
           <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
             <span>${esc(conv.title || 'Gruppe')}</span>
             <span class="group-tag-pill">Gruppe</span>
+            ${e2eeStatusPill}
           </div>
           <div class="subtle-meta">${groupMembers.length} Mitglieder${chatMuted ? ' · Stummgeschaltet' : ' · Gruppen-Infos'}</div>
         </div>
@@ -3430,6 +3841,7 @@ function renderActiveThread(convs) {
           <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
             <span>@${esc(otherUser.username)}</span>
             ${isMutualFriend(otherUser.id) ? `<span class="friend-pill">Freund</span>` : isFollowedByUser(otherUser.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
+            ${e2eeStatusPill}
           </div>
           <div class="subtle-meta">${
             blocked
@@ -3441,6 +3853,17 @@ function renderActiveThread(convs) {
         </div>
       </button>
     `;
+
+  const e2eeNoticeBannerHtml = e2eeActiveNow
+    ? `<div class="e2ee-thread-notice">${SVG.lock}<span>Ende-zu-Ende-verschlüsselt (ECDH P-256 + AES-256-GCM). Nur Teilnehmer dieses Chats können Nachrichten lesen.</span></div>`
+    : e2eeLockedForMe
+      ? `<div class="e2ee-thread-notice warn"><span>${SVG.lock} Verschlüsselte Nachrichten vorhanden — entsperre deinen Schlüssel lokal mit deinem Passwort.</span> <button type="button" class="btn btn-sm btn-primary" id="threadNoticeUnlockBtn">Entsperren</button></div>`
+      : !state.currentUser?.public_key
+        ? `<div class="e2ee-thread-notice warn"><span>Aktiviere E2EE, um künftige Nachrichten Ende-zu-Ende zu verschlüsseln.</span> <button type="button" class="btn btn-sm btn-primary" id="threadNoticeSetupBtn">E2EE aktivieren</button></div>`
+        : `<div class="e2ee-thread-notice muted"><span>Hinweis: Mindestens ein Teilnehmer hat E2EE noch nicht aktiviert – neue Nachrichten werden erst verschlüsselt, sobald alle E2EE aktiviert haben.</span></div>`;
+
+  const otherFp = otherUser ? state.e2ee.fingerprints.get(otherUser.id) : null;
+  const myFp = state.currentUser ? state.e2ee.fingerprints.get(state.currentUser.id) : null;
 
   panel.innerHTML = `
     <div class="dm-thread-header">
@@ -3463,6 +3886,7 @@ function renderActiveThread(convs) {
     <div class="dm-thread-body-split">
       <div class="dm-thread-main">
         <div class="dm-messages" id="dmMessagesScroll">
+          ${e2eeNoticeBannerHtml}
           ${
             msgs.length === 0
               ? `<div class="dm-empty" style="padding:36px 16px">${
@@ -3475,10 +3899,27 @@ function renderActiveThread(convs) {
                     const mine = m.sender_id === state.activeUserId;
                     const senderUser = getUser(m.sender_id);
                     const canDeleteMsg = mine || myGroupAdmin || isModeratorUser();
+                    const dec = getDecryptedMessageState(m);
                     const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
                     const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
                     const sharedLine = sharedAw && sharedAw.transit_line_id ? getTransitLine(sharedAw.transit_line_id) : null;
                     const locText = sharedLine ? `${sharedLine.city ? sharedLine.city + ' · ' : ''}${sharedLine.code}` : sharedSpot ? sharedSpot.address_label.split(',')[0] : '';
+
+                    let bodyHtml = '';
+                    if (m.is_encrypted) {
+                      if (dec.locked) {
+                        bodyHtml = `<div class="msg-encrypted-placeholder">${SVG.lock} Verschlüsselte Nachricht — bitte Schlüssel entsperren</div>`;
+                      } else if (dec.pending) {
+                        bodyHtml = `<div class="msg-encrypted-placeholder">${SVG.lock} Wird lokal entschlüsselt…</div>`;
+                      } else if (dec.failed) {
+                        bodyHtml = `<div class="msg-encrypted-placeholder">${SVG.lock} Konnte mit dem aktuellen Schlüssel nicht entschlüsselt werden (z. B. vor Beitritt gesendet).</div>`;
+                      } else if (dec.text) {
+                        bodyHtml = `<div>${linkifyUserMentionsHtml(dec.text)}</div>`;
+                      }
+                    } else if (m.body) {
+                      bodyHtml = `<div>${linkifyUserMentionsHtml(m.body)}</div>`;
+                    }
+
                     return `
                       <div class="msg-bubble${mine ? ' mine' : ''}">
                         ${
@@ -3486,7 +3927,7 @@ function renderActiveThread(convs) {
                             ? `<button type="button" class="msg-sender-link" data-open-profile="${esc(m.sender_id)}">@${esc(senderUser ? senderUser.username : 'nutzer')}</button>`
                             : ''
                         }
-                        ${m.body ? `<div>${linkifyUserMentionsHtml(m.body)}</div>` : ''}
+                        ${bodyHtml}
                         ${
                           sharedAw
                             ? `
@@ -3501,9 +3942,17 @@ function renderActiveThread(convs) {
                             : ''
                         }
                         <div class="msg-meta">
-                          <span>${formatTimeShort(m.created_at)}</span>
+                          <span style="display:inline-flex;align-items:center;gap:4px">
+                            ${m.is_encrypted ? `<span class="e2ee-lock-inline" title="Ende-zu-Ende-verschlüsselt">${SVG.lock}</span>` : ''}
+                            ${formatTimeShort(m.created_at)}
+                          </span>
                           <div class="msg-meta-right">
                             ${mine && !isGroup ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
+                            ${
+                              !mine
+                                ? `<button type="button" class="msg-delete-btn" data-report-msg="${esc(m.id)}" title="Nachricht melden (Art. 16 DSA)" aria-label="Nachricht melden">${SVG.flag}</button>`
+                                : ''
+                            }
                             ${
                               canDeleteMsg
                                 ? `<button type="button" class="msg-delete-btn" data-delete-msg="${esc(m.id)}" title="Nachricht löschen" aria-label="Nachricht löschen">${SVG.trash}</button>`
@@ -3526,7 +3975,13 @@ function renderActiveThread(convs) {
               : `
           <form class="dm-composer" id="dmComposerForm">
             <input type="text" id="dmMessageInput" class="input-dark" placeholder="${
-              isGroup ? `Nachricht an ${esc(conv.title || 'die Gruppe')} schreiben…` : `Nachricht an @${esc(otherUser.username)} schreiben…`
+              e2eeActiveNow
+                ? isGroup
+                  ? `🔒 Verschlüsselt an ${esc(conv.title || 'die Gruppe')} schreiben…`
+                  : `🔒 Verschlüsselt an @${esc(otherUser.username)} schreiben…`
+                : isGroup
+                  ? `Nachricht an ${esc(conv.title || 'die Gruppe')} schreiben…`
+                  : `Nachricht an @${esc(otherUser.username)} schreiben…`
             }" autocomplete="off" />
             <button type="submit" class="btn btn-primary">Senden</button>
           </form>
@@ -3542,6 +3997,18 @@ function renderActiveThread(convs) {
           <div style="display:flex;align-items:center;justify-content:space-between">
             <h3 style="font-size:15px">Gruppen-Infos</h3>
             <button class="icon-close" id="closeDmInfoBtn" aria-label="Schließen">✕</button>
+          </div>
+
+          <div class="dm-info-section">
+            <div class="facet-label">Verschlüsselung</div>
+            <div class="e2ee-fingerprint-box">
+              <strong>${e2eeActiveNow ? '🔒 Ende-zu-Ende-verschlüsselt' : '○ Noch nicht verschlüsselt'}</strong>
+              <span class="subtle-meta">${
+                e2eeActiveNow
+                  ? `Schlüssel-Version v${Math.max(1, convKeyVer)} · Bei Mitglieder-Entfernung rotiert der Schlüssel automatisch.`
+                  : 'Aktiviert sich automatisch, sobald alle Gruppenmitglieder E2EE eingerichtet haben.'
+              }</span>
+            </div>
           </div>
 
           ${
@@ -3582,6 +4049,7 @@ function renderActiveThread(convs) {
                         <div style="min-width:0">
                           <div class="user-list-name">
                             <span>@${esc(u.username)}</span>
+                            ${u.public_key ? `<span class="e2ee-lock-inline" title="E2EE aktiv">${SVG.lock}</span>` : ''}
                             ${memberIsAdmin ? `<span class="role-badge ADMIN">Admin</span>` : ''}
                             ${isMe ? `<span class="subtle-meta">(Du)</span>` : ''}
                           </div>
@@ -3628,6 +4096,15 @@ function renderActiveThread(convs) {
           </div>
 
           <div class="dm-info-section">
+            <div class="facet-label">Verschlüsselung & Schlüssel</div>
+            <div class="e2ee-fingerprint-box">
+              <strong>${e2eeActiveNow ? '🔒 Ende-zu-Ende-verschlüsselt' : '○ Noch nicht verschlüsselt'}</strong>
+              ${otherFp ? `<div class="subtle-meta">@${esc(otherUser.username)}: <code>${esc(otherFp)}</code></div>` : `<div class="subtle-meta">@${esc(otherUser.username)} hat E2EE noch nicht aktiviert.</div>`}
+              ${myFp ? `<div class="subtle-meta">Dein Schlüssel: <code>${esc(myFp)}</code></div>` : ''}
+            </div>
+          </div>
+
+          <div class="dm-info-section">
             <div class="dm-setting-row">
               <span>${chatMuted ? 'Chat stummgeschaltet' : 'Benachrichtigungen'}</span>
               <button class="btn btn-sm btn-ghost" id="dmToggleChatMuteBtn">${chatMuted ? 'Aktivieren' : 'Stummschalten'}</button>
@@ -3665,6 +4142,10 @@ function renderActiveThread(convs) {
   const scrollBox = byId('dmMessagesScroll');
   if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
 
+  byId('threadHeaderUnlockBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openE2eeUnlockModal('unlock'); });
+  byId('threadNoticeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
+  byId('threadNoticeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
+
   byId('dmMobileBackBtn')?.addEventListener('click', () => {
     state.mobileThreadOpen = false;
     state.dmInfoOpen = false;
@@ -3680,6 +4161,20 @@ function renderActiveThread(convs) {
       e.stopPropagation();
       const targetMsg = msgs.find((x) => x.id === btn.dataset.deleteMsg);
       if (targetMsg) confirmDeleteMessage(targetMsg);
+    })
+  );
+  panel.querySelectorAll('[data-report-msg]').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const targetMsg = msgs.find((x) => x.id === btn.dataset.reportMsg);
+      if (!targetMsg) return;
+      const dec = getDecryptedMessageState(targetMsg);
+      openReportModal({
+        type: 'USER',
+        userId: targetMsg.sender_id,
+        messageQuote: dec.text || '',
+        wasEncrypted: Boolean(targetMsg.is_encrypted)
+      });
     })
   );
 
@@ -3708,7 +4203,8 @@ function renderActiveThread(convs) {
               method: 'DELETE'
             });
             applyBootstrap(res.state);
-            toast('Mitglied aus Gruppe entfernt.');
+            await rotateGroupKeyAfterRemoval(conv.id);
+            toast('Mitglied entfernt & Gruppenschlüssel aktualisiert.');
           } catch (err) { toast(err.message, true); }
         })
       );
@@ -3733,14 +4229,18 @@ function renderActiveThread(convs) {
     if (!body) return;
     input.value = '';
     try {
-      const payload = isDraft
-        ? { recipient_id: otherUser.id, body }
-        : { conversation_id: conv.id, body };
-      const res = await api('/api/messages', { method: 'POST', body: JSON.stringify(payload) });
+      const res = await sendChatMessage({
+        conversationId: isDraft ? null : conv.id,
+        recipientId: isDraft ? otherUser.id : null,
+        plaintext: body
+      });
       state.draftChatRecipientId = null;
       state.activeConversationId = res.conversation_id;
       applyBootstrap(res.state);
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      input.value = body;
+      toast(err.message, true);
+    }
   });
 }
 
@@ -3806,10 +4306,11 @@ function openForeignProfileOptionsModal(user) {
     if (!requireSignedIn('Melde dich an, um Profile im Chat zu teilen.')) return;
     const recipient = state.users.find((u) => u.id !== state.activeUserId && u.id !== user.id && !isUserBlocked(u.id));
     if (!recipient) return toast('Kein Chat-Empfänger verfügbar.', true);
-    api('/api/messages', {
-      method: 'POST',
-      body: JSON.stringify({ recipient_id: recipient.id, body: `Profil-Empfehlung: @${user.username}` })
+    sendChatMessage({
+      recipientId: recipient.id,
+      plaintext: `Profil-Empfehlung: @${user.username}`
     }).then((res) => {
+      state.draftChatRecipientId = null;
       state.activeConversationId = res.conversation_id;
       state.mobileThreadOpen = true;
       applyBootstrap(res.state);
@@ -4058,16 +4559,35 @@ function renderProfile() {
     const cur = byId('curPasswordInput').value;
     const next = byId('newPasswordInput').value;
     try {
+      const patchBody = { current_password: cur, new_password: next };
+      let rewrappedKey = null;
+      if (hasE2eeSupport() && state.currentUser?.encrypted_private_key) {
+        try {
+          const rw = await window.SprayMapE2EE.rewrapPrivateKeyVault(state.currentUser.encrypted_private_key, cur, next);
+          patchBody.encrypted_private_key = rw.encryptedPrivateKey;
+          rewrappedKey = rw.nonExtractablePrivateKey;
+        } catch (vaultErr) {
+          throw new Error(vaultErr.message || 'Aktuelles Passwort für Schlüssel-Tresor stimmt nicht.');
+        }
+      }
       const res = await api('/api/users/me', {
         method: 'PATCH',
-        body: JSON.stringify({ current_password: cur, new_password: next })
+        body: JSON.stringify(patchBody)
       });
+      if (rewrappedKey && state.activeUserId) {
+        await window.SprayMapE2EE.storePrivateKey(state.activeUserId, rewrappedKey);
+        state.e2ee.privateKey = rewrappedKey;
+        state.e2ee.unlocked = true;
+      }
       byId('curPasswordInput').value = '';
       byId('newPasswordInput').value = '';
       applyBootstrap(res.state);
-      toast('Passwort aktualisiert.');
+      toast('Passwort & E2EE-Tresor aktualisiert.');
     } catch (err) { toast(err.message, true); }
   });
+
+  byId('settingsE2eeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
+  byId('settingsE2eeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
 
   byId('settingsLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
   byId('settingsExportDataBtn')?.addEventListener('click', async () => {
@@ -4162,6 +4682,32 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
       </div>
 
       <div class="safety-card">
+        <h3>Ende-zu-Ende-Verschlüsselung (Chats)</h3>
+        ${
+          state.currentUser?.public_key
+            ? `
+              <p class="muted" style="font-size:12px">
+                Status: <strong style="color:var(--green)">${state.e2ee.unlocked ? '🔒 Aktiv & auf diesem Gerät entsperrt' : '🔒 Aktiviert (auf diesem Gerät gesperrt)'}</strong>
+              </p>
+              ${
+                state.e2ee.fingerprints.get(state.activeUserId)
+                  ? `<div class="e2ee-fingerprint-box"><span class="subtle-meta">Dein Schlüssel-Fingerabdruck (ECDH P-256)</span><code>${esc(state.e2ee.fingerprints.get(state.activeUserId))}</code></div>`
+                  : ''
+              }
+              ${
+                !state.e2ee.unlocked
+                  ? `<div><button type="button" class="btn btn-sm btn-primary" id="settingsE2eeUnlockBtn">Schlüssel entsperren</button></div>`
+                  : ''
+              }
+            `
+            : `
+              <p class="muted" style="font-size:12px">Aktiviere E2EE, damit deine 1:1- und Gruppen-Nachrichten direkt im Browser verschlüsselt werden und für Server & Datenbank unlesbar bleiben.</p>
+              <div><button type="button" class="btn btn-sm btn-primary" id="settingsE2eeSetupBtn">🔒 E2EE jetzt aktivieren</button></div>
+            `
+        }
+      </div>
+
+      <div class="safety-card">
         <h3>Passwort ändern</h3>
         <p class="muted" style="font-size:12px">Hinweis: Da dein Konto mit keiner E-Mail-Adresse verknüpft ist, kann ein vergessenes Passwort nicht wiederhergestellt werden. Merke dir dein neues Passwort gut.</p>
         <form id="changePasswordForm" style="display:flex;flex-direction:column;gap:10px">
@@ -4236,6 +4782,7 @@ function confirmDeleteAccount() {
   byId('confirmDeleteAccountForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      const prevUid = state.activeUserId;
       const res = await api('/api/users/me', {
         method: 'DELETE',
         body: JSON.stringify({
@@ -4243,6 +4790,8 @@ function confirmDeleteAccount() {
           delete_uploads: byId('deleteAccountUploadsCheck').checked
         })
       });
+      if (window.SprayMapE2EE) await window.SprayMapE2EE.clearPrivateKey(prevUid);
+      resetLocalE2eeMemory();
       byId('confirmModal').classList.add('hidden');
       state.profileUserId = null;
       state.activeConversationId = null;
@@ -4716,16 +5265,11 @@ function openShareModal(artworkId) {
     e.preventDefault();
     try {
       const targetVal = byId('shareRecipientSelect').value;
-      const payload = {
-        body: byId('shareMessageInput').value.trim(),
-        shared_artwork_id: aw.id
-      };
-      if (targetVal.startsWith('conv:')) payload.conversation_id = targetVal.slice(5);
-      else payload.recipient_id = targetVal.startsWith('user:') ? targetVal.slice(5) : targetVal;
-
-      const res = await api('/api/messages', {
-        method: 'POST',
-        body: JSON.stringify(payload)
+      const res = await sendChatMessage({
+        conversationId: targetVal.startsWith('conv:') ? targetVal.slice(5) : null,
+        recipientId: targetVal.startsWith('conv:') ? null : targetVal.startsWith('user:') ? targetVal.slice(5) : targetVal,
+        plaintext: byId('shareMessageInput').value.trim(),
+        sharedArtworkId: aw.id
       });
       byId('shareModal').classList.add('hidden');
       state.draftChatRecipientId = null;
@@ -4797,6 +5341,14 @@ function openReportModal(target = null) {
           <label class="mini-label">Begründung / Hinweise für die Moderation</label>
           <textarea id="reportDetails" class="input-dark" rows="3" placeholder="Beschreibe kurz den Verstoß (z. B. Person links im Bild erkennbar, Hassrede, Urheberrecht)…"></textarea>
         </div>
+        ${
+          target.messageQuote
+            ? `<label class="inline-check legal-check">
+                 <input type="checkbox" id="reportIncludeMsgQuoteCheck" checked />
+                 <span>Entschlüsselte Chat-Nachricht als Beweis an die Moderation übermitteln: <em>„${esc(target.messageQuote.slice(0, 140))}${target.messageQuote.length > 140 ? '…' : ''}“</em></span>
+               </label>`
+            : ''
+        }
         <div>
           <label class="mini-label">Freiwilliger Kontakt für Rückmeldung (optional, z. B. E-Mail)</label>
           <input type="text" id="reportContact" class="input-dark" maxlength="160" placeholder="Optional — wird nur zur Bearbeitung dieser Meldung genutzt" />
@@ -4823,6 +5375,11 @@ function openReportModal(target = null) {
     byId('submitReportForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
+        let detailsText = byId('reportDetails').value.trim();
+        if (target.messageQuote && byId('reportIncludeMsgQuoteCheck')?.checked) {
+          const prefix = target.wasEncrypted ? '[Gemeldete E2EE-Nachricht]: ' : '[Gemeldete Chat-Nachricht]: ';
+          detailsText = `${prefix}„${target.messageQuote.slice(0, 500)}“${detailsText ? `\n\nHinweis: ${detailsText}` : ''}`;
+        }
         const res = await api('/api/reports', {
           method: 'POST',
           body: JSON.stringify({
@@ -4832,7 +5389,7 @@ function openReportModal(target = null) {
             reported_user_id: target.userId || null,
             target_url: window.location.href,
             reason: byId('reportReason').value,
-            details: byId('reportDetails').value.trim(),
+            details: detailsText,
             reporter_contact: byId('reportContact').value.trim(),
             good_faith_confirmed: byId('reportGoodFaithCheck').checked
           })
@@ -5036,7 +5593,10 @@ function openAuthModal(tab = 'login', hintText = '') {
 
 async function logoutCurrentUser() {
   try {
+    const prevUid = state.activeUserId;
     const res = await api('/api/auth/logout', { method: 'POST' });
+    if (window.SprayMapE2EE) await window.SprayMapE2EE.clearPrivateKey(prevUid);
+    resetLocalE2eeMemory();
     state.profileUserId = null;
     state.activeConversationId = null;
     state.mobileThreadOpen = false;
@@ -5071,7 +5631,8 @@ function renderLegalTab(tab) {
       <h4>3. Verarbeitete Daten, Empfänger & Rechtsgrundlagen</h4>
       <ul>
         <li><strong>Hosting & Auslieferung (Netlify, Inc., USA):</strong> Beim Abruf der Website verarbeitet der Hostinganbieter technisch bedingt Server-Zugriffsdaten (u. a. IP-Adresse, Zeitpunkt, aufgerufene URL, Browser-Kennung) zur sicheren Auslieferung und Abwehr von Missbrauch (Art. 6 Abs. 1 lit. f DSGVO; Drittlandtransfer abgesichert über EU-US Data Privacy Framework / Standardvertragsklauseln).</li>
-        <li><strong>Datenbank (Neon Inc., Serverstandort EU — Frankfurt / <code>eu-central-1</code>):</strong> Speichert pseudonyme Kontodaten, Einwilligungszeitstempel (AGB-Version & Mindestalter), Beiträge, Kommentare, Bewertungen, gespeicherte Listen, Direktnachrichten und Meldungen (Art. 6 Abs. 1 lit. b & f DSGVO).</li>
+        <li><strong>Datenbank (Neon Inc., Serverstandort EU — Frankfurt / <code>eu-central-1</code>):</strong> Speichert pseudonyme Kontodaten, Einwilligungszeitstempel (AGB-Version & Mindestalter), Beiträge, Kommentare, Bewertungen, gespeicherte Listen, verschlüsselte Chat-Nachrichten sowie Meldungen (Art. 6 Abs. 1 lit. b & f DSGVO).</li>
+        <li><strong>Ende-zu-Ende-Verschlüsselung für Chats & Gruppen (Web Crypto API):</strong> Direktnachrichten und Gruppen-Chats werden lokal im Browser über <code>ECDH P-256</code>, <code>HKDF-SHA-256</code> und <code>AES-256-GCM</code> Ende-zu-Ende verschlüsselt. Der Server speichert nur den unlesbaren Chiffretext, öffentliche Schlüssel sowie einen lokal mit deinem Passwort (<code>PBKDF2-SHA-256</code>) verschlüsselten Schlüssel-Tresor. Dein entsperrter privater Schlüssel wird lokal als nicht-exportierbarer <code>CryptoKey</code> in <code>IndexedDB</code> zwischengespeichert und beim Abmelden gelöscht. Bei Löschung eines Chats oder einer Nachricht werden die Daten dauerhaft aus der Datenbank entfernt.</li>
         <li><strong>Bildspeicherung & doppelte EXIF-/GPS-Entfernung (Netlify Blobs, Region EU <code>eu-central-1</code>):</strong> Hochgeladene Fotos werden sowohl vorab im Browser als auch zusätzlich serverseitig auf Byte-Ebene vollständig von EXIF-, Kamera- und GPS-Metadaten befreit. Beim Löschen eines Beitrags oder Kontos werden auch die zugehörigen Bilddateien entfernt.</li>
         <li><strong>Technisch notwendiges Sitzungscookie (<code>spraymap_sid</code>):</strong> Wird ausschließlich nach aktiver Anmeldung gesetzt (<code>HttpOnly</code>, <code>SameSite=Lax</code>, Laufzeit max. 30 Tage), um den Login-Status zu erhalten. Rechtsgrundlage: § 25 Abs. 2 Nr. 2 TDDDG, Art. 6 Abs. 1 lit. b DSGVO. Es werden <strong>keinerlei Analyse-, Marketing- oder Drittanbieter-Cookies</strong> gesetzt.</li>
         <li><strong>Lokaler Browserspeicher (<code>localStorage</code>):</strong> Speichert nur deine freiwillige Karten-Einwilligung (<code>spraymap_map_consent_v1</code>) sowie ggf. einen temporären 24-Stunden-Cache für ÖPNV-Linien (§ 25 Abs. 2 Nr. 2 TDDDG).</li>
@@ -6432,18 +6993,50 @@ function bindStaticEvents() {
     const btn = byId('loginSubmitBtn');
     btn.disabled = true;
     btn.textContent = 'Wird geprüft…';
+    const rawPw = byId('loginPassword').value;
     try {
       const res = await api('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           username: byId('loginUsername').value.trim(),
-          password: byId('loginPassword').value
+          password: rawPw
         })
       });
+      let finalState = res.state;
+      // E2EE-Tresor nahtlos lokal entsperren (oder für Bestandsaccounts automatisch anlegen)
+      if (hasE2eeSupport() && res.user) {
+        try {
+          if (res.user.encrypted_private_key) {
+            const { nonExtractablePrivateKey } = await window.SprayMapE2EE.decryptPrivateKeyVault(
+              res.user.encrypted_private_key,
+              rawPw
+            );
+            await window.SprayMapE2EE.storePrivateKey(res.user.id, nonExtractablePrivateKey);
+            state.e2ee.userId = res.user.id;
+            state.e2ee.privateKey = nonExtractablePrivateKey;
+            state.e2ee.unlocked = true;
+          } else if (!res.user.public_key) {
+            const bundle = await window.SprayMapE2EE.createVaultBundle(rawPw);
+            const kRes = await api('/api/users/me/keys', {
+              method: 'POST',
+              body: JSON.stringify({
+                password: rawPw,
+                public_key: bundle.publicKeyJson,
+                encrypted_private_key: bundle.encryptedPrivateKey
+              })
+            });
+            await window.SprayMapE2EE.storePrivateKey(res.user.id, bundle.nonExtractablePrivateKey);
+            state.e2ee.userId = res.user.id;
+            state.e2ee.privateKey = bundle.nonExtractablePrivateKey;
+            state.e2ee.unlocked = true;
+            if (kRes?.state) finalState = kRes.state;
+          }
+        } catch (_) {}
+      }
       byId('authLoginForm').reset();
       byId('authModal').classList.add('hidden');
       state.profileUserId = res.user.id;
-      applyBootstrap(res.state);
+      applyBootstrap(finalState);
       toast(`Willkommen zurück, @${res.user.username}`);
     } catch (err) {
       toast(err.message, true);
@@ -6457,24 +7050,37 @@ function bindStaticEvents() {
     e.preventDefault();
     const btn = byId('regSubmitBtn');
     btn.disabled = true;
-    btn.textContent = 'Konto wird erstellt…';
+    btn.textContent = 'Konto & Schlüssel werden erstellt…';
+    const rawPw = byId('regPassword').value;
     try {
+      let e2eeBundle = null;
+      if (hasE2eeSupport()) {
+        e2eeBundle = await window.SprayMapE2EE.createVaultBundle(rawPw);
+      }
       const res = await api('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({
           username: byId('regUsername').value.trim(),
-          password: byId('regPassword').value,
+          password: rawPw,
           bio: byId('regBio').value.trim(),
           avatar_color: byId('regAvatarColor').value,
           terms_accepted: byId('regTermsCheck').checked,
-          min_age_confirmed: byId('regMinAgeCheck').checked
+          min_age_confirmed: byId('regMinAgeCheck').checked,
+          public_key: e2eeBundle ? e2eeBundle.publicKeyJson : null,
+          encrypted_private_key: e2eeBundle ? e2eeBundle.encryptedPrivateKey : null
         })
       });
+      if (e2eeBundle && res.user?.id) {
+        await window.SprayMapE2EE.storePrivateKey(res.user.id, e2eeBundle.nonExtractablePrivateKey);
+        state.e2ee.userId = res.user.id;
+        state.e2ee.privateKey = e2eeBundle.nonExtractablePrivateKey;
+        state.e2ee.unlocked = true;
+      }
       byId('authRegisterForm').reset();
       byId('authModal').classList.add('hidden');
       state.profileUserId = res.user.id;
       applyBootstrap(res.state);
-      toast(`Anonymes Konto @${res.user.username} erstellt.`);
+      toast(`Anonymes Konto @${res.user.username} inkl. 🔒 E2EE erstellt.`);
     } catch (err) {
       toast(err.message, true);
     } finally {

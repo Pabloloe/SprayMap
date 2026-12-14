@@ -19,9 +19,14 @@ import {
   makeInitials,
   parseCookies,
   sanitizeHexColor,
+  sanitizeOwnUser,
   sanitizePublicUser,
   sanitizeText,
+  validateEncryptedMessageBody,
+  validateEncryptedVaultString,
+  validateKeyEnvelopesMap,
   validatePassword,
+  validatePublicKeyJwkString,
   validateUsername,
   verifyPassword
 } from './security.mjs';
@@ -186,6 +191,11 @@ export async function handleApiRequest(req, context = null) {
       const avatarText = getContrastingTextColor(avatarColor);
       const passwordHash = hashPassword(pCheck.password);
 
+      const pubCheck = validatePublicKeyJwkString(body.public_key);
+      if (!pubCheck.ok) return jsonResponse({ error: pubCheck.error }, 400);
+      const vaultCheck = validateEncryptedVaultString(body.encrypted_private_key);
+      if (!vaultCheck.ok) return jsonResponse({ error: vaultCheck.error }, 400);
+
       const created = await store.createUser({
         username: uCheck.username,
         usernameLower: uCheck.lower,
@@ -194,7 +204,9 @@ export async function handleApiRequest(req, context = null) {
         avatarColor,
         avatarText,
         avatarInitials: makeInitials(uCheck.username),
-        termsVersion: TERMS_VERSION
+        termsVersion: TERMS_VERSION,
+        publicKey: pubCheck.value,
+        encryptedPrivateKey: pubCheck.value ? vaultCheck.value : null
       });
 
       const rawToken = generateSessionToken();
@@ -203,7 +215,7 @@ export async function handleApiRequest(req, context = null) {
 
       const state = await store.getBootstrapState(created.id);
       return jsonResponse(
-        { user: sanitizePublicUser(created), state },
+        { user: sanitizeOwnUser(created), state },
         201,
         { 'Set-Cookie': buildSetSessionCookie(rawToken, req) }
       );
@@ -235,7 +247,7 @@ export async function handleApiRequest(req, context = null) {
 
       const state = await store.getBootstrapState(found.id);
       return jsonResponse(
-        { user: sanitizePublicUser(found), state },
+        { user: sanitizeOwnUser(found), state },
         200,
         { 'Set-Cookie': buildSetSessionCookie(rawToken, req) }
       );
@@ -276,9 +288,36 @@ export async function handleApiRequest(req, context = null) {
         const pwCheck = validatePassword(body.new_password);
         if (!pwCheck.ok) return jsonResponse({ error: pwCheck.error }, 400);
         patch.passwordHash = hashPassword(pwCheck.password);
+        if (body.encrypted_private_key !== undefined) {
+          const vaultCheck = validateEncryptedVaultString(body.encrypted_private_key);
+          if (!vaultCheck.ok) return jsonResponse({ error: vaultCheck.error }, 400);
+          patch.encryptedPrivateKey = vaultCheck.value;
+        }
       }
 
       await store.updateUserProfile(me.id, patch);
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, state });
+    }
+
+    if (method === 'POST' && pathname === '/api/users/me/keys') {
+      const me = requireAuth(authUser);
+      const body = await readJson(req);
+      if (!verifyPassword(String(body.password || ''), me.password_hash)) {
+        return jsonResponse({ error: 'Passwort ist nicht korrekt.' }, 403);
+      }
+      const pubCheck = validatePublicKeyJwkString(body.public_key);
+      if (!pubCheck.ok || !pubCheck.value) {
+        return jsonResponse({ error: pubCheck.error || 'Öffentlicher Schlüssel erforderlich.' }, 400);
+      }
+      const vaultCheck = validateEncryptedVaultString(body.encrypted_private_key);
+      if (!vaultCheck.ok || !vaultCheck.value) {
+        return jsonResponse({ error: vaultCheck.error || 'Verschlüsselter Schlüssel-Tresor erforderlich.' }, 400);
+      }
+      await store.updateUserProfile(me.id, {
+        publicKey: pubCheck.value,
+        encryptedPrivateKey: vaultCheck.value
+      });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, state });
     }
@@ -516,25 +555,51 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ...res, state });
     }
 
-    // ==================== DIRECT MESSAGES & GROUP CHATS ====================
+    // ==================== DIRECT MESSAGES & GROUP CHATS (E2EE) ====================
+    if (method === 'POST' && pathname === '/api/conversations/direct') {
+      const me = requireAuth(authUser);
+      const body = await readJson(req);
+      const recipientId = body.recipient_id ? String(body.recipient_id) : '';
+      const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
+      if (!envCheck.ok) return jsonResponse({ error: envCheck.error }, 400);
+      const result = await store.ensureDirectConversation(me.id, recipientId, { keyEnvelopes: envCheck.value });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...result, state }, 200);
+    }
+
     if (method === 'POST' && pathname === '/api/messages') {
       const me = requireAuth(authUser);
       if (!checkRateLimit(`dm:${me.id}`, 40, 5 * 60 * 1000)) {
         return jsonResponse({ error: 'Zu viele Nachrichten in kurzer Zeit.' }, 429);
       }
       const body = await readJson(req);
-      const text = sanitizeText(body.body, 1500);
+      const isEncrypted = Boolean(body.is_encrypted);
       const sharedArtworkId = body.shared_artwork_id ? String(body.shared_artwork_id) : null;
-      if (!text && !sharedArtworkId) {
-        return jsonResponse({ error: 'Nachricht oder geteilter Beitrag erforderlich.' }, 400);
+      let storedBody = '';
+      let keyVersion = 0;
+
+      if (isEncrypted) {
+        const encCheck = validateEncryptedMessageBody(body.body);
+        if (!encCheck.ok) return jsonResponse({ error: encCheck.error }, 400);
+        storedBody = encCheck.value;
+        keyVersion = Math.max(1, Number(body.key_version || 1));
+      } else {
+        const text = sanitizeText(body.body, 1500);
+        if (!text && !sharedArtworkId) {
+          return jsonResponse({ error: 'Nachricht oder geteilter Beitrag erforderlich.' }, 400);
+        }
+        const safetyCheck = checkContentSafety(text);
+        if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+        storedBody = text;
       }
-      const safetyCheck = checkContentSafety(text);
-      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+
       const result = await store.sendMessage(me.id, {
         recipientId: body.recipient_id || null,
         conversationId: body.conversation_id || null,
-        body: text,
-        sharedArtworkId
+        body: storedBody,
+        sharedArtworkId,
+        isEncrypted,
+        keyVersion
       });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ...result, state }, 201);
@@ -562,9 +627,33 @@ export async function handleApiRequest(req, context = null) {
       if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
       const memberIds = Array.isArray(body.member_ids) ? body.member_ids.map(String) : [];
       const avatarColor = sanitizeHexColor(body.avatar_color, '#38bdf8');
-      const result = await store.createGroupConversation(me.id, { title, memberIds, avatarColor });
+      const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
+      if (!envCheck.ok) return jsonResponse({ error: envCheck.error }, 400);
+      const result = await store.createGroupConversation(me.id, {
+        title,
+        memberIds,
+        avatarColor,
+        keyEnvelopes: envCheck.value
+      });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ...result, state }, 201);
+    }
+
+    const convKeysMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/keys$/);
+    if (method === 'POST' && convKeysMatch) {
+      const me = requireAuth(authUser);
+      const body = await readJson(req);
+      const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
+      if (!envCheck.ok || !envCheck.value) {
+        return jsonResponse({ error: envCheck.error || 'Schlüssel-Pakete erforderlich.' }, 400);
+      }
+      const res = await store.setConversationKeys(me.id, convKeysMatch[1], {
+        keyVersion: Number(body.key_version || 1),
+        keyEnvelopes: envCheck.value,
+        isSiteAdmin: isModerator(me)
+      });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, ...res, state });
     }
 
     if (method === 'POST' && pathname === '/api/conversations/read') {
@@ -610,7 +699,13 @@ export async function handleApiRequest(req, context = null) {
       if (userIds.length === 0) {
         return jsonResponse({ error: 'Bitte wähle mindestens einen Nutzer aus.' }, 400);
       }
-      const res = await store.addGroupMembers(me.id, convMembersMatch[1], userIds, { isSiteAdmin: isModerator(me) });
+      const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
+      if (!envCheck.ok) return jsonResponse({ error: envCheck.error }, 400);
+      const res = await store.addGroupMembers(me.id, convMembersMatch[1], userIds, {
+        isSiteAdmin: isModerator(me),
+        keyVersion: Number(body.key_version || 0),
+        keyEnvelopes: envCheck.value
+      });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, ...res, state });
     }

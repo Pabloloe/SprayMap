@@ -2821,6 +2821,116 @@ body[data-active-view="messages"] .legal-corner-bar {
   background: rgba(229, 72, 77, 0.12);
 }
 
+/* ==================== E2EE CHAT INDICATORS & BANNERS ==================== */
+.e2ee-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(48, 164, 108, 0.16);
+  border: 1px solid rgba(48, 164, 108, 0.35);
+  color: var(--green);
+  flex-shrink: 0;
+}
+.e2ee-pill.warn {
+  background: rgba(245, 165, 36, 0.16);
+  border-color: rgba(245, 165, 36, 0.4);
+  color: var(--amber);
+  cursor: pointer;
+}
+
+.e2ee-lock-inline {
+  display: inline-flex;
+  align-items: center;
+  color: var(--green);
+  vertical-align: middle;
+}
+
+.e2ee-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 2px 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgba(48, 164, 108, 0.09);
+  border: 1px solid rgba(48, 164, 108, 0.32);
+}
+.e2ee-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.e2ee-banner-text strong {
+  font-size: 12px;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.e2ee-banner-text span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.e2ee-thread-notice {
+  align-self: center;
+  max-width: 92%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  margin-bottom: 4px;
+  border-radius: 10px;
+  background: rgba(48, 164, 108, 0.08);
+  border: 1px solid rgba(48, 164, 108, 0.22);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+.e2ee-thread-notice svg { color: var(--green); flex-shrink: 0; }
+.e2ee-thread-notice.warn {
+  background: rgba(245, 165, 36, 0.09);
+  border-color: rgba(245, 165, 36, 0.32);
+}
+.e2ee-thread-notice.muted {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.e2ee-fingerprint-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.e2ee-fingerprint-box code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--accent);
+  letter-spacing: 0.03em;
+}
+
+.msg-encrypted-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-style: italic;
+  color: var(--text-muted);
+}
+
 /* Final authoritative mobile overrides (guaranteed to win cascade over late component definitions) */
 @media (max-width: 899px) {
   .legal-corner-bar { display: none !important; }

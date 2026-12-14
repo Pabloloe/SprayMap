@@ -9,6 +9,7 @@ import { VERIFIED_STORES } from '../stores-data.mjs';
 import {
   distanceMeters,
   randomId,
+  sanitizeOwnUser,
   sanitizePublicUser
 } from '../security.mjs';
 
@@ -116,7 +117,18 @@ export class LocalFileStore {
     return this.data.users.find((u) => u.id === id) || null;
   }
 
-  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion = '2026-12' }) {
+  async createUser({
+    username,
+    usernameLower,
+    passwordHash,
+    bio,
+    avatarColor,
+    avatarText,
+    avatarInitials,
+    termsVersion = '2026-12',
+    publicKey = null,
+    encryptedPrivateKey = null
+  }) {
     const user = {
       id: randomId('usr'),
       username,
@@ -128,6 +140,8 @@ export class LocalFileStore {
       avatar_initials: avatarInitials,
       role: 'USER',
       allow_dms: 'ALL',
+      public_key: publicKey || null,
+      encrypted_private_key: encryptedPrivateKey || null,
       is_suspended: false,
       suspension_reason: '',
       suspended_at: null,
@@ -140,7 +154,7 @@ export class LocalFileStore {
     return user;
   }
 
-  async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash }) {
+  async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash, publicKey, encryptedPrivateKey }) {
     const u = this.data.users.find((x) => x.id === userId);
     if (!u) return null;
     if (bio !== undefined) u.bio = bio;
@@ -148,6 +162,8 @@ export class LocalFileStore {
     if (avatarText !== undefined) u.avatar_text = avatarText;
     if (allowDms !== undefined) u.allow_dms = allowDms;
     if (passwordHash !== undefined) u.password_hash = passwordHash;
+    if (publicKey !== undefined) u.public_key = publicKey;
+    if (encryptedPrivateKey !== undefined) u.encrypted_private_key = encryptedPrivateKey;
     this.save();
     return u;
   }
@@ -229,7 +245,7 @@ export class LocalFileStore {
 
   async getBootstrapState(viewerId = null) {
     const rawCurrent = viewerId ? this.data.users.find((u) => u.id === viewerId) || null : null;
-    const currentUser = sanitizePublicUser(rawCurrent);
+    const currentUser = sanitizeOwnUser(rawCurrent);
 
     let safety = { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
     let conversations = [];
@@ -254,17 +270,33 @@ export class LocalFileStore {
 
       conversations = this.data.conversations
         .filter((c) => c.participant_ids.includes(currentUser.id) && !deletedSet.has(c.id))
-        .map((c) => ({
-          ...c,
-          is_group: Boolean(c.is_group),
-          title: c.title || '',
-          avatar_color: c.avatar_color || '#38bdf8',
-          created_by: c.created_by || null,
-          admin_ids: Array.isArray(c.admin_ids) ? c.admin_ids : c.created_by ? [c.created_by] : [],
-          my_last_read_at: (c.last_read_by && c.last_read_by[currentUser.id]) || null
-        }));
+        .map((c) => {
+          const envs = {};
+          for (const [ver, byUser] of Object.entries(c.key_envelopes || {})) {
+            if (byUser && byUser[currentUser.id]) envs[ver] = byUser[currentUser.id];
+          }
+          return {
+            id: c.id,
+            is_group: Boolean(c.is_group),
+            title: c.title || '',
+            avatar_color: c.avatar_color || '#38bdf8',
+            created_by: c.created_by || null,
+            current_key_version: Number(c.current_key_version || 0),
+            my_key_envelopes: envs,
+            participant_ids: c.participant_ids,
+            admin_ids: Array.isArray(c.admin_ids) ? c.admin_ids : c.created_by ? [c.created_by] : [],
+            my_last_read_at: (c.last_read_by && c.last_read_by[currentUser.id]) || null,
+            created_at: c.created_at
+          };
+        });
       const convIdSet = new Set(conversations.map((c) => c.id));
-      messages = this.data.messages.filter((m) => convIdSet.has(m.conversation_id));
+      messages = this.data.messages
+        .filter((m) => convIdSet.has(m.conversation_id))
+        .map((m) => ({
+          ...m,
+          is_encrypted: Boolean(m.is_encrypted),
+          key_version: Number(m.key_version || 0)
+        }));
 
       mutedConversationIds = this.data.muted_conversations
         .filter((mc) => mc.user_id === currentUser.id)
@@ -681,7 +713,90 @@ export class LocalFileStore {
     return { saved: true, list_name: listName };
   }
 
-  async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId }) {
+  upsertKeyEnvelopesSync(conv, keyVersion, keyEnvelopes, allowedUserIds = null) {
+    if (!conv || !keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return;
+    const allowedSet = allowedUserIds ? new Set(allowedUserIds) : null;
+    conv.key_envelopes = conv.key_envelopes || {};
+    const vKey = String(keyVersion);
+    conv.key_envelopes[vKey] = conv.key_envelopes[vKey] || {};
+    let stored = 0;
+    for (const [uid, wrapped] of Object.entries(keyEnvelopes)) {
+      if (!uid || !wrapped) continue;
+      if (allowedSet && !allowedSet.has(uid)) continue;
+      conv.key_envelopes[vKey][uid] = wrapped;
+      stored++;
+    }
+    if (stored > 0) {
+      conv.current_key_version = Math.max(Number(conv.current_key_version || 0), Number(keyVersion));
+    }
+  }
+
+  async ensureDirectConversation(senderId, targetId, { keyEnvelopes = null } = {}) {
+    if (!targetId || targetId === senderId) {
+      throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
+    }
+    if (this.isBlockedBetweenSync(senderId, targetId)) {
+      throw Object.assign(new Error('Chat blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+    }
+    const targetUser = this.data.users.find((u) => u.id === targetId && !u.is_suspended);
+    if (!targetUser) throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
+    if (targetUser.allow_dms === 'NONE') {
+      throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
+    }
+
+    let conv = this.data.conversations.find(
+      (c) => !c.is_group && c.participant_ids.length === 2 && c.participant_ids.includes(senderId) && c.participant_ids.includes(targetId)
+    );
+    if (!conv) {
+      conv = {
+        id: randomId('conv'),
+        is_group: false,
+        title: '',
+        avatar_color: '#38bdf8',
+        created_by: null,
+        current_key_version: 0,
+        key_envelopes: {},
+        participant_ids: [senderId, targetId],
+        admin_ids: [],
+        last_read_by: { [senderId]: new Date().toISOString() },
+        created_at: new Date().toISOString()
+      };
+      this.data.conversations.push(conv);
+    }
+    if (Number(conv.current_key_version || 0) === 0 && keyEnvelopes && keyEnvelopes[senderId] && keyEnvelopes[targetId]) {
+      this.upsertKeyEnvelopesSync(conv, 1, keyEnvelopes, [senderId, targetId]);
+    }
+    this.save();
+    const myKeyEnvelopes = {};
+    for (const [ver, byUser] of Object.entries(conv.key_envelopes || {})) {
+      if (byUser && byUser[senderId]) myKeyEnvelopes[ver] = byUser[senderId];
+    }
+    return {
+      conversation_id: conv.id,
+      current_key_version: Number(conv.current_key_version || 0),
+      my_key_envelopes: myKeyEnvelopes
+    };
+  }
+
+  async setConversationKeys(actorId, conversationId, { keyVersion, keyEnvelopes, isSiteAdmin = false }) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId);
+    if (!conv) throw Object.assign(new Error('Chat nicht gefunden.'), { statusCode: 404 });
+    if (!conv.participant_ids.includes(actorId) && !isSiteAdmin) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
+    const ver = Math.max(1, Number(keyVersion || Number(conv.current_key_version || 0) + 1));
+    const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
+    if (conv.is_group && Number(conv.current_key_version || 0) > 0 && ver > Number(conv.current_key_version || 0)) {
+      if (!adminIds.includes(actorId) && !isSiteAdmin) {
+        throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
+      }
+    }
+    this.upsertKeyEnvelopesSync(conv, ver, keyEnvelopes, conv.participant_ids);
+    this.save();
+    return { conversation_id: conv.id, current_key_version: Number(conv.current_key_version || ver) };
+  }
+
+  async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId, isEncrypted = false, keyVersion = 0 }) {
     let targetId = recipientId || null;
     let convId = conversationId || null;
     let convObj = null;
@@ -723,6 +838,8 @@ export class LocalFileStore {
             title: '',
             avatar_color: '#38bdf8',
             created_by: null,
+            current_key_version: 0,
+            key_envelopes: {},
             participant_ids: [senderId, targetId],
             admin_ids: [],
             last_read_by: {},
@@ -742,6 +859,8 @@ export class LocalFileStore {
       sender_id: senderId,
       body,
       shared_artwork_id: sharedArtworkId || null,
+      is_encrypted: Boolean(isEncrypted),
+      key_version: isEncrypted ? Number(keyVersion || 1) : 0,
       read_at: null,
       created_at: now
     };
@@ -754,7 +873,7 @@ export class LocalFileStore {
     return { message: msg, conversation_id: convId };
   }
 
-  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8' }) {
+  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8', keyEnvelopes = null }) {
     const uniqueOthers = [...new Set((Array.isArray(memberIds) ? memberIds : []).map(String).filter((id) => id && id !== creatorId))];
     if (uniqueOthers.length === 0) {
       throw Object.assign(new Error('Wähle mindestens ein Mitglied für die Gruppe aus.'), { statusCode: 400 });
@@ -778,17 +897,23 @@ export class LocalFileStore {
       throw Object.assign(new Error('Keine gültigen Mitglieder ausgewählt.'), { statusCode: 400 });
     }
     const now = new Date().toISOString();
+    const allMembers = [creatorId, ...validMembers];
     const conv = {
       id: randomId('grp'),
       is_group: true,
       title,
       avatar_color: avatarColor || '#38bdf8',
       created_by: creatorId,
-      participant_ids: [creatorId, ...validMembers],
+      current_key_version: 0,
+      key_envelopes: {},
+      participant_ids: allMembers,
       admin_ids: [creatorId],
       last_read_by: { [creatorId]: now },
       created_at: now
     };
+    if (keyEnvelopes && allMembers.every((uid) => Boolean(keyEnvelopes[uid]))) {
+      this.upsertKeyEnvelopesSync(conv, 1, keyEnvelopes, allMembers);
+    }
     this.data.conversations.push(conv);
     this.save();
     return { conversation_id: conv.id, conversation: conv };
@@ -807,7 +932,7 @@ export class LocalFileStore {
     return { id: conv.id, title: conv.title, avatar_color: conv.avatar_color };
   }
 
-  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false } = {}) {
+  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false, keyVersion = 0, keyEnvelopes = null } = {}) {
     const conv = this.data.conversations.find((c) => c.id === conversationId && c.is_group);
     if (!conv) throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
     const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
@@ -833,6 +958,10 @@ export class LocalFileStore {
       conv.participant_ids.push(uid);
       added.push(uid);
     }
+    if (keyEnvelopes && added.length > 0) {
+      const ver = Number(keyVersion || conv.current_key_version || 1);
+      this.upsertKeyEnvelopesSync(conv, ver, keyEnvelopes, conv.participant_ids);
+    }
     this.save();
     return { added };
   }
@@ -850,6 +979,11 @@ export class LocalFileStore {
     }
     conv.participant_ids = conv.participant_ids.filter((id) => id !== targetUserId);
     conv.admin_ids = adminIds.filter((id) => id !== targetUserId);
+    if (conv.key_envelopes) {
+      for (const byUser of Object.values(conv.key_envelopes)) {
+        if (byUser && targetUserId in byUser) delete byUser[targetUserId];
+      }
+    }
     if (conv.participant_ids.length === 0) {
       this.data.conversations = this.data.conversations.filter((c) => c.id !== conversationId);
       this.data.messages = this.data.messages.filter((m) => m.conversation_id !== conversationId);

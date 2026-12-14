@@ -9,6 +9,7 @@ import { neon, Pool } from '@neondatabase/serverless';
 import {
   distanceMeters,
   randomId,
+  sanitizeOwnUser,
   sanitizePublicUser
 } from '../security.mjs';
 
@@ -89,6 +90,7 @@ export class PostgresStore {
     const rows = await this.q(
       `SELECT u.id, u.username, u.username_lower, u.password_hash, u.bio,
               u.avatar_color, u.avatar_text, u.avatar_initials, u.role, u.allow_dms,
+              u.public_key, u.encrypted_private_key,
               u.is_suspended, u.suspension_reason, u.suspended_at, u.created_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -116,6 +118,7 @@ export class PostgresStore {
     const rows = await this.q(
       `SELECT id, username, username_lower, password_hash, bio,
               avatar_color, avatar_text, avatar_initials, role, allow_dms,
+              public_key, encrypted_private_key,
               is_suspended, suspension_reason, suspended_at, created_at
        FROM users WHERE username_lower = $1 LIMIT 1`,
       [lower]
@@ -127,6 +130,7 @@ export class PostgresStore {
     const rows = await this.q(
       `SELECT id, username, username_lower, password_hash, bio,
               avatar_color, avatar_text, avatar_initials, role, allow_dms,
+              public_key, encrypted_private_key,
               is_suspended, suspension_reason, suspended_at, created_at
        FROM users WHERE id = $1 LIMIT 1`,
       [id]
@@ -134,18 +138,34 @@ export class PostgresStore {
     return rows[0] || null;
   }
 
-  async createUser({ username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion = '2026-12' }) {
+  async createUser({
+    username,
+    usernameLower,
+    passwordHash,
+    bio,
+    avatarColor,
+    avatarText,
+    avatarInitials,
+    termsVersion = '2026-12',
+    publicKey = null,
+    encryptedPrivateKey = null
+  }) {
     const id = randomId('usr');
     const [row] = await this.q(
-      `INSERT INTO users (id, username, username_lower, password_hash, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, terms_accepted_at, terms_version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL', NOW(), $9)
-       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, terms_accepted_at, terms_version, created_at`,
-      [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion]
+      `INSERT INTO users (
+         id, username, username_lower, password_hash, bio,
+         avatar_color, avatar_text, avatar_initials, role, allow_dms,
+         terms_accepted_at, terms_version, public_key, encrypted_private_key, e2ee_updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL', NOW(), $9, $10, $11, CASE WHEN $10 IS NOT NULL THEN NOW() ELSE NULL END)
+       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms,
+                 public_key, encrypted_private_key, terms_accepted_at, terms_version, created_at`,
+      [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion, publicKey, encryptedPrivateKey]
     );
     return row;
   }
 
-  async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash }) {
+  async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash, publicKey, encryptedPrivateKey }) {
     const current = await this.getUserById(userId);
     if (!current) return null;
     const [row] = await this.q(
@@ -154,16 +174,22 @@ export class PostgresStore {
            avatar_color = $3,
            avatar_text = $4,
            allow_dms = $5,
-           password_hash = $6
+           password_hash = $6,
+           public_key = $7,
+           encrypted_private_key = $8,
+           e2ee_updated_at = CASE WHEN $7 IS DISTINCT FROM public_key OR $8 IS DISTINCT FROM encrypted_private_key THEN NOW() ELSE e2ee_updated_at END
        WHERE id = $1
-       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at`,
+       RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms,
+                 public_key, encrypted_private_key, created_at`,
       [
         userId,
         bio !== undefined ? bio : current.bio,
         avatarColor !== undefined ? avatarColor : current.avatar_color,
         avatarText !== undefined ? avatarText : current.avatar_text,
         allowDms !== undefined ? allowDms : current.allow_dms,
-        passwordHash !== undefined ? passwordHash : current.password_hash
+        passwordHash !== undefined ? passwordHash : current.password_hash,
+        publicKey !== undefined ? publicKey : current.public_key,
+        encryptedPrivateKey !== undefined ? encryptedPrivateKey : current.encrypted_private_key
       ]
     );
     return row;
@@ -228,9 +254,9 @@ export class PostgresStore {
   }
 
   async getBootstrapState(viewerId = null) {
-    const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows, followsRows] =
+    const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows, followsRows, currentUserRow] =
       await Promise.all([
-        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
+        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, public_key, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
         this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
         this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
@@ -238,11 +264,11 @@ export class PostgresStore {
         this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings`),
         this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`),
-        this.q(`SELECT follower_id, following_id, created_at FROM user_follows ORDER BY created_at DESC LIMIT 5000`)
+        this.q(`SELECT follower_id, following_id, created_at FROM user_follows ORDER BY created_at DESC LIMIT 5000`),
+        viewerId ? this.getUserById(viewerId) : Promise.resolve(null)
       ]);
 
-    const currentUserRow = viewerId ? usersRows.find((u) => u.id === viewerId) || (await this.getUserById(viewerId)) : null;
-    const currentUser = sanitizePublicUser(currentUserRow);
+    const currentUser = sanitizeOwnUser(currentUserRow);
 
     let conversations = [];
     let messages = [];
@@ -257,6 +283,7 @@ export class PostgresStore {
       const isMod = currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN';
       const [
         partRows,
+        keyEnvRows,
         statusReqRows,
         savedRows,
         blocksOutRows,
@@ -267,7 +294,8 @@ export class PostgresStore {
       ] = await Promise.all([
         this.q(
           `SELECT cp.conversation_id, cp.user_id, cp.is_muted, COALESCE(cp.role, 'MEMBER') AS role,
-                  cp.last_read_at, c.is_group, c.title, c.avatar_color, c.created_by, c.created_at
+                  cp.last_read_at, c.is_group, c.title, c.avatar_color, c.created_by,
+                  COALESCE(c.current_key_version, 0) AS current_key_version, c.created_at
            FROM conversation_participants cp
            JOIN conversations c ON c.id = cp.conversation_id
            WHERE cp.conversation_id IN (
@@ -275,6 +303,13 @@ export class PostgresStore {
              WHERE user_id = $1 AND deleted_at IS NULL
            )
            ORDER BY cp.joined_at ASC, cp.user_id ASC`,
+          [currentUser.id]
+        ),
+        this.q(
+          `SELECT conversation_id, key_version, wrapped_key
+           FROM conversation_key_envelopes
+           WHERE user_id = $1
+           ORDER BY key_version ASC`,
           [currentUser.id]
         ),
         this.q(
@@ -320,6 +355,8 @@ export class PostgresStore {
             title: p.title || '',
             avatar_color: p.avatar_color || '#38bdf8',
             created_by: p.created_by || null,
+            current_key_version: Number(p.current_key_version || 0),
+            my_key_envelopes: {},
             participant_ids: [],
             admin_ids: [],
             my_last_read_at: null,
@@ -336,11 +373,20 @@ export class PostgresStore {
           if (p.is_muted) mutedConversationIds.push(p.conversation_id);
         }
       }
+      for (const ke of keyEnvRows) {
+        const entry = convMap.get(ke.conversation_id);
+        if (entry) {
+          entry.my_key_envelopes[String(ke.key_version)] = ke.wrapped_key;
+        }
+      }
       conversations = Array.from(convMap.values());
 
       if (conversations.length > 0) {
         const msgRows = await this.q(
-          `SELECT id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at
+          `SELECT id, conversation_id, sender_id, body, shared_artwork_id,
+                  COALESCE(is_encrypted, FALSE) AS is_encrypted,
+                  COALESCE(key_version, 0) AS key_version,
+                  read_at, created_at
            FROM messages
            WHERE conversation_id IN (
              SELECT conversation_id FROM conversation_participants
@@ -355,6 +401,8 @@ export class PostgresStore {
           sender_id: m.sender_id,
           body: m.body,
           shared_artwork_id: m.shared_artwork_id || null,
+          is_encrypted: Boolean(m.is_encrypted),
+          key_version: Number(m.key_version || 0),
           read_at: toIsoTs(m.read_at),
           created_at: toIsoTs(m.created_at)
         }));
@@ -904,7 +952,117 @@ export class PostgresStore {
     return { saved: true, list_name: listName };
   }
 
-  async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId }) {
+  async upsertKeyEnvelopes(conversationId, keyVersion, keyEnvelopes, allowedUserIds = null) {
+    if (!keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return;
+    const allowedSet = allowedUserIds ? new Set(allowedUserIds) : null;
+    let storedCount = 0;
+    for (const [uid, wrapped] of Object.entries(keyEnvelopes)) {
+      if (!uid || !wrapped) continue;
+      if (allowedSet && !allowedSet.has(uid)) continue;
+      await this.q(
+        `INSERT INTO conversation_key_envelopes (conversation_id, user_id, key_version, wrapped_key)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (conversation_id, user_id, key_version)
+         DO UPDATE SET wrapped_key = EXCLUDED.wrapped_key`,
+        [conversationId, uid, keyVersion, wrapped]
+      );
+      storedCount++;
+    }
+    if (storedCount > 0) {
+      await this.q(
+        `UPDATE conversations SET current_key_version = GREATEST(COALESCE(current_key_version, 0), $2) WHERE id = $1`,
+        [conversationId, keyVersion]
+      );
+    }
+  }
+
+  async ensureDirectConversation(senderId, targetUserId, { keyEnvelopes = null } = {}) {
+    if (!targetUserId || targetUserId === senderId) {
+      throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
+    }
+    if (await this.isBlockedBetween(senderId, targetUserId)) {
+      throw Object.assign(new Error('Chat blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+    }
+    const targetUser = await this.getUserById(targetUserId);
+    if (!targetUser || targetUser.is_suspended) {
+      throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
+    }
+    if (targetUser.allow_dms === 'NONE') {
+      throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
+    }
+
+    const existing = await this.q(
+      `SELECT cp1.conversation_id, COALESCE(c.current_key_version, 0) AS current_key_version
+       FROM conversation_participants cp1
+       JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
+       JOIN conversations c ON c.id = cp1.conversation_id
+       WHERE COALESCE(c.is_group, FALSE) = FALSE
+         AND cp1.user_id = $1
+         AND cp2.user_id = $2
+       LIMIT 1`,
+      [senderId, targetUserId]
+    );
+
+    let convId;
+    let curVer = 0;
+    if (existing.length > 0) {
+      convId = existing[0].conversation_id;
+      curVer = Number(existing[0].current_key_version || 0);
+      await this.q(`UPDATE conversation_participants SET deleted_at = NULL WHERE conversation_id = $1`, [convId]);
+    } else {
+      convId = randomId('conv');
+      await this.q(`INSERT INTO conversations (id, is_group, current_key_version) VALUES ($1, FALSE, 0)`, [convId]);
+      await this.q(
+        `INSERT INTO conversation_participants (conversation_id, user_id, role, last_read_at)
+         VALUES ($1, $2, 'MEMBER', NOW()), ($1, $3, 'MEMBER', NULL)`,
+        [convId, senderId, targetUserId]
+      );
+    }
+
+    if (curVer === 0 && keyEnvelopes && keyEnvelopes[senderId] && keyEnvelopes[targetUserId]) {
+      await this.upsertKeyEnvelopes(convId, 1, keyEnvelopes, [senderId, targetUserId]);
+      curVer = 1;
+    }
+
+    const envRows = await this.q(
+      `SELECT key_version, wrapped_key FROM conversation_key_envelopes WHERE conversation_id = $1 AND user_id = $2`,
+      [convId, senderId]
+    );
+    const myKeyEnvelopes = {};
+    for (const r of envRows) myKeyEnvelopes[String(r.key_version)] = r.wrapped_key;
+
+    return { conversation_id: convId, current_key_version: curVer, my_key_envelopes: myKeyEnvelopes };
+  }
+
+  async setConversationKeys(actorId, conversationId, { keyVersion, keyEnvelopes, isSiteAdmin = false }) {
+    const convRows = await this.q(
+      `SELECT id, is_group, created_by, COALESCE(current_key_version, 0) AS current_key_version FROM conversations WHERE id = $1 LIMIT 1`,
+      [conversationId]
+    );
+    if (convRows.length === 0) throw Object.assign(new Error('Chat nicht gefunden.'), { statusCode: 404 });
+    const conv = convRows[0];
+    const parts = await this.q(`SELECT user_id, role FROM conversation_participants WHERE conversation_id = $1`, [conversationId]);
+    const myPart = parts.find((p) => p.user_id === actorId);
+    if (!myPart && !isSiteAdmin) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
+    const ver = Math.max(1, Number(keyVersion || Number(conv.current_key_version || 0) + 1));
+    if (conv.is_group && Number(conv.current_key_version || 0) > 0 && ver > Number(conv.current_key_version || 0)) {
+      const isGroupAdmin = Boolean(myPart && (myPart.role === 'ADMIN' || conv.created_by === actorId));
+      if (!isGroupAdmin && !isSiteAdmin) {
+        throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
+      }
+    }
+    await this.upsertKeyEnvelopes(
+      conversationId,
+      ver,
+      keyEnvelopes,
+      parts.map((p) => p.user_id)
+    );
+    return { conversation_id: conversationId, current_key_version: ver };
+  }
+
+  async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId, isEncrypted = false, keyVersion = 0 }) {
     let targetUserId = recipientId || null;
     let convId = conversationId || null;
     let isGroup = false;
@@ -968,10 +1126,10 @@ export class PostgresStore {
 
     const msgId = randomId('msg');
     const [msg] = await this.q(
-      `INSERT INTO messages (id, conversation_id, sender_id, body, shared_artwork_id)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at`,
-      [msgId, convId, senderId, body, sharedArtworkId || null]
+      `INSERT INTO messages (id, conversation_id, sender_id, body, shared_artwork_id, is_encrypted, key_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, conversation_id, sender_id, body, shared_artwork_id, is_encrypted, key_version, read_at, created_at`,
+      [msgId, convId, senderId, body, sharedArtworkId || null, Boolean(isEncrypted), isEncrypted ? Number(keyVersion || 1) : 0]
     );
     await this.q(
       `UPDATE conversation_participants SET last_read_at = NOW(), deleted_at = NULL WHERE conversation_id = $1 AND user_id = $2`,
@@ -980,7 +1138,7 @@ export class PostgresStore {
     return { message: msg, conversation_id: convId };
   }
 
-  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8' }) {
+  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8', keyEnvelopes = null }) {
     const uniqueOthers = [...new Set((Array.isArray(memberIds) ? memberIds : []).map(String).filter((id) => id && id !== creatorId))];
     if (uniqueOthers.length === 0) {
       throw Object.assign(new Error('Wähle mindestens ein Mitglied für die Gruppe aus.'), { statusCode: 400 });
@@ -1006,9 +1164,10 @@ export class PostgresStore {
     }
 
     const convId = randomId('grp');
+    const allMembers = [creatorId, ...validMembers];
     await this.q(
-      `INSERT INTO conversations (id, is_group, title, avatar_color, created_by)
-       VALUES ($1, TRUE, $2, $3, $4)`,
+      `INSERT INTO conversations (id, is_group, title, avatar_color, created_by, current_key_version)
+       VALUES ($1, TRUE, $2, $3, $4, 0)`,
       [convId, title, avatarColor || '#38bdf8', creatorId]
     );
     await this.q(
@@ -1024,6 +1183,11 @@ export class PostgresStore {
         [convId, uid]
       );
     }
+    let keyVer = 0;
+    if (keyEnvelopes && allMembers.every((uid) => Boolean(keyEnvelopes[uid]))) {
+      await this.upsertKeyEnvelopes(convId, 1, keyEnvelopes, allMembers);
+      keyVer = 1;
+    }
     return {
       conversation_id: convId,
       conversation: {
@@ -1032,7 +1196,8 @@ export class PostgresStore {
         title,
         avatar_color: avatarColor || '#38bdf8',
         created_by: creatorId,
-        participant_ids: [creatorId, ...validMembers],
+        current_key_version: keyVer,
+        participant_ids: allMembers,
         admin_ids: [creatorId]
       }
     };
@@ -1058,8 +1223,11 @@ export class PostgresStore {
     return { id: conversationId, title: nextTitle, avatar_color: nextColor };
   }
 
-  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false } = {}) {
-    const convRows = await this.q(`SELECT id, is_group, created_by FROM conversations WHERE id = $1 LIMIT 1`, [conversationId]);
+  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false, keyVersion = 0, keyEnvelopes = null } = {}) {
+    const convRows = await this.q(
+      `SELECT id, is_group, created_by, COALESCE(current_key_version, 0) AS current_key_version FROM conversations WHERE id = $1 LIMIT 1`,
+      [conversationId]
+    );
     if (convRows.length === 0 || !convRows[0].is_group) {
       throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
     }
@@ -1094,6 +1262,10 @@ export class PostgresStore {
       );
       added.push(uid);
     }
+    if (keyEnvelopes && added.length > 0) {
+      const ver = Number(keyVersion || conv.current_key_version || 1);
+      await this.upsertKeyEnvelopes(conversationId, ver, keyEnvelopes, [...existingSet, ...added]);
+    }
     return { added };
   }
 
@@ -1116,6 +1288,10 @@ export class PostgresStore {
 
     await this.q(
       `DELETE FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, targetUserId]
+    );
+    await this.q(
+      `DELETE FROM conversation_key_envelopes WHERE conversation_id = $1 AND user_id = $2`,
       [conversationId, targetUserId]
     );
     const remaining = parts.filter((p) => p.user_id !== targetUserId);
