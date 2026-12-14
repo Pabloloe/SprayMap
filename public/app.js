@@ -3622,6 +3622,7 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
 
       <div class="safety-card">
         <h3>Passwort ändern</h3>
+        <p class="muted" style="font-size:12px">Hinweis: Da dein Konto mit keiner E-Mail-Adresse verknüpft ist, kann ein vergessenes Passwort nicht wiederhergestellt werden. Merke dir dein neues Passwort gut.</p>
         <form id="changePasswordForm" style="display:flex;flex-direction:column;gap:10px">
           <input type="password" id="curPasswordInput" class="input-dark" placeholder="Aktuelles Passwort" autocomplete="current-password" required />
           <input type="password" id="newPasswordInput" class="input-dark" placeholder="Neues Passwort (mind. 8 Zeichen)" autocomplete="new-password" minlength="8" required />

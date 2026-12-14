@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=16" />
+  <link rel="stylesheet" href="/styles.css?v=17" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -703,11 +703,14 @@
             <input type="password" id="loginPassword" class="input-dark" placeholder="Dein Passwort" autocomplete="current-password" required />
           </div>
           <button type="submit" class="btn btn-primary" id="loginSubmitBtn" style="width:100%;margin-top:4px">Anmelden</button>
+          <div class="auth-recovery-note">
+            <strong>Passwort vergessen?</strong> Da dein Konto bewusst mit <strong>keiner E-Mail-Adresse</strong> verknüpft ist, gibt es keine Möglichkeit, ein vergessenes Passwort wiederherzustellen oder zurückzusetzen.
+          </div>
         </form>
 
         <form id="authRegisterForm" class="hidden" style="display:flex;flex-direction:column;gap:12px">
-          <div class="info-box" style="font-size:12px;padding:10px 12px">
-            Keine E-Mail-Adresse und kein Klarname erforderlich. Dein Konto bleibt strikt pseudonym — merk dir dein Passwort gut.
+          <div class="legal-callout legal-callout-warn" style="font-size:12px;padding:10px 12px">
+            <strong>Wichtig – keine Passwort-Wiederherstellung:</strong> Dein Konto ist aus Datenschutzgründen mit <strong>keiner E-Mail-Adresse</strong> und keinem Klarnamen verknüpft. Wenn du dein Passwort vergisst, gibt es <strong>keine Möglichkeit, es wiederherzustellen oder zurückzusetzen</strong> – bewahre es deshalb sicher auf (z. B. im Passwort-Manager).
           </div>
           <div class="form-field">
             <label class="mini-label">Pseudonym (@Nutzername) *</label>
@@ -780,6 +783,6 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/app.js?v=16"></script>
+  <script src="/app.js?v=17"></script>
 </body>
 </html>
