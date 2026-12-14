@@ -38,6 +38,7 @@ export class UnconfiguredStore {
       status_requests: [],
       reports: [],
       saved_artworks: [],
+      follows: [],
       muted_conversation_ids: [],
       safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
       facets: {
@@ -78,6 +79,7 @@ export class UnconfiguredStore {
   async setConversationMuted() { throw dbMissingError(); }
   async deleteConversationForUser() { throw dbMissingError(); }
   async blockUser() { throw dbMissingError(); }
+  async toggleFollowUser() { throw dbMissingError(); }
   async unblockUser() { throw dbMissingError(); }
   async muteUser() { throw dbMissingError(); }
   async unmuteUser() { throw dbMissingError(); }

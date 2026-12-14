@@ -32,6 +32,7 @@ function createCleanLocalData() {
     deleted_conversations: [],
     user_blocks: [],
     user_mutes: [],
+    user_follows: [],
     reports: []
   };
 }
@@ -187,6 +188,7 @@ export class LocalFileStore {
     this.data.saved_artworks = this.data.saved_artworks.filter((s) => s.user_id !== userId);
     this.data.user_blocks = this.data.user_blocks.filter((b) => b.blocker_id !== userId && b.blocked_id !== userId);
     this.data.user_mutes = this.data.user_mutes.filter((m) => m.muter_id !== userId && m.muted_id !== userId);
+    this.data.user_follows = (this.data.user_follows || []).filter((f) => f.follower_id !== userId && f.following_id !== userId);
     this.data.muted_conversations = this.data.muted_conversations.filter((m) => m.user_id !== userId);
     this.data.conversations = this.data.conversations.filter((c) => !c.participant_ids.includes(userId));
     const validConvIds = new Set(this.data.conversations.map((c) => c.id));
@@ -218,6 +220,8 @@ export class LocalFileStore {
       comments: this.data.comments.filter((c) => c.user_id === userId),
       ratings: this.data.ratings.filter((r) => r.user_id === userId),
       saved_artworks: this.data.saved_artworks.filter((s) => s.user_id === userId),
+      following: (this.data.user_follows || []).filter((f) => f.follower_id === userId),
+      followers: (this.data.user_follows || []).filter((f) => f.following_id === userId),
       reports: this.data.reports.filter((r) => r.reporter_id === userId),
       sent_messages: this.data.messages.filter((m) => m.sender_id === userId)
     };
@@ -280,7 +284,7 @@ export class LocalFileStore {
 
     return {
       currentUser,
-      users: this.data.users.map(sanitizePublicUser),
+      users: this.data.users.filter((u) => !u.is_suspended).map(sanitizePublicUser),
       artists: this.data.artists,
       spots: this.data.spots,
       transit_lines: this.data.transit_lines,
@@ -293,6 +297,7 @@ export class LocalFileStore {
       status_requests: statusRequests,
       reports,
       saved_artworks: savedArtworks,
+      follows: (this.data.user_follows || []).filter((f) => !blockedSet.has(f.follower_id) && !blockedSet.has(f.following_id)),
       muted_conversation_ids: mutedConversationIds,
       moderation_open_count:
         currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN')
@@ -755,8 +760,45 @@ export class LocalFileStore {
   async blockUser(userId, targetId) {
     if (!this.data.user_blocks.some((b) => b.blocker_id === userId && b.blocked_id === targetId)) {
       this.data.user_blocks.push({ blocker_id: userId, blocked_id: targetId, created_at: new Date().toISOString() });
-      this.save();
     }
+    this.data.user_follows = (this.data.user_follows || []).filter(
+      (f) => !(f.follower_id === userId && f.following_id === targetId) && !(f.follower_id === targetId && f.following_id === userId)
+    );
+    this.save();
+  }
+
+  async toggleFollowUser(followerId, targetUserId) {
+    if (!targetUserId || followerId === targetUserId) {
+      throw Object.assign(new Error('Du kannst dir nicht selbst folgen.'), { statusCode: 400 });
+    }
+    if (this.isBlockedBetweenSync(followerId, targetUserId)) {
+      throw Object.assign(new Error('Folgen nicht möglich: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+    }
+    const target = this.data.users.find((u) => u.id === targetUserId);
+    if (!target || target.is_suspended) {
+      throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
+    this.data.user_follows = this.data.user_follows || [];
+    const idx = this.data.user_follows.findIndex((f) => f.follower_id === followerId && f.following_id === targetUserId);
+    let following = false;
+    if (idx >= 0) {
+      this.data.user_follows.splice(idx, 1);
+      following = false;
+    } else {
+      this.data.user_follows.unshift({
+        follower_id: followerId,
+        following_id: targetUserId,
+        created_at: new Date().toISOString()
+      });
+      following = true;
+    }
+    this.save();
+    return {
+      following,
+      target_user_id: targetUserId,
+      follower_count: this.data.user_follows.filter((f) => f.following_id === targetUserId).length,
+      following_count: this.data.user_follows.filter((f) => f.follower_id === targetUserId).length
+    };
   }
 
   async unblockUser(userId, targetId) {

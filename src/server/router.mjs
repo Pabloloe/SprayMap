@@ -568,6 +568,19 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ok: true, state });
     }
 
+    // ==================== FOLLOWS (FOLGEN / ENTFOLGEN) ====================
+    if (method === 'POST' && pathname === '/api/follows/toggle') {
+      const me = requireAuth(authUser);
+      if (!checkRateLimit(`follow:${me.id}`, 40, 5 * 60 * 1000)) {
+        return jsonResponse({ error: 'Zu viele Aktionen in kurzer Zeit. Bitte kurz warten.' }, 429);
+      }
+      const body = await readJson(req);
+      const targetUserId = body.target_user_id ? String(body.target_user_id) : '';
+      const result = await store.toggleFollowUser(me.id, targetUserId);
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...result, state });
+    }
+
     // ==================== SAFETY (BLOCK / MUTE / REPORTS) ====================
     if (method === 'POST' && pathname === '/api/safety/block') {
       const me = requireAuth(authUser);

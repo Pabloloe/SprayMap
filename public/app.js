@@ -116,6 +116,7 @@ const state = {
     loading: false
   },
   savedArtworks: [],
+  follows: [],
   mutedConversationIds: [],
   safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
   facets: { styles: [], surfaces: [], statuses: [] },
@@ -149,16 +150,20 @@ const state = {
     minRating: 0,
     artistId: null,
     tag: null,
+    followingOnly: false,
     sort: 'newest'
   },
 
   activeConversationId: null,
+  draftChatRecipientId: null,
   mobileThreadOpen: false,
   dmInfoOpen: false,
 
   profileUserId: null,
+  profileReturnView: null,
   profileTab: 'found',
   savedListFilter: 'ALL',
+  openUserListModalState: null,
 
   upload: {
     targetMode: 'SPOT',
@@ -324,6 +329,191 @@ function isUserBlockedByMe(userId) { return state.safety.blocked_ids.includes(us
 function isUserMuted(userId) { return state.safety.muted_ids.includes(userId); }
 function isConversationMuted(convId) { return state.mutedConversationIds.includes(convId); }
 
+// ==================== FOLLOW & MENTION HELPERS ====================
+function getFollowerIds(userId) {
+  if (!userId) return [];
+  return (state.follows || []).filter((f) => f.following_id === userId && !isUserBlocked(f.follower_id)).map((f) => f.follower_id);
+}
+function getFollowingIds(userId) {
+  if (!userId) return [];
+  return (state.follows || []).filter((f) => f.follower_id === userId && !isUserBlocked(f.following_id)).map((f) => f.following_id);
+}
+function getFollowerCount(userId) { return getFollowerIds(userId).length; }
+function getFollowingCount(userId) { return getFollowingIds(userId).length; }
+function isFollowingUser(targetId) {
+  if (!state.activeUserId || !targetId || state.activeUserId === targetId) return false;
+  return (state.follows || []).some((f) => f.follower_id === state.activeUserId && f.following_id === targetId);
+}
+function isFollowedByUser(targetId) {
+  if (!state.activeUserId || !targetId || state.activeUserId === targetId) return false;
+  return (state.follows || []).some((f) => f.follower_id === targetId && f.following_id === state.activeUserId);
+}
+
+function followButtonHtml(targetUserId, extraClass = '') {
+  if (!targetUserId || targetUserId === state.activeUserId || isUserBlocked(targetUserId)) return '';
+  const following = isFollowingUser(targetUserId);
+  if (following) {
+    return `<button type="button" class="btn btn-sm btn-follow-active ${extraClass}" data-toggle-follow="${esc(targetUserId)}" aria-pressed="true"><span class="follow-label-default">Gefolgt ✓</span><span class="follow-label-hover">Entfolgen</span></button>`;
+  }
+  return `<button type="button" class="btn btn-sm btn-primary ${extraClass}" data-toggle-follow="${esc(targetUserId)}" aria-pressed="false">Folgen</button>`;
+}
+
+function linkifyUserMentionsHtml(rawText) {
+  const safe = esc(rawText || '');
+  return safe.replace(/(^|[\s(])@([a-zA-Z0-9][a-zA-Z0-9_.-]{1,23})/g, (match, prefix, handle) => {
+    const found = state.users.find((u) => u.username.toLowerCase() === handle.toLowerCase());
+    if (!found || isUserBlocked(found.id)) return match;
+    return `${prefix}<button type="button" class="mention-link" data-open-profile="${esc(found.id)}">@${esc(found.username)}</button>`;
+  });
+}
+
+async function toggleFollowUser(targetUserId) {
+  if (!requireSignedIn('Melde dich an, um Accounts zu folgen.')) return;
+  if (!targetUserId || targetUserId === state.activeUserId) return;
+  const u = getUser(targetUserId);
+  try {
+    const res = await api('/api/follows/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ target_user_id: targetUserId })
+    });
+    applyBootstrap(res.state);
+    if (state.openUserListModalState && !byId('userListModal').classList.contains('hidden')) {
+      renderUserListModal();
+    }
+    toast(res.following ? `Du folgst jetzt @${u ? u.username : 'Nutzer'}.` : `Du folgst @${u ? u.username : 'Nutzer'} nicht mehr.`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function openFollowListModal(userId, tab = 'followers') {
+  const targetUser = getUser(userId);
+  if (!targetUser) return;
+  state.openUserListModalState = { mode: 'follows', userId, tab };
+  renderUserListModal();
+  byId('userListModal').classList.remove('hidden');
+}
+
+function openNewChatModal() {
+  if (!requireSignedIn('Melde dich an, um einen Chat zu starten.')) return;
+  state.openUserListModalState = { mode: 'newChat', query: '' };
+  renderUserListModal();
+  byId('userListModal').classList.remove('hidden');
+  setTimeout(() => byId('userListSearchInput')?.focus(), 40);
+}
+
+function renderUserListModal() {
+  const st = state.openUserListModalState;
+  if (!st) return;
+  const titleEl = byId('userListModalTitle');
+  const body = byId('userListModalBody');
+
+  if (st.mode === 'follows') {
+    const targetUser = getUser(st.userId);
+    const followerIds = getFollowerIds(st.userId);
+    const followingIds = getFollowingIds(st.userId);
+    const activeIds = st.tab === 'following' ? followingIds : followerIds;
+    const users = activeIds.map(getUser).filter(Boolean);
+
+    titleEl.textContent = `@${targetUser ? targetUser.username : 'Profil'}`;
+    body.innerHTML = `
+      <div class="target-toggle" style="margin-bottom:14px">
+        <button type="button" class="target-toggle-btn${st.tab === 'followers' ? ' active' : ''}" data-fl-tab="followers">Follower (${followerIds.length})</button>
+        <button type="button" class="target-toggle-btn${st.tab === 'following' ? ' active' : ''}" data-fl-tab="following">Folgt (${followingIds.length})</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:380px;overflow-y:auto">
+        ${
+          users.length === 0
+            ? `<div class="muted" style="padding:20px 6px;text-align:center">${
+                st.tab === 'followers' ? 'Noch keine Follower.' : 'Folgt aktuell noch niemandem.'
+              }</div>`
+            : users
+                .map((u) => {
+                  const fCount = getFollowerCount(u.id);
+                  return `
+                    <div class="user-list-row">
+                      <button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">
+                        ${avatarHtml(u, 'sm')}
+                        <div style="min-width:0">
+                          <div class="user-list-name">
+                            <span>@${esc(u.username)}</span>
+                            ${isFollowedByUser(u.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
+                          </div>
+                          <div class="user-list-sub">${fCount} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                        </div>
+                      </button>
+                      ${followButtonHtml(u.id)}
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
+    body.querySelectorAll('[data-fl-tab]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        st.tab = btn.dataset.flTab;
+        renderUserListModal();
+      })
+    );
+  } else if (st.mode === 'newChat') {
+    const q = (st.query || '').trim().toLowerCase();
+    const candidates = state.users
+      .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+      .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+      .sort((a, b) => Number(isFollowingUser(b.id)) - Number(isFollowingUser(a.id)) || getFollowerCount(b.id) - getFollowerCount(a.id));
+
+    titleEl.textContent = 'Neuer Chat';
+    body.innerHTML = `
+      <div class="form-field" style="margin-bottom:12px">
+        <input type="search" id="userListSearchInput" class="input-dark" placeholder="@Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto">
+        ${
+          candidates.length === 0
+            ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine passenden Nutzer für Direktnachrichten gefunden.</div>`
+            : candidates
+                .map((u) => `
+                  <div class="user-list-row">
+                    <button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">
+                      ${avatarHtml(u, 'sm')}
+                      <div style="min-width:0">
+                        <div class="user-list-name">
+                          <span>@${esc(u.username)}</span>
+                          ${isFollowingUser(u.id) ? `<span class="follows-you-pill">Gefolgt</span>` : ''}
+                        </div>
+                        <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                      </div>
+                    </button>
+                    <button type="button" class="btn btn-sm btn-primary" data-pick-chat-user="${esc(u.id)}">Chat</button>
+                  </div>
+                `)
+                .join('')
+        }
+      </div>
+    `;
+    const searchInput = byId('userListSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        const pos = e.target.selectionStart;
+        st.query = e.target.value;
+        renderUserListModal();
+        const again = byId('userListSearchInput');
+        if (again) {
+          again.focus();
+          try { again.setSelectionRange(pos, pos); } catch (_) {}
+        }
+      });
+    }
+    body.querySelectorAll('[data-pick-chat-user]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        byId('userListModal').classList.add('hidden');
+        startOrOpenChatWith(btn.dataset.pickChatUser);
+      })
+    );
+  }
+}
+
 function isArtworkHiddenBySafety(aw) {
   if (!aw) return true;
   if (aw.uploader_id === state.activeUserId) return false;
@@ -470,6 +660,7 @@ function applyBootstrap(data) {
   state.reports = data.reports || [];
   state.moderationOpenCount = Number(data.moderation_open_count || 0);
   state.savedArtworks = data.saved_artworks || [];
+  state.follows = data.follows || [];
   state.mutedConversationIds = data.muted_conversation_ids || [];
   state.safety = data.safety || { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
   state.facets = data.facets || { styles: [], surfaces: [], statuses: [] };
@@ -1920,7 +2111,7 @@ function renderPendingApprovalBannerHtml(artwork) {
       <div>
         <strong>Vorgeschlagene Änderung: ${esc(statusLabel(sr.proposed_status))}</strong>
         <div class="muted" style="margin-top:2px;font-size:12px">
-          @${esc(requester ? requester.username : 'nutzer')}: „${esc(sr.reason)}“
+          ${requester ? `<button type="button" class="mention-link" data-open-profile="${esc(requester.id)}">@${esc(requester.username)}</button>` : '@nutzer'}: „${esc(sr.reason)}“
         </div>
       </div>
       ${
@@ -1949,7 +2140,7 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
         <h3>${esc(artwork.title)}</h3>
         <span class="subtle-meta">${formatDateDE(artwork.captured_at)}</span>
       </div>
-      ${artwork.description ? `<p class="muted" style="margin-top:6px">${esc(artwork.description)}</p>` : ''}
+      ${artwork.description ? `<p class="muted" style="margin-top:6px">${linkifyUserMentionsHtml(artwork.description)}</p>` : ''}
       <div class="tag-row" style="margin-top:10px">
         <button class="pill-tag" data-filter-style="${esc(artwork.style)}">${esc(artwork.style)}</button>
         <button class="pill-tag" data-filter-surface="${esc(artwork.surface)}">${esc(artwork.surface)}</button>
@@ -1982,11 +2173,14 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
             ? `<div style="font-weight:500;font-size:13px">Anonym</div>`
             : uploader
             ? `
-          <button class="entity-link" data-open-profile="${esc(uploader.id)}">
-            ${avatarHtml(uploader, 'sm')}
-            <span>@${esc(uploader.username)}</span>
-          </button>
-          <div><span class="subtle-tag">${isOwnArtwork(artwork, uploader.id) ? 'Eigenes Werk' : 'Fotografiert'}</span></div>
+          <div class="drawer-uploader-row">
+            <button class="entity-link" data-open-profile="${esc(uploader.id)}">
+              ${avatarHtml(uploader, 'sm')}
+              <span>@${esc(uploader.username)}</span>
+            </button>
+            ${followButtonHtml(uploader.id)}
+          </div>
+          <div><span class="subtle-tag">${isOwnArtwork(artwork, uploader.id) ? 'Eigenes Werk' : 'Fotografiert'} · ${getFollowerCount(uploader.id)} Follower</span></div>
         `
             : ''
         }
@@ -2078,7 +2272,6 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
   byId('reportArtworkBtn')?.addEventListener('click', () => openReportModal({ type: 'ARTWORK', artworkId: artwork.id }));
   byId('deleteArtworkBtn')?.addEventListener('click', () => confirmDeleteArtwork(artwork));
 
-  container.querySelectorAll('[data-open-profile]').forEach((el) => el.addEventListener('click', () => openUserProfile(el.dataset.openProfile)));
   container.querySelectorAll('[data-filter-style]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ style: el.dataset.filterStyle })));
   container.querySelectorAll('[data-filter-surface]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ surface: el.dataset.filterSurface })));
   container.querySelectorAll('[data-filter-tag]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ tag: el.dataset.filterTag })));
@@ -2424,7 +2617,7 @@ function renderCommentThread(comment, allComments) {
         </button>
         <span class="subtle-meta">${formatDateDE(comment.created_at)}</span>
       </div>
-      <p class="comment-body">${esc(comment.content)}</p>
+      <p class="comment-body">${linkifyUserMentionsHtml(comment.content)}</p>
       <div class="comment-footer">
         <button type="button" class="text-link" data-reply-to="${esc(comment.id)}">Antworten</button>
         <span class="comment-safety-actions">
@@ -2460,7 +2653,7 @@ function renderCommentThread(comment, allComments) {
               </button>
               <span class="subtle-meta">${formatDateDE(r.created_at)}</span>
             </div>
-            <p class="comment-body">${esc(r.content)}</p>
+            <p class="comment-body">${linkifyUserMentionsHtml(r.content)}</p>
             <div class="comment-footer" style="margin-top:4px">
               <span class="comment-safety-actions">
                 ${!rIsMe ? `<button type="button" class="comment-safety-btn" data-report-comment="${esc(r.id)}">Melden</button>` : ''}
@@ -2547,7 +2740,7 @@ async function toggleDmPrivacy(allowDms) {
 
 // ==================== VIEW 2: EXPLORE ====================
 function jumpToExploreFilter(partial) {
-  state.exploreFilters = { query: '', style: 'ALL', surface: 'ALL', status: 'ALL', minRating: 0, artistId: null, tag: null, sort: 'newest', ...partial };
+  state.exploreFilters = { query: '', style: 'ALL', surface: 'ALL', status: 'ALL', minRating: 0, artistId: null, tag: null, followingOnly: false, sort: 'newest', ...partial };
   switchView('explore');
   renderExplore();
 }
@@ -2575,18 +2768,28 @@ function renderExplore() {
   document.querySelectorAll('[data-ex-status]').forEach((b) => b.addEventListener('click', () => { state.exploreFilters.status = b.dataset.exStatus; renderExplore(); }));
 
   const activeChips = [];
+  if (isSignedIn()) {
+    const myFollowingCount = getFollowingCount(state.activeUserId);
+    activeChips.push(`<button class="btn-chip${f.followingOnly ? ' active' : ''}" id="toggleFollowingOnlyExploreBtn">Gefolgt (${myFollowingCount})</button>`);
+  }
   if (f.artistId) {
     const ar = getArtist(f.artistId);
     activeChips.push(`<button class="btn-chip active" id="clearArtistFilter">${esc(ar ? ar.name : f.artistId)} ✕</button>`);
   }
   if (f.tag) activeChips.push(`<button class="btn-chip active" id="clearTagFilter">#${esc(f.tag)} ✕</button>`);
   byId('exploreActiveTags').innerHTML = activeChips.join('');
+  byId('toggleFollowingOnlyExploreBtn')?.addEventListener('click', () => {
+    state.exploreFilters.followingOnly = !state.exploreFilters.followingOnly;
+    renderExplore();
+  });
   byId('clearArtistFilter')?.addEventListener('click', () => { state.exploreFilters.artistId = null; renderExplore(); });
   byId('clearTagFilter')?.addEventListener('click', () => { state.exploreFilters.tag = null; renderExplore(); });
 
+  const myFollowingSet = f.followingOnly && isSignedIn() ? new Set(getFollowingIds(state.activeUserId)) : null;
   const q = f.query.trim().toLowerCase();
   let list = state.artworks.filter((aw) => {
     if (isArtworkHiddenBySafety(aw)) return false;
+    if (myFollowingSet && (!aw.uploader_id || aw.anonymous_upload || !myFollowingSet.has(aw.uploader_id))) return false;
     if (f.style !== 'ALL' && aw.style !== f.style) return false;
     if (f.surface !== 'ALL' && aw.surface !== f.surface) return false;
     if (f.status !== 'ALL' && aw.status !== f.status) return false;
@@ -2597,8 +2800,10 @@ function renderExplore() {
       const spot = getSpot(aw.spot_id);
       const line = getTransitLine(aw.transit_line_id);
       const artist = getArtist(aw.artist_id);
+      const up = !aw.anonymous_upload ? getUser(aw.uploader_id) : null;
       const hay = [
         aw.title, aw.description, aw.style, aw.surface, ...(aw.tags || []),
+        up ? `@${up.username} ${up.username}` : '',
         spot ? `${spot.address_label} ${spot.district} ${spot.city || ''}` : '',
         line ? `${line.city || ''} ${line.code} ${line.name} ${(line.stations || []).join(' ')}` : '',
         artist ? `${artist.name} ${artist.crew || ''}` : ''
@@ -2640,7 +2845,12 @@ function renderExplore() {
 }
 
 function wireCardGridActions(container, list) {
-  container.querySelectorAll('[data-open-artwork]').forEach((card) => card.addEventListener('click', () => openArtworkOnMap(card.dataset.openArtwork)));
+  container.querySelectorAll('[data-open-artwork]').forEach((card) =>
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('[data-open-profile], [data-toggle-follow], [data-save-card], [data-zoom-artwork]')) return;
+      openArtworkOnMap(card.dataset.openArtwork);
+    })
+  );
   container.querySelectorAll('[data-zoom-artwork]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2660,6 +2870,7 @@ function renderArtworkCard(aw) {
   const spot = aw.spot_id ? getSpot(aw.spot_id) : null;
   const line = aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
   const artist = getArtist(aw.artist_id);
+  const uploader = !aw.anonymous_upload && aw.uploader_id ? getUser(aw.uploader_id) : null;
   const savedRec = getSavedRecord(aw.id);
   const locationLabel = line
     ? `${line.city ? line.city + ' · ' : ''}${line.code}`
@@ -2684,7 +2895,11 @@ function renderArtworkCard(aw) {
         <div class="art-card-title">${esc(aw.title)}</div>
         <div class="art-card-loc">${esc(locationLabel)}</div>
         <div class="art-card-footer">
-          <span>${esc(artist ? artist.name : aw.style)}</span>
+          ${
+            uploader
+              ? `<button type="button" class="card-user-link" data-open-profile="${esc(uploader.id)}">@${esc(uploader.username)}</button>`
+              : `<span>${esc(artist ? artist.name : aw.style)}</span>`
+          }
           <span>★ ${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}</span>
         </div>
       </div>
@@ -2739,15 +2954,15 @@ function renderMessages() {
   byId('mobileUnreadBadge').textContent = String(totalUnread);
   byId('mobileUnreadBadge').classList.toggle('hidden', totalUnread === 0);
 
-  if (!state.activeConversationId && convs.length > 0) {
+  if (!state.activeConversationId && !state.draftChatRecipientId && convs.length > 0) {
     state.activeConversationId = convs[0].conv.id;
   }
 
-  byId('dmLayout').classList.toggle('mobile-thread-open', Boolean(state.mobileThreadOpen && state.activeConversationId));
+  byId('dmLayout').classList.toggle('mobile-thread-open', Boolean(state.mobileThreadOpen && (state.activeConversationId || state.draftChatRecipientId)));
 
   const listEl = byId('dmConversationList');
   if (convs.length === 0) {
-    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats.</div>`;
+    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats. Klicke auf „Neuer Chat“ oder wähle einen Nutzer.</div>`;
   } else {
     listEl.innerHTML = convs
       .map(({ conv, lastMsg, otherUser, unread, blocked, chatMuted }) => {
@@ -2759,7 +2974,7 @@ function renderMessages() {
             : lastMsg.body
           : 'Neuer Chat';
         return `
-          <button class="dm-conv-item${state.activeConversationId === conv.id ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
+          <button class="dm-conv-item${state.activeConversationId === conv.id && !state.draftChatRecipientId ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
             ${avatarHtml(otherUser)}
             <div class="dm-conv-info">
               <div class="dm-conv-top">
@@ -2779,6 +2994,7 @@ function renderMessages() {
 }
 
 async function selectConversation(convId) {
+  state.draftChatRecipientId = null;
   state.activeConversationId = convId;
   state.mobileThreadOpen = true;
   state.dmInfoOpen = false;
@@ -2794,67 +3010,99 @@ async function selectConversation(convId) {
 
 function renderActiveThread(convs) {
   const panel = byId('dmThreadPanel');
-  const current = convs.find((c) => c.conv.id === state.activeConversationId);
-  if (!current) {
-    panel.innerHTML = `<div class="dm-empty">Wähle einen Chat aus oder teile einen Beitrag von der Karte.</div>`;
+  const current = state.draftChatRecipientId ? null : convs.find((c) => c.conv.id === state.activeConversationId);
+  const draftUser = !current && state.draftChatRecipientId ? getUser(state.draftChatRecipientId) : null;
+
+  if (!current && !draftUser) {
+    panel.innerHTML = `<div class="dm-empty">Wähle einen Chat aus, starte einen neuen Chat oder teile einen Beitrag von der Karte.</div>`;
     return;
   }
 
-  const { conv, msgs, otherUser, blocked, chatMuted } = current;
+  const isDraft = Boolean(draftUser);
+  const conv = current ? current.conv : null;
+  const msgs = current ? current.msgs : [];
+  const otherUser = current ? current.otherUser : draftUser;
+  if (!otherUser) {
+    panel.innerHTML = `<div class="dm-empty">Dieser Nutzer ist nicht mehr verfügbar.</div>`;
+    return;
+  }
+  const blocked = current ? current.blocked : isUserBlocked(otherUser.id);
+  const chatMuted = current ? current.chatMuted : false;
   const blockedByMe = isUserBlockedByMe(otherUser.id);
   const sharedArtworksInChat = msgs.map((m) => (m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null)).filter(Boolean);
+  const otherFollowers = getFollowerCount(otherUser.id);
 
   panel.innerHTML = `
     <div class="dm-thread-header">
-      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0">
         <button class="icon-close mobile-only-btn" id="dmMobileBackBtn" aria-label="Zurück">${SVG.back}</button>
-        ${avatarHtml(otherUser)}
-        <div style="min-width:0">
-          <div style="font-weight:600;font-size:14px">@${esc(otherUser.username)}</div>
-          <div class="subtle-meta">${blocked ? 'Blockiert' : chatMuted ? 'Stummgeschaltet' : `${sharedArtworksInChat.length} geteilte Beiträge`}</div>
-        </div>
+        <button type="button" class="dm-user-trigger" data-open-profile="${esc(otherUser.id)}" title="Profil von @${esc(otherUser.username)} öffnen">
+          ${avatarHtml(otherUser)}
+          <div style="min-width:0">
+            <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
+              <span>@${esc(otherUser.username)}</span>
+              ${isFollowedByUser(otherUser.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
+            </div>
+            <div class="subtle-meta">${
+              blocked
+                ? 'Blockiert · Profil öffnen'
+                : chatMuted
+                  ? 'Stummgeschaltet · Profil öffnen'
+                  : `${otherFollowers} Follower · Profil öffnen`
+            }</div>
+          </div>
+        </button>
       </div>
       <div class="safety-actions-bar">
-        <button class="btn btn-sm ${state.dmInfoOpen ? 'btn-primary' : 'btn-ghost'}" id="toggleDmInfoBtn">
-          ${SVG.info}<span>Infos</span>
-        </button>
+        ${followButtonHtml(otherUser.id)}
+        ${
+          !isDraft
+            ? `<button class="btn btn-sm ${state.dmInfoOpen ? 'btn-primary' : 'btn-ghost'}" id="toggleDmInfoBtn">
+                 ${SVG.info}<span>Infos</span>
+               </button>`
+            : ''
+        }
       </div>
     </div>
 
     <div class="dm-thread-body-split">
       <div class="dm-thread-main">
         <div class="dm-messages" id="dmMessagesScroll">
-          ${msgs
-            .map((m) => {
-              const mine = m.sender_id === state.activeUserId;
-              const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
-              const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
-              const sharedLine = sharedAw && sharedAw.transit_line_id ? getTransitLine(sharedAw.transit_line_id) : null;
-              const locText = sharedLine ? `${sharedLine.city ? sharedLine.city + ' · ' : ''}${sharedLine.code}` : sharedSpot ? sharedSpot.address_label.split(',')[0] : '';
-              return `
-                <div class="msg-bubble${mine ? ' mine' : ''}">
-                  ${m.body ? `<div>${esc(m.body)}</div>` : ''}
-                  ${
-                    sharedAw
-                      ? `
-                    <button class="shared-artwork-card" data-jump-shared="${esc(sharedAw.id)}">
-                      <img src="${esc(sharedAw.thumbnail_url)}" alt="${esc(sharedAw.title)}" />
-                      <div class="shared-aw-info">
-                        <div class="shared-aw-title">${esc(sharedAw.title)}</div>
-                        <div class="shared-aw-sub">${esc(locText)} · ${statusLabel(sharedAw.status)}</div>
+          ${
+            msgs.length === 0
+              ? `<div class="dm-empty" style="padding:36px 16px">Schreibe deine erste Nachricht an <strong>@${esc(otherUser.username)}</strong>.</div>`
+              : msgs
+                  .map((m) => {
+                    const mine = m.sender_id === state.activeUserId;
+                    const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
+                    const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
+                    const sharedLine = sharedAw && sharedAw.transit_line_id ? getTransitLine(sharedAw.transit_line_id) : null;
+                    const locText = sharedLine ? `${sharedLine.city ? sharedLine.city + ' · ' : ''}${sharedLine.code}` : sharedSpot ? sharedSpot.address_label.split(',')[0] : '';
+                    return `
+                      <div class="msg-bubble${mine ? ' mine' : ''}">
+                        ${m.body ? `<div>${linkifyUserMentionsHtml(m.body)}</div>` : ''}
+                        ${
+                          sharedAw
+                            ? `
+                          <button class="shared-artwork-card" data-jump-shared="${esc(sharedAw.id)}">
+                            <img src="${esc(sharedAw.thumbnail_url)}" alt="${esc(sharedAw.title)}" />
+                            <div class="shared-aw-info">
+                              <div class="shared-aw-title">${esc(sharedAw.title)}</div>
+                              <div class="shared-aw-sub">${esc(locText)} · ${statusLabel(sharedAw.status)}</div>
+                            </div>
+                          </button>
+                        `
+                            : ''
+                        }
+                        <div class="msg-meta">
+                          <span>${formatTimeShort(m.created_at)}</span>
+                          ${mine ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
+                        </div>
                       </div>
-                    </button>
-                  `
-                      : ''
-                  }
-                  <div class="msg-meta">
-                    <span>${formatTimeShort(m.created_at)}</span>
-                    ${mine ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
+                    `;
+                  })
+                  .join('')
+          }
         </div>
 
         ${
@@ -2864,7 +3112,7 @@ function renderActiveThread(convs) {
             ? `<div class="dm-composer" style="justify-content:center;color:var(--text-muted)">@${esc(otherUser.username)} empfängt aktuell keine Nachrichten.</div>`
             : `
           <form class="dm-composer" id="dmComposerForm">
-            <input type="text" id="dmMessageInput" class="input-dark" placeholder="Nachricht schreiben…" autocomplete="off" />
+            <input type="text" id="dmMessageInput" class="input-dark" placeholder="Nachricht an @${esc(otherUser.username)} schreiben…" autocomplete="off" />
             <button type="submit" class="btn btn-primary">Senden</button>
           </form>
         `
@@ -2872,7 +3120,7 @@ function renderActiveThread(convs) {
       </div>
 
       ${
-        state.dmInfoOpen
+        !isDraft && state.dmInfoOpen
           ? `
         <aside class="dm-info-panel">
           <div style="display:flex;align-items:center;justify-content:space-between">
@@ -2902,7 +3150,7 @@ function renderActiveThread(convs) {
 
           <div class="dm-info-section">
             <div class="option-menu-list">
-              <button class="option-menu-btn" id="dmInfoProfileBtn"><span>Profil @${esc(otherUser.username)}</span><span>→</span></button>
+              <button class="option-menu-btn" data-open-profile="${esc(otherUser.id)}"><span>Profil @${esc(otherUser.username)} (${otherFollowers} Follower)</span><span>→</span></button>
               <button class="option-menu-btn" id="dmInfoReportBtn"><span>Nutzer melden</span><span>→</span></button>
               <button class="option-menu-btn danger" id="dmInfoBlockBtn"><span>${blockedByMe ? 'Blockierung aufheben' : 'Nutzer blockieren'}</span></button>
               <button class="option-menu-btn danger" id="dmInfoDeleteChatBtn"><span>Chat löschen</span></button>
@@ -2916,22 +3164,24 @@ function renderActiveThread(convs) {
   `;
 
   const scrollBox = byId('dmMessagesScroll');
-  scrollBox.scrollTop = scrollBox.scrollHeight;
+  if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
 
   byId('dmMobileBackBtn')?.addEventListener('click', () => {
     state.mobileThreadOpen = false;
     state.dmInfoOpen = false;
+    state.draftChatRecipientId = null;
     renderMessages();
   });
-  byId('toggleDmInfoBtn').addEventListener('click', () => { state.dmInfoOpen = !state.dmInfoOpen; renderMessages(); });
+  byId('toggleDmInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = !state.dmInfoOpen; renderMessages(); });
   byId('closeDmInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = false; renderMessages(); });
   panel.querySelectorAll('[data-jump-shared]').forEach((btn) => btn.addEventListener('click', () => openArtworkOnMap(btn.dataset.jumpShared)));
 
-  byId('dmToggleChatMuteBtn')?.addEventListener('click', () => toggleChatMute(conv.id, !chatMuted));
-  byId('dmInfoProfileBtn')?.addEventListener('click', () => openUserProfile(otherUser.id));
-  byId('dmInfoReportBtn')?.addEventListener('click', () => openReportModal({ type: 'USER', userId: otherUser.id }));
-  byId('dmInfoBlockBtn')?.addEventListener('click', () => (blockedByMe ? unblockUser(otherUser.id) : confirmBlockUser(otherUser.id)));
-  byId('dmInfoDeleteChatBtn')?.addEventListener('click', () => confirmDeleteConversation(conv.id, otherUser.username));
+  if (conv) {
+    byId('dmToggleChatMuteBtn')?.addEventListener('click', () => toggleChatMute(conv.id, !chatMuted));
+    byId('dmInfoReportBtn')?.addEventListener('click', () => openReportModal({ type: 'USER', userId: otherUser.id }));
+    byId('dmInfoBlockBtn')?.addEventListener('click', () => (blockedByMe ? unblockUser(otherUser.id) : confirmBlockUser(otherUser.id)));
+    byId('dmInfoDeleteChatBtn')?.addEventListener('click', () => confirmDeleteConversation(conv.id, otherUser.username));
+  }
   panel.querySelectorAll('[data-chat-media-idx]').forEach((tile) => tile.addEventListener('click', () => openLightbox(sharedArtworksInChat, Number(tile.dataset.chatMediaIdx))));
 
   byId('dmComposerForm')?.addEventListener('submit', async (e) => {
@@ -2941,19 +3191,40 @@ function renderActiveThread(convs) {
     if (!body) return;
     input.value = '';
     try {
-      const res = await api('/api/messages', { method: 'POST', body: JSON.stringify({ conversation_id: conv.id, body }) });
+      const payload = isDraft
+        ? { recipient_id: otherUser.id, body }
+        : { conversation_id: conv.id, body };
+      const res = await api('/api/messages', { method: 'POST', body: JSON.stringify(payload) });
+      state.draftChatRecipientId = null;
+      state.activeConversationId = res.conversation_id;
       applyBootstrap(res.state);
     } catch (err) { toast(err.message, true); }
   });
 }
 
 // ==================== VIEW 4: PROFILE ====================
-function openUserProfile(userId) {
+function openUserProfile(userId, { fromPopState = false } = {}) {
+  const target = getUser(userId);
+  if (!target) {
+    toast('Profil nicht gefunden.', true);
+    return;
+  }
+  if (state.activeView !== 'profile') {
+    state.profileReturnView = state.activeView;
+  }
   state.profileUserId = userId;
   const ownCount = state.artworks.filter((aw) => isOwnArtwork(aw, userId)).length;
   state.profileTab = ownCount > 0 ? 'own' : 'found';
-  switchView('profile');
+  switchView('profile', { skipHistory: true });
   renderProfile();
+
+  if (!fromPopState && window.history?.pushState) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('profile', target.username);
+      window.history.pushState({ view: 'profile', profileUserId: userId }, '', url.toString());
+    } catch (_) {}
+  }
 }
 
 function openForeignProfileOptionsModal(user) {
@@ -3054,7 +3325,10 @@ function renderProfile() {
   const allUploads = state.artworks.filter((a) => a.uploader_id === user.id && (isMe || !a.anonymous_upload));
   const ownArt = allUploads.filter((a) => isOwnArtwork(a, user.id));
   const foundArt = allUploads.filter((a) => !isOwnArtwork(a, user.id));
-  const uniqueLocations = new Set(allUploads.map((a) => a.spot_id || a.transit_line_id)).size;
+  const followerCount = getFollowerCount(user.id);
+  const followingCount = getFollowingCount(user.id);
+  const followsMe = !isMe && isFollowedByUser(user.id);
+  const returnViewLabels = { map: 'Zur Karte', explore: 'Zu Entdecken', messages: 'Zurück zum Chat', admin: 'Zum Admin-Center' };
 
   const savedItems = isMe
     ? state.savedArtworks
@@ -3070,6 +3344,13 @@ function renderProfile() {
     state.profileTab === 'own' ? ownArt : state.profileTab === 'saved' ? filteredSavedArtworks : foundArt;
 
   container.innerHTML = `
+    ${
+      !isMe && state.profileReturnView
+        ? `<div class="profile-back-bar">
+             <button type="button" class="btn btn-sm btn-ghost" id="profileBackBtn">${SVG.back}<span>${esc(returnViewLabels[state.profileReturnView] || 'Zurück')}</span></button>
+           </div>`
+        : ''
+    }
     ${
       !isMe && blockedAny
         ? `<div class="safety-banner">
@@ -3093,17 +3374,25 @@ function renderProfile() {
         <div style="min-width:0">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <h1 style="font-size:21px">@${esc(user.username)}</h1>
+            ${user.role === 'ADMIN' || user.role === 'MODERATOR' ? `<span class="role-badge ${esc(user.role)}">${esc(user.role)}</span>` : ''}
+            ${followsMe ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
             ${linkedArtist ? `<span class="pill-tag" style="cursor:default">${esc(linkedArtist.name)}</span>` : ''}
           </div>
-          <p class="muted" style="margin-top:4px;max-width:520px">${esc(user.bio)}</p>
+          <p class="muted" style="margin-top:4px;max-width:520px">${linkifyUserMentionsHtml(user.bio)}</p>
         </div>
       </div>
 
       <div style="display:flex;flex-direction:column;align-items:flex-end;gap:12px">
         <div class="profile-stats">
-          <div class="stat-block"><div class="stat-val">${ownArt.length}</div><div class="stat-label">Eigene</div></div>
-          <div class="stat-block"><div class="stat-val">${foundArt.length}</div><div class="stat-label">Gefunden</div></div>
-          <div class="stat-block"><div class="stat-val">${isMe ? savedItems.length : uniqueLocations}</div><div class="stat-label">${isMe ? 'Gespeichert' : 'Orte'}</div></div>
+          <div class="stat-block"><div class="stat-val">${allUploads.length}</div><div class="stat-label">Beiträge</div></div>
+          <button type="button" class="stat-block stat-block-btn" data-open-follows="${esc(user.id)}" data-follows-tab="followers">
+            <div class="stat-val">${followerCount}</div>
+            <div class="stat-label">Follower</div>
+          </button>
+          <button type="button" class="stat-block stat-block-btn" data-open-follows="${esc(user.id)}" data-follows-tab="following">
+            <div class="stat-val">${followingCount}</div>
+            <div class="stat-label">Folgt</div>
+          </button>
         </div>
 
         <div class="safety-actions-bar">
@@ -3111,7 +3400,8 @@ function renderProfile() {
             isMe
               ? `<button class="btn btn-primary btn-sm" id="profileUploadBtn">Beitrag erstellen</button>`
               : `
-                ${!blockedAny && user.allow_dms !== 'NONE' ? `<button class="btn btn-primary btn-sm" id="messageProfileUserBtn">Nachricht</button>` : ''}
+                ${followButtonHtml(user.id)}
+                ${!blockedAny && user.allow_dms !== 'NONE' ? `<button class="btn btn-ghost btn-sm" id="messageProfileUserBtn">Nachricht</button>` : ''}
                 <button class="btn btn-ghost btn-sm" id="openForeignOptionsBtn" aria-label="Optionen">${SVG.more}<span>Optionen</span></button>
               `
           }
@@ -3172,6 +3462,11 @@ function renderProfile() {
   if (artGrid) wireCardGridActions(artGrid, visibleArtList);
 
   byId('messageProfileUserBtn')?.addEventListener('click', () => startOrOpenChatWith(user.id));
+  byId('profileBackBtn')?.addEventListener('click', () => {
+    const dest = state.profileReturnView || 'map';
+    state.profileReturnView = null;
+    switchView(dest);
+  });
   byId('profileUploadBtn')?.addEventListener('click', () => openUploadModal());
   byId('openForeignOptionsBtn')?.addEventListener('click', () => openForeignProfileOptionsModal(user));
   byId('bannerUnblockBtn')?.addEventListener('click', () => unblockUser(user.id));
@@ -3330,7 +3625,7 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
         ${
           blockedUsers.length === 0
             ? `<div class="muted">Niemand blockiert.</div>`
-            : blockedUsers.map((u) => `<div class="safety-list-item"><div style="display:flex;align-items:center;gap:8px">${avatarHtml(u, 'sm')} <span>@${esc(u.username)}</span></div><button class="btn btn-sm btn-ghost" data-safety-unblock="${esc(u.id)}">Aufheben</button></div>`).join('')
+            : blockedUsers.map((u) => `<div class="safety-list-item"><button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">${avatarHtml(u, 'sm')} <span class="user-list-name">@${esc(u.username)}</span></button><button class="btn btn-sm btn-ghost" data-safety-unblock="${esc(u.id)}">Aufheben</button></div>`).join('')
         }
       </div>
 
@@ -3339,7 +3634,7 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
         ${
           mutedUsers.length === 0
             ? `<div class="muted">Niemand stummgeschaltet.</div>`
-            : mutedUsers.map((u) => `<div class="safety-list-item"><div style="display:flex;align-items:center;gap:8px">${avatarHtml(u, 'sm')} <span>@${esc(u.username)}</span></div><button class="btn btn-sm btn-ghost" data-safety-unmute="${esc(u.id)}">Aufheben</button></div>`).join('')
+            : mutedUsers.map((u) => `<div class="safety-list-item"><button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">${avatarHtml(u, 'sm')} <span class="user-list-name">@${esc(u.username)}</span></button><button class="btn btn-sm btn-ghost" data-safety-unmute="${esc(u.id)}">Aufheben</button></div>`).join('')
         }
       </div>
 
@@ -3410,26 +3705,25 @@ function confirmDeleteAccount() {
 
 async function startOrOpenChatWith(recipientId) {
   if (!requireSignedIn('Melde dich an, um Direktnachrichten zu senden.')) return;
+  if (!recipientId || recipientId === state.activeUserId) return;
   let existing = state.conversations.find((c) => c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(recipientId));
   if (existing) {
+    state.draftChatRecipientId = null;
     state.activeConversationId = existing.id;
     state.mobileThreadOpen = true;
     switchView('messages');
     selectConversation(existing.id);
+    setTimeout(() => byId('dmMessageInput')?.focus(), 50);
     return;
   }
-  try {
-    const res = await api('/api/messages', {
-      method: 'POST',
-      body: JSON.stringify({ recipient_id: recipientId, body: 'Hey!' })
-    });
-    state.activeConversationId = res.conversation_id;
-    state.mobileThreadOpen = true;
-    applyBootstrap(res.state);
-    switchView('messages');
-  } catch (err) {
-    toast(err.message, true);
-  }
+  // Sauberer Entwurfs-Chat statt ungefragter automatischer „Hey!“-Nachricht
+  state.activeConversationId = null;
+  state.draftChatRecipientId = recipientId;
+  state.mobileThreadOpen = true;
+  state.dmInfoOpen = false;
+  switchView('messages');
+  renderMessages();
+  setTimeout(() => byId('dmMessageInput')?.focus(), 50);
 }
 
 // ==================== GLOBAL SEARCH ====================
@@ -3509,7 +3803,7 @@ function renderSearchDropdown(data) {
         ${avatarHtml(u, 'sm')}
         <div class="search-item-main">
           <div class="search-item-title">@${esc(u.username)}</div>
-          <div class="search-item-sub">${esc(u.bio)}</div>
+          <div class="search-item-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
         </div>
       </button>
     `
@@ -4466,12 +4760,13 @@ function renderTopbar() {
   });
 }
 
-function switchView(viewName) {
+function switchView(viewName, { skipHistory = false } = {}) {
   if (viewName === 'admin' && !isModeratorUser()) {
     toast('Kein Zugriff: Nur für Administratoren & Moderatoren.', true);
     viewName = 'map';
   }
   state.activeView = viewName;
+  byId('exploreSidebar')?.classList.remove('open');
   document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
   if (viewName === 'map' && state.map && !state.useFallbackMap) {
@@ -4488,6 +4783,15 @@ function switchView(viewName) {
   if (viewName === 'messages') renderMessages();
   if (viewName === 'admin') {
     loadAdminOverview();
+  }
+  if (!skipHistory && window.history?.pushState) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('profile');
+      if (viewName === 'map') url.searchParams.delete('view');
+      else url.searchParams.set('view', viewName);
+      window.history.pushState({ view: viewName, profileUserId: viewName === 'profile' ? state.profileUserId : null }, '', url.toString());
+    } catch (_) {}
   }
 }
 
@@ -4704,10 +5008,10 @@ function renderAdminView() {
                   return `
                     <div class="admin-row${u.is_suspended ? ' suspended' : ''}">
                       <div class="admin-row-main">
-                        ${avatarHtml(u, 'md')}
+                        <button type="button" class="user-list-identity" style="flex:0 0 auto" data-open-profile="${esc(u.id)}">${avatarHtml(u, 'md')}</button>
                         <div class="admin-row-info">
                           <div class="admin-row-title">
-                            <span>@${esc(u.username)}</span>
+                            <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(u.id)}">@${esc(u.username)}</button>
                             <span class="role-badge ${esc(u.role)}">${esc(u.role)}</span>
                             <span class="${u.is_suspended ? 'status-pill-suspended' : 'status-pill-active'}">${u.is_suspended ? 'GESPERRT' : 'AKTIV'}</span>
                             ${isSelf ? `<span class="subtle-meta">(Du)</span>` : ''}
@@ -4772,7 +5076,7 @@ function renderAdminView() {
                     <div class="admin-row">
                       <div class="admin-row-info" style="flex:1">
                         <div class="admin-row-title">
-                          <span>@${esc(c.username)}</span>
+                          <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(c.user_id)}">@${esc(c.username)}</button>
                           <span class="subtle-meta">zu „${esc(c.artwork_title || c.artwork_id)}“ · ${formatDateDE(c.created_at)}</span>
                         </div>
                         <div style="font-size:13px">${esc(c.content)}</div>
@@ -5124,6 +5428,7 @@ function bindStaticEvents() {
   document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.dataset.view === 'profile') {
+        state.profileReturnView = null;
         state.profileUserId = state.activeUserId;
         renderProfile();
       }
@@ -5249,12 +5554,67 @@ function bindStaticEvents() {
   byId('exploreSort').addEventListener('change', (e) => { state.exploreFilters.sort = e.target.value; renderExplore(); });
   byId('resetExploreFiltersBtn').addEventListener('click', () => jumpToExploreFilter({}));
 
-  byId('newChatBtn').addEventListener('click', () => {
-    if (!requireSignedIn('Melde dich an, um einen Chat zu starten.')) return;
-    const others = state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id));
-    const next = others.find((u) => !state.conversations.some((c) => c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(u.id))) || others[0];
-    if (next) startOrOpenChatWith(next.id);
-    else toast('Aktuell sind noch keine anderen Nutzer verfügbar.', true);
+  byId('newChatBtn').addEventListener('click', () => openNewChatModal());
+
+  // Globale delegierte Klick-Handler für native Profil-, Follow- & Rechts-Navigation überall in der App
+  document.addEventListener('click', (e) => {
+    const followBtn = e.target.closest('[data-toggle-follow]');
+    if (followBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleFollowUser(followBtn.dataset.toggleFollow);
+      return;
+    }
+    const followListBtn = e.target.closest('[data-open-follows]');
+    if (followListBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openFollowListModal(followListBtn.dataset.openFollows, followListBtn.dataset.followsTab || 'followers');
+      return;
+    }
+    const profTrigger = e.target.closest('[data-open-profile]');
+    if (profTrigger) {
+      e.preventDefault();
+      e.stopPropagation();
+      const uid = profTrigger.dataset.openProfile;
+      if (uid) {
+        document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+        byId('searchDropdown')?.classList.add('hidden');
+        byId('userSwitcherMenu')?.classList.add('hidden');
+        openUserProfile(uid);
+      }
+      return;
+    }
+    const legalTrigger = e.target.closest('[data-open-legal]');
+    if (legalTrigger) {
+      e.preventDefault();
+      openLegalModal(legalTrigger.dataset.openLegal || 'privacy');
+    }
+  });
+
+  // Browser Zurück/Vorwärts nativ unterstützen
+  window.addEventListener('popstate', (e) => {
+    const st = e.state;
+    if (st && st.view === 'profile' && st.profileUserId) {
+      openUserProfile(st.profileUserId, { fromPopState: true });
+      return;
+    }
+    if (st && st.view) {
+      if (st.view === 'profile') state.profileUserId = state.activeUserId;
+      switchView(st.view, { skipHistory: true });
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const profName = params.get('profile');
+    if (profName) {
+      const target = state.users.find((u) => u.username.toLowerCase() === profName.toLowerCase());
+      if (target) {
+        openUserProfile(target.id, { fromPopState: true });
+        return;
+      }
+    }
+    const v = params.get('view');
+    switchView(['map', 'explore', 'messages', 'profile', 'admin'].includes(v) ? v : 'map', { skipHistory: true });
   });
 
   // Auth, Consent Gate & Legal triggers
@@ -5263,13 +5623,6 @@ function bindStaticEvents() {
   byId('openLoginBtn').addEventListener('click', () => openAuthModal('login'));
   byId('openRegisterBtn').addEventListener('click', () => openAuthModal('register'));
   byId('openLegalBtn').addEventListener('click', () => openLegalModal('privacy'));
-  document.addEventListener('click', (e) => {
-    const trigger = e.target.closest('[data-open-legal]');
-    if (trigger) {
-      e.preventDefault();
-      openLegalModal(trigger.dataset.openLegal || 'privacy');
-    }
-  });
 
   document.querySelectorAll('[data-auth-tab]').forEach((btn) => btn.addEventListener('click', () => setAuthModalTab(btn.dataset.authTab)));
   document.querySelectorAll('[data-legal-tab]').forEach((btn) => btn.addEventListener('click', () => renderLegalTab(btn.dataset.legalTab)));

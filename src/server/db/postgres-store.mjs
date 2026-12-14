@@ -197,7 +197,7 @@ export class PostgresStore {
   }
 
   async exportUserData(userId) {
-    const [userRows, artworksRows, commentsRows, ratingsRows, savedRows, reportsRows, msgRows] = await Promise.all([
+    const [userRows, artworksRows, commentsRows, ratingsRows, savedRows, reportsRows, msgRows, followingRows, followerRows] = await Promise.all([
       this.q(
         `SELECT id, username, bio, avatar_color, role, allow_dms, terms_accepted_at, terms_version, created_at
          FROM users WHERE id = $1 LIMIT 1`,
@@ -208,7 +208,9 @@ export class PostgresStore {
       this.q(`SELECT artwork_id, score, created_at FROM ratings WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
       this.q(`SELECT artwork_id, list_name, created_at FROM saved_artworks WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
       this.q(`SELECT id, target_type, artwork_id, comment_id, reported_user_id, reason, details, status, created_at FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC`, [userId]),
-      this.q(`SELECT id, conversation_id, body, shared_artwork_id, created_at FROM messages WHERE sender_id = $1 ORDER BY created_at DESC`, [userId])
+      this.q(`SELECT id, conversation_id, body, shared_artwork_id, created_at FROM messages WHERE sender_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT following_id, created_at FROM user_follows WHERE follower_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT follower_id, created_at FROM user_follows WHERE following_id = $1 ORDER BY created_at DESC`, [userId])
     ]);
     return {
       exported_at: new Date().toISOString(),
@@ -218,22 +220,25 @@ export class PostgresStore {
       comments: commentsRows,
       ratings: ratingsRows,
       saved_artworks: savedRows,
+      following: followingRows,
+      followers: followerRows,
       reports: reportsRows,
       sent_messages: msgRows
     };
   }
 
   async getBootstrapState(viewerId = null) {
-    const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows] =
+    const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows, followsRows] =
       await Promise.all([
-        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users ORDER BY created_at DESC LIMIT 500`),
+        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
         this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
         this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
         this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`),
         this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings`),
-        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`)
+        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`),
+        this.q(`SELECT follower_id, following_id, created_at FROM user_follows ORDER BY created_at DESC LIMIT 5000`)
       ]);
 
     const currentUserRow = viewerId ? usersRows.find((u) => u.id === viewerId) || (await this.getUserById(viewerId)) : null;
@@ -440,6 +445,13 @@ export class PostgresStore {
       status_requests: statusRequests,
       reports,
       saved_artworks: savedArtworks,
+      follows: followsRows
+        .filter((f) => !blockedSet.has(f.follower_id) && !blockedSet.has(f.following_id))
+        .map((f) => ({
+          follower_id: f.follower_id,
+          following_id: f.following_id,
+          created_at: toIsoTs(f.created_at)
+        })),
       muted_conversation_ids: mutedConversationIds,
       moderation_open_count: moderationOpenCount,
       safety,
@@ -961,6 +973,55 @@ export class PostgresStore {
       `INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2) ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
       [userId, targetId]
     );
+    await this.q(
+      `DELETE FROM user_follows
+       WHERE (follower_id = $1 AND following_id = $2)
+          OR (follower_id = $2 AND following_id = $1)`,
+      [userId, targetId]
+    );
+  }
+
+  async toggleFollowUser(followerId, targetUserId) {
+    if (!targetUserId || followerId === targetUserId) {
+      throw Object.assign(new Error('Du kannst dir nicht selbst folgen.'), { statusCode: 400 });
+    }
+    if (await this.isBlockedBetween(followerId, targetUserId)) {
+      throw Object.assign(new Error('Folgen nicht möglich: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+    }
+    const target = await this.getUserById(targetUserId);
+    if (!target || target.is_suspended) {
+      throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
+
+    const existing = await this.q(
+      `SELECT 1 FROM user_follows WHERE follower_id = $1 AND following_id = $2 LIMIT 1`,
+      [followerId, targetUserId]
+    );
+
+    let following = false;
+    if (existing.length > 0) {
+      await this.q(`DELETE FROM user_follows WHERE follower_id = $1 AND following_id = $2`, [followerId, targetUserId]);
+      following = false;
+    } else {
+      await this.q(
+        `INSERT INTO user_follows (follower_id, following_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [followerId, targetUserId]
+      );
+      following = true;
+    }
+
+    const [counts] = await this.q(
+      `SELECT
+         (SELECT COUNT(*)::int FROM user_follows WHERE following_id = $1) AS follower_count,
+         (SELECT COUNT(*)::int FROM user_follows WHERE follower_id = $1) AS following_count`,
+      [targetUserId]
+    );
+    return {
+      following,
+      target_user_id: targetUserId,
+      follower_count: Number(counts?.follower_count || 0),
+      following_count: Number(counts?.following_count || 0)
+    };
   }
 
   async unblockUser(userId, targetId) {
