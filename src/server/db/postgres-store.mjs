@@ -266,13 +266,15 @@ export class PostgresStore {
         modOpenRows
       ] = await Promise.all([
         this.q(
-          `SELECT cp.conversation_id, cp.user_id, cp.is_muted, c.created_at
+          `SELECT cp.conversation_id, cp.user_id, cp.is_muted, COALESCE(cp.role, 'MEMBER') AS role,
+                  cp.last_read_at, c.is_group, c.title, c.avatar_color, c.created_by, c.created_at
            FROM conversation_participants cp
            JOIN conversations c ON c.id = cp.conversation_id
            WHERE cp.conversation_id IN (
              SELECT conversation_id FROM conversation_participants
              WHERE user_id = $1 AND deleted_at IS NULL
-           )`,
+           )
+           ORDER BY cp.joined_at ASC, cp.user_id ASC`,
           [currentUser.id]
         ),
         this.q(
@@ -314,13 +316,24 @@ export class PostgresStore {
         if (!convMap.has(p.conversation_id)) {
           convMap.set(p.conversation_id, {
             id: p.conversation_id,
+            is_group: Boolean(p.is_group),
+            title: p.title || '',
+            avatar_color: p.avatar_color || '#38bdf8',
+            created_by: p.created_by || null,
             participant_ids: [],
+            admin_ids: [],
+            my_last_read_at: null,
             created_at: toIsoTs(p.created_at)
           });
         }
-        convMap.get(p.conversation_id).participant_ids.push(p.user_id);
-        if (p.user_id === currentUser.id && p.is_muted) {
-          mutedConversationIds.push(p.conversation_id);
+        const entry = convMap.get(p.conversation_id);
+        entry.participant_ids.push(p.user_id);
+        if (p.role === 'ADMIN' || (p.is_group && p.created_by && p.user_id === p.created_by)) {
+          if (!entry.admin_ids.includes(p.user_id)) entry.admin_ids.push(p.user_id);
+        }
+        if (p.user_id === currentUser.id) {
+          entry.my_last_read_at = toIsoTs(p.last_read_at);
+          if (p.is_muted) mutedConversationIds.push(p.conversation_id);
         }
       }
       conversations = Array.from(convMap.values());
@@ -894,46 +907,62 @@ export class PostgresStore {
   async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId }) {
     let targetUserId = recipientId || null;
     let convId = conversationId || null;
+    let isGroup = false;
 
     if (convId) {
+      const convRows = await this.q(`SELECT id, is_group FROM conversations WHERE id = $1 LIMIT 1`, [convId]);
+      if (convRows.length === 0) {
+        throw Object.assign(new Error('Chat nicht gefunden oder bereits gelöscht.'), { statusCode: 404 });
+      }
+      isGroup = Boolean(convRows[0].is_group);
       const parts = await this.q(`SELECT user_id FROM conversation_participants WHERE conversation_id = $1`, [convId]);
       if (!parts.some((p) => p.user_id === senderId)) {
         throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
       }
-      targetUserId = parts.find((p) => p.user_id !== senderId)?.user_id || null;
+      if (!isGroup) {
+        targetUserId = parts.find((p) => p.user_id !== senderId)?.user_id || null;
+      }
     }
 
-    if (!targetUserId || targetUserId === senderId) {
-      throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
-    }
-    if (await this.isBlockedBetween(senderId, targetUserId)) {
-      throw Object.assign(new Error('Nachricht blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
-    }
-    const targetUser = await this.getUserById(targetUserId);
-    if (!targetUser) throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
-    if (targetUser.allow_dms === 'NONE') {
-      throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
-    }
+    if (!isGroup) {
+      if (!targetUserId || targetUserId === senderId) {
+        throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
+      }
+      if (await this.isBlockedBetween(senderId, targetUserId)) {
+        throw Object.assign(new Error('Nachricht blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+      }
+      const targetUser = await this.getUserById(targetUserId);
+      if (!targetUser || targetUser.is_suspended) {
+        throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
+      }
+      if (targetUser.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
+      }
 
-    if (!convId) {
-      const existing = await this.q(
-        `SELECT cp1.conversation_id
-         FROM conversation_participants cp1
-         JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
-         WHERE cp1.user_id = $1 AND cp2.user_id = $2
-         LIMIT 1`,
-        [senderId, targetUserId]
-      );
-      if (existing.length > 0) {
-        convId = existing[0].conversation_id;
-        await this.q(`UPDATE conversation_participants SET deleted_at = NULL WHERE conversation_id = $1`, [convId]);
-      } else {
-        convId = randomId('conv');
-        await this.q(`INSERT INTO conversations (id) VALUES ($1)`, [convId]);
-        await this.q(
-          `INSERT INTO conversation_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`,
-          [convId, senderId, targetUserId]
+      if (!convId) {
+        const existing = await this.q(
+          `SELECT cp1.conversation_id
+           FROM conversation_participants cp1
+           JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
+           JOIN conversations c ON c.id = cp1.conversation_id
+           WHERE COALESCE(c.is_group, FALSE) = FALSE
+             AND cp1.user_id = $1
+             AND cp2.user_id = $2
+           LIMIT 1`,
+          [senderId, targetUserId]
         );
+        if (existing.length > 0) {
+          convId = existing[0].conversation_id;
+          await this.q(`UPDATE conversation_participants SET deleted_at = NULL WHERE conversation_id = $1`, [convId]);
+        } else {
+          convId = randomId('conv');
+          await this.q(`INSERT INTO conversations (id, is_group) VALUES ($1, FALSE)`, [convId]);
+          await this.q(
+            `INSERT INTO conversation_participants (conversation_id, user_id, role, last_read_at)
+             VALUES ($1, $2, 'MEMBER', NOW()), ($1, $3, 'MEMBER', NULL)`,
+            [convId, senderId, targetUserId]
+          );
+        }
       }
     }
 
@@ -944,10 +973,172 @@ export class PostgresStore {
        RETURNING id, conversation_id, sender_id, body, shared_artwork_id, read_at, created_at`,
       [msgId, convId, senderId, body, sharedArtworkId || null]
     );
+    await this.q(
+      `UPDATE conversation_participants SET last_read_at = NOW(), deleted_at = NULL WHERE conversation_id = $1 AND user_id = $2`,
+      [convId, senderId]
+    );
     return { message: msg, conversation_id: convId };
   }
 
+  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8' }) {
+    const uniqueOthers = [...new Set((Array.isArray(memberIds) ? memberIds : []).map(String).filter((id) => id && id !== creatorId))];
+    if (uniqueOthers.length === 0) {
+      throw Object.assign(new Error('Wähle mindestens ein Mitglied für die Gruppe aus.'), { statusCode: 400 });
+    }
+    if (uniqueOthers.length > 49) {
+      throw Object.assign(new Error('Eine Gruppe kann maximal 50 Mitglieder haben.'), { statusCode: 400 });
+    }
+
+    const validMembers = [];
+    for (const uid of uniqueOthers) {
+      const u = await this.getUserById(uid);
+      if (!u || u.is_suspended) continue;
+      if (u.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${u.username} erlaubt keine Direktnachrichten oder Gruppeneinladungen.`), { statusCode: 403 });
+      }
+      if (await this.isBlockedBetween(creatorId, uid)) {
+        throw Object.assign(new Error(`@${u.username} kann wegen einer Blockierung nicht hinzugefügt werden.`), { statusCode: 403 });
+      }
+      validMembers.push(u.id);
+    }
+    if (validMembers.length === 0) {
+      throw Object.assign(new Error('Keine gültigen Mitglieder ausgewählt.'), { statusCode: 400 });
+    }
+
+    const convId = randomId('grp');
+    await this.q(
+      `INSERT INTO conversations (id, is_group, title, avatar_color, created_by)
+       VALUES ($1, TRUE, $2, $3, $4)`,
+      [convId, title, avatarColor || '#38bdf8', creatorId]
+    );
+    await this.q(
+      `INSERT INTO conversation_participants (conversation_id, user_id, role, last_read_at)
+       VALUES ($1, $2, 'ADMIN', NOW())`,
+      [convId, creatorId]
+    );
+    for (const uid of validMembers) {
+      await this.q(
+        `INSERT INTO conversation_participants (conversation_id, user_id, role)
+         VALUES ($1, $2, 'MEMBER')
+         ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+        [convId, uid]
+      );
+    }
+    return {
+      conversation_id: convId,
+      conversation: {
+        id: convId,
+        is_group: true,
+        title,
+        avatar_color: avatarColor || '#38bdf8',
+        created_by: creatorId,
+        participant_ids: [creatorId, ...validMembers],
+        admin_ids: [creatorId]
+      }
+    };
+  }
+
+  async updateGroupConversation(actorId, conversationId, { title, avatarColor, isSiteAdmin = false }) {
+    const convRows = await this.q(`SELECT id, is_group, title, avatar_color, created_by FROM conversations WHERE id = $1 LIMIT 1`, [conversationId]);
+    if (convRows.length === 0 || !convRows[0].is_group) {
+      throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    }
+    const conv = convRows[0];
+    const partRows = await this.q(
+      `SELECT role FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2 LIMIT 1`,
+      [conversationId, actorId]
+    );
+    const isGroupAdmin = partRows.length > 0 && (partRows[0].role === 'ADMIN' || conv.created_by === actorId);
+    if (!isGroupAdmin && !isSiteAdmin) {
+      throw Object.assign(new Error('Nur Gruppen-Admins können diese Gruppe bearbeiten.'), { statusCode: 403 });
+    }
+    const nextTitle = title !== undefined && title ? title : conv.title;
+    const nextColor = avatarColor || conv.avatar_color || '#38bdf8';
+    await this.q(`UPDATE conversations SET title = $2, avatar_color = $3 WHERE id = $1`, [conversationId, nextTitle, nextColor]);
+    return { id: conversationId, title: nextTitle, avatar_color: nextColor };
+  }
+
+  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false } = {}) {
+    const convRows = await this.q(`SELECT id, is_group, created_by FROM conversations WHERE id = $1 LIMIT 1`, [conversationId]);
+    if (convRows.length === 0 || !convRows[0].is_group) {
+      throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    }
+    const conv = convRows[0];
+    const parts = await this.q(`SELECT user_id, role FROM conversation_participants WHERE conversation_id = $1`, [conversationId]);
+    const actorPart = parts.find((p) => p.user_id === actorId);
+    const isGroupAdmin = Boolean(actorPart && (actorPart.role === 'ADMIN' || conv.created_by === actorId));
+    if (!isGroupAdmin && !isSiteAdmin) {
+      throw Object.assign(new Error('Nur Gruppen-Admins können Mitglieder hinzufügen.'), { statusCode: 403 });
+    }
+    const existingSet = new Set(parts.map((p) => p.user_id));
+    const toAdd = [...new Set((Array.isArray(userIds) ? userIds : []).map(String))].filter((uid) => uid && !existingSet.has(uid));
+    if (existingSet.size + toAdd.length > 50) {
+      throw Object.assign(new Error('Eine Gruppe kann maximal 50 Mitglieder haben.'), { statusCode: 400 });
+    }
+
+    const added = [];
+    for (const uid of toAdd) {
+      const u = await this.getUserById(uid);
+      if (!u || u.is_suspended) continue;
+      if (u.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${u.username} erlaubt keine Gruppeneinladungen.`), { statusCode: 403 });
+      }
+      if (await this.isBlockedBetween(actorId, uid)) {
+        throw Object.assign(new Error(`@${u.username} kann wegen einer Blockierung nicht hinzugefügt werden.`), { statusCode: 403 });
+      }
+      await this.q(
+        `INSERT INTO conversation_participants (conversation_id, user_id, role)
+         VALUES ($1, $2, 'MEMBER')
+         ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+        [conversationId, uid]
+      );
+      added.push(uid);
+    }
+    return { added };
+  }
+
+  async removeGroupMember(actorId, conversationId, targetUserId, { isSiteAdmin = false } = {}) {
+    const convRows = await this.q(`SELECT id, is_group, created_by FROM conversations WHERE id = $1 LIMIT 1`, [conversationId]);
+    if (convRows.length === 0 || !convRows[0].is_group) {
+      throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    }
+    const conv = convRows[0];
+    const parts = await this.q(`SELECT user_id, role FROM conversation_participants WHERE conversation_id = $1 ORDER BY joined_at ASC`, [conversationId]);
+    const actorPart = parts.find((p) => p.user_id === actorId);
+    const isSelf = actorId === targetUserId;
+    const isGroupAdmin = Boolean(actorPart && (actorPart.role === 'ADMIN' || conv.created_by === actorId));
+    if (!isSelf && !isGroupAdmin && !isSiteAdmin) {
+      throw Object.assign(new Error('Keine Berechtigung, dieses Mitglied zu entfernen.'), { statusCode: 403 });
+    }
+    if (!parts.some((p) => p.user_id === targetUserId)) {
+      throw Object.assign(new Error('Nutzer ist kein Mitglied dieser Gruppe.'), { statusCode: 404 });
+    }
+
+    await this.q(
+      `DELETE FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, targetUserId]
+    );
+    const remaining = parts.filter((p) => p.user_id !== targetUserId);
+    if (remaining.length === 0) {
+      await this.q(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+      return { ok: true, deleted_group: true };
+    }
+    if (!remaining.some((p) => p.role === 'ADMIN')) {
+      const nextAdmin = remaining[0].user_id;
+      await this.q(
+        `UPDATE conversation_participants SET role = 'ADMIN' WHERE conversation_id = $1 AND user_id = $2`,
+        [conversationId, nextAdmin]
+      );
+      await this.q(`UPDATE conversations SET created_by = $2 WHERE id = $1`, [conversationId, nextAdmin]);
+    }
+    return { ok: true, deleted_group: false };
+  }
+
   async markConversationRead(userId, conversationId) {
+    await this.q(
+      `UPDATE conversation_participants SET last_read_at = NOW() WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, userId]
+    );
     await this.q(
       `UPDATE messages SET read_at = NOW() WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL`,
       [conversationId, userId]
@@ -961,11 +1152,56 @@ export class PostgresStore {
     );
   }
 
-  async deleteConversationForUser(userId, conversationId) {
-    await this.q(
-      `UPDATE conversation_participants SET deleted_at = NOW() WHERE conversation_id = $1 AND user_id = $2`,
-      [conversationId, userId]
+  async deleteConversationForUser(userId, conversationId, { isSiteAdmin = false, mode = 'auto' } = {}) {
+    const convRows = await this.q(`SELECT id, is_group, created_by FROM conversations WHERE id = $1 LIMIT 1`, [conversationId]);
+    if (convRows.length === 0) return { ok: true, deleted: true };
+    const conv = convRows[0];
+    const parts = await this.q(`SELECT user_id, role FROM conversation_participants WHERE conversation_id = $1`, [conversationId]);
+    const myPart = parts.find((p) => p.user_id === userId);
+    if (!myPart && !isSiteAdmin) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
+
+    if (!conv.is_group) {
+      // Echtes Hard-Delete fuer 1:1-Chats: entfernt Konversation & ALLE Nachrichten dauerhaft!
+      await this.q(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+      return { ok: true, deleted: true };
+    }
+
+    const isGroupAdmin = Boolean(myPart && (myPart.role === 'ADMIN' || conv.created_by === userId));
+    if (mode === 'delete_all' && (isGroupAdmin || isSiteAdmin)) {
+      await this.q(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+      return { ok: true, deleted: true };
+    }
+    return this.removeGroupMember(userId, conversationId, userId, { isSiteAdmin });
+  }
+
+  async deleteMessage(userId, messageId, { isSiteAdmin = false } = {}) {
+    const rows = await this.q(
+      `SELECT m.id, m.conversation_id, m.sender_id, c.is_group, c.created_by
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.id = $1
+       LIMIT 1`,
+      [messageId]
     );
+    if (rows.length === 0) {
+      throw Object.assign(new Error('Nachricht nicht gefunden.'), { statusCode: 404 });
+    }
+    const msg = rows[0];
+    let allowed = msg.sender_id === userId || isSiteAdmin;
+    if (!allowed && msg.is_group) {
+      const p = await this.q(
+        `SELECT role FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2 LIMIT 1`,
+        [msg.conversation_id, userId]
+      );
+      if (p.length > 0 && (p[0].role === 'ADMIN' || msg.created_by === userId)) allowed = true;
+    }
+    if (!allowed) {
+      throw Object.assign(new Error('Du darfst nur deine eigenen Nachrichten löschen.'), { statusCode: 403 });
+    }
+    await this.q(`DELETE FROM messages WHERE id = $1`, [messageId]);
+    return { ok: true, id: messageId, conversation_id: msg.conversation_id };
   }
 
   async blockUser(userId, targetId) {
@@ -1171,15 +1407,17 @@ export class PostgresStore {
         LIMIT 500
       `),
       this.q(`
-        SELECT a.id, a.title, a.description, a.status, a.style, a.surface,
+        SELECT a.id, a.title, a.description, a.status, a.style, a.surface, a.tags, a.train_meta,
                a.image_url, a.thumbnail_url, a.captured_at, a.created_at,
                a.anonymous_upload, a.comments_disabled, a.rating_avg, a.rating_count,
                a.uploader_id, u.username AS uploader_username,
+               a.artist_id, ar.name AS artist_name,
                a.spot_id, s.address_label AS spot_label, s.district AS spot_district,
                a.transit_line_id, t.code AS transit_code, t.city AS transit_city,
                (SELECT COUNT(*)::int FROM comments c WHERE c.artwork_id = a.id) AS comment_count
         FROM artworks a
         LEFT JOIN users u ON u.id = a.uploader_id
+        LEFT JOIN artists ar ON ar.id = a.artist_id
         LEFT JOIN spots s ON s.id = a.spot_id
         LEFT JOIN transit_lines t ON t.id = a.transit_line_id
         ORDER BY a.created_at DESC
@@ -1234,6 +1472,8 @@ export class PostgresStore {
         status: a.status,
         style: a.style,
         surface: a.surface,
+        tags: Array.isArray(a.tags) ? a.tags : [],
+        train_meta: a.train_meta || null,
         image_url: a.image_url,
         thumbnail_url: a.thumbnail_url,
         captured_at: toIsoDate(a.captured_at),
@@ -1244,6 +1484,8 @@ export class PostgresStore {
         rating_count: Number(a.rating_count || 0),
         uploader_id: a.uploader_id || null,
         uploader_username: a.uploader_username || null,
+        artist_id: a.artist_id || null,
+        artist_name: a.artist_name || '',
         spot_id: a.spot_id || null,
         spot_label: a.spot_label || null,
         spot_district: a.spot_district || '',
@@ -1325,5 +1567,98 @@ export class PostgresStore {
     if (rows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     await this.q(`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = $1 AND state = 'PENDING'`, [artworkId]);
     return formatArtworkRow(rows[0], null);
+  }
+
+  async adminUpdateArtwork(artworkId, patch = {}) {
+    const existingRows = await this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+    if (existingRows.length === 0) {
+      throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
+    }
+    const cur = existingRows[0];
+
+    let nextArtistId = cur.artist_id || null;
+    if (patch.artistName !== undefined) {
+      const cleanedArtist = String(patch.artistName || '').trim();
+      if (!cleanedArtist) {
+        nextArtistId = null;
+      } else {
+        const lower = cleanedArtist.toLowerCase();
+        const found = await this.q(`SELECT id FROM artists WHERE name_lower = $1 LIMIT 1`, [lower]);
+        if (found.length > 0) {
+          nextArtistId = found[0].id;
+        } else {
+          nextArtistId = randomId('art');
+          await this.q(
+            `INSERT INTO artists (id, name, name_lower, crew, linked_user_id, bio) VALUES ($1, $2, $3, NULL, NULL, '')`,
+            [nextArtistId, cleanedArtist, lower]
+          );
+        }
+      }
+    }
+
+    let nextTrainMeta = cur.train_meta || null;
+    if (cur.transit_line_id && (patch.rollingStock !== undefined || patch.trainFormat !== undefined || patch.sightingStation !== undefined)) {
+      const base = cur.train_meta && typeof cur.train_meta === 'object' ? { ...cur.train_meta } : {};
+      if (patch.rollingStock !== undefined) base.rolling_stock = patch.rollingStock;
+      if (patch.trainFormat !== undefined) base.format = patch.trainFormat;
+      if (patch.sightingStation !== undefined) base.sighting_station = patch.sightingStation;
+      nextTrainMeta = base;
+    }
+
+    const nextTitle = patch.title !== undefined && patch.title ? patch.title : cur.title;
+    const nextDescription = patch.description !== undefined ? patch.description : cur.description || '';
+    const nextStyle = patch.style !== undefined && patch.style ? patch.style : cur.style;
+    const nextSurface = patch.surface !== undefined && patch.surface ? patch.surface : cur.surface;
+    const nextStatus = patch.status !== undefined && patch.status ? patch.status : cur.status;
+    const nextCapturedAt = patch.capturedAt !== undefined && patch.capturedAt ? patch.capturedAt : toIsoDate(cur.captured_at);
+    const nextTags = patch.tags !== undefined ? patch.tags : Array.isArray(cur.tags) ? cur.tags : [];
+    const nextCommentsDisabled = patch.commentsDisabled !== undefined ? Boolean(patch.commentsDisabled) : Boolean(cur.comments_disabled);
+    const nextAnonymousUpload = patch.anonymousUpload !== undefined ? Boolean(patch.anonymousUpload) : Boolean(cur.anonymous_upload);
+
+    const [updated] = await this.q(
+      `UPDATE artworks
+       SET title = $2,
+           description = $3,
+           style = $4,
+           surface = $5,
+           status = $6,
+           captured_at = $7,
+           artist_id = $8,
+           tags = $9::jsonb,
+           train_meta = $10::jsonb,
+           comments_disabled = $11,
+           anonymous_upload = $12
+       WHERE id = $1
+       RETURNING ${ARTWORK_COLUMNS}`,
+      [
+        artworkId,
+        nextTitle,
+        nextDescription,
+        nextStyle,
+        nextSurface,
+        nextStatus,
+        nextCapturedAt,
+        nextArtistId,
+        JSON.stringify(nextTags),
+        nextTrainMeta ? JSON.stringify(nextTrainMeta) : null,
+        nextCommentsDisabled,
+        nextAnonymousUpload
+      ]
+    );
+
+    if (cur.spot_id && (patch.spotAddressLabel !== undefined || patch.spotDistrict !== undefined)) {
+      const spRows = await this.q(`SELECT address_label, district FROM spots WHERE id = $1 LIMIT 1`, [cur.spot_id]);
+      if (spRows.length > 0) {
+        const nextLabel = patch.spotAddressLabel !== undefined && patch.spotAddressLabel ? patch.spotAddressLabel : spRows[0].address_label;
+        const nextDistrict = patch.spotDistrict !== undefined ? patch.spotDistrict : spRows[0].district || '';
+        await this.q(`UPDATE spots SET address_label = $2, district = $3 WHERE id = $1`, [cur.spot_id, nextLabel, nextDistrict]);
+      }
+    }
+
+    if (patch.status && patch.status !== cur.status) {
+      await this.q(`UPDATE status_requests SET state = 'APPROVED' WHERE artwork_id = $1 AND state = 'PENDING'`, [artworkId]);
+    }
+
+    return formatArtworkRow(updated, null);
   }
 }

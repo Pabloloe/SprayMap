@@ -252,9 +252,17 @@ export class LocalFileStore {
           .map((dc) => dc.conversation_id)
       );
 
-      conversations = this.data.conversations.filter(
-        (c) => c.participant_ids.includes(currentUser.id) && !deletedSet.has(c.id)
-      );
+      conversations = this.data.conversations
+        .filter((c) => c.participant_ids.includes(currentUser.id) && !deletedSet.has(c.id))
+        .map((c) => ({
+          ...c,
+          is_group: Boolean(c.is_group),
+          title: c.title || '',
+          avatar_color: c.avatar_color || '#38bdf8',
+          created_by: c.created_by || null,
+          admin_ids: Array.isArray(c.admin_ids) ? c.admin_ids : c.created_by ? [c.created_by] : [],
+          my_last_read_at: (c.last_read_by && c.last_read_by[currentUser.id]) || null
+        }));
       const convIdSet = new Set(conversations.map((c) => c.id));
       messages = this.data.messages.filter((m) => convIdSet.has(m.conversation_id));
 
@@ -676,39 +684,58 @@ export class LocalFileStore {
   async sendMessage(senderId, { recipientId, conversationId, body, sharedArtworkId }) {
     let targetId = recipientId || null;
     let convId = conversationId || null;
+    let convObj = null;
 
     if (convId) {
-      const conv = this.data.conversations.find((c) => c.id === convId);
-      if (!conv || !conv.participant_ids.includes(senderId)) {
+      convObj = this.data.conversations.find((c) => c.id === convId);
+      if (!convObj) {
+        throw Object.assign(new Error('Chat nicht gefunden oder bereits gelöscht.'), { statusCode: 404 });
+      }
+      if (!convObj.participant_ids.includes(senderId)) {
         throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
       }
-      targetId = conv.participant_ids.find((id) => id !== senderId);
-    }
-
-    if (!targetId || targetId === senderId) {
-      throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
-    }
-    if (this.isBlockedBetweenSync(senderId, targetId)) {
-      throw Object.assign(new Error('Nachricht blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
-    }
-    const targetUser = this.data.users.find((u) => u.id === targetId);
-    if (!targetUser) throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
-    if (targetUser.allow_dms === 'NONE') {
-      throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
-    }
-
-    if (!convId) {
-      let conv = this.data.conversations.find(
-        (c) => c.participant_ids.length === 2 && c.participant_ids.includes(senderId) && c.participant_ids.includes(targetId)
-      );
-      if (!conv) {
-        conv = { id: randomId('conv'), participant_ids: [senderId, targetId], created_at: new Date().toISOString() };
-        this.data.conversations.push(conv);
+      if (!convObj.is_group) {
+        targetId = convObj.participant_ids.find((id) => id !== senderId);
       }
-      convId = conv.id;
-      this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((dc) => dc.conversation_id !== convId);
     }
 
+    if (!convObj || !convObj.is_group) {
+      if (!targetId || targetId === senderId) {
+        throw Object.assign(new Error('Gültiger Empfänger erforderlich.'), { statusCode: 400 });
+      }
+      if (this.isBlockedBetweenSync(senderId, targetId)) {
+        throw Object.assign(new Error('Nachricht blockiert: Zwischen euch besteht eine Blockierung.'), { statusCode: 403 });
+      }
+      const targetUser = this.data.users.find((u) => u.id === targetId && !u.is_suspended);
+      if (!targetUser) throw Object.assign(new Error('Empfänger nicht gefunden.'), { statusCode: 404 });
+      if (targetUser.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${targetUser.username} hat Direktnachrichten deaktiviert.`), { statusCode: 403 });
+      }
+
+      if (!convId) {
+        convObj = this.data.conversations.find(
+          (c) => !c.is_group && c.participant_ids.length === 2 && c.participant_ids.includes(senderId) && c.participant_ids.includes(targetId)
+        );
+        if (!convObj) {
+          convObj = {
+            id: randomId('conv'),
+            is_group: false,
+            title: '',
+            avatar_color: '#38bdf8',
+            created_by: null,
+            participant_ids: [senderId, targetId],
+            admin_ids: [],
+            last_read_by: {},
+            created_at: new Date().toISOString()
+          };
+          this.data.conversations.push(convObj);
+        }
+        convId = convObj.id;
+        this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((dc) => dc.conversation_id !== convId);
+      }
+    }
+
+    const now = new Date().toISOString();
     const msg = {
       id: randomId('msg'),
       conversation_id: convId,
@@ -716,23 +743,141 @@ export class LocalFileStore {
       body,
       shared_artwork_id: sharedArtworkId || null,
       read_at: null,
-      created_at: new Date().toISOString()
+      created_at: now
     };
     this.data.messages.push(msg);
+    if (convObj) {
+      convObj.last_read_by = convObj.last_read_by || {};
+      convObj.last_read_by[senderId] = now;
+    }
     this.save();
     return { message: msg, conversation_id: convId };
   }
 
+  async createGroupConversation(creatorId, { title, memberIds = [], avatarColor = '#38bdf8' }) {
+    const uniqueOthers = [...new Set((Array.isArray(memberIds) ? memberIds : []).map(String).filter((id) => id && id !== creatorId))];
+    if (uniqueOthers.length === 0) {
+      throw Object.assign(new Error('Wähle mindestens ein Mitglied für die Gruppe aus.'), { statusCode: 400 });
+    }
+    if (uniqueOthers.length > 49) {
+      throw Object.assign(new Error('Eine Gruppe kann maximal 50 Mitglieder haben.'), { statusCode: 400 });
+    }
+    const validMembers = [];
+    for (const uid of uniqueOthers) {
+      const u = this.data.users.find((x) => x.id === uid && !x.is_suspended);
+      if (!u) continue;
+      if (u.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${u.username} erlaubt keine Direktnachrichten oder Gruppeneinladungen.`), { statusCode: 403 });
+      }
+      if (this.isBlockedBetweenSync(creatorId, uid)) {
+        throw Object.assign(new Error(`@${u.username} kann wegen einer Blockierung nicht hinzugefügt werden.`), { statusCode: 403 });
+      }
+      validMembers.push(u.id);
+    }
+    if (validMembers.length === 0) {
+      throw Object.assign(new Error('Keine gültigen Mitglieder ausgewählt.'), { statusCode: 400 });
+    }
+    const now = new Date().toISOString();
+    const conv = {
+      id: randomId('grp'),
+      is_group: true,
+      title,
+      avatar_color: avatarColor || '#38bdf8',
+      created_by: creatorId,
+      participant_ids: [creatorId, ...validMembers],
+      admin_ids: [creatorId],
+      last_read_by: { [creatorId]: now },
+      created_at: now
+    };
+    this.data.conversations.push(conv);
+    this.save();
+    return { conversation_id: conv.id, conversation: conv };
+  }
+
+  async updateGroupConversation(actorId, conversationId, { title, avatarColor, isSiteAdmin = false }) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId && c.is_group);
+    if (!conv) throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
+    if (!adminIds.includes(actorId) && !isSiteAdmin) {
+      throw Object.assign(new Error('Nur Gruppen-Admins können diese Gruppe bearbeiten.'), { statusCode: 403 });
+    }
+    if (title !== undefined && title) conv.title = title;
+    if (avatarColor) conv.avatar_color = avatarColor;
+    this.save();
+    return { id: conv.id, title: conv.title, avatar_color: conv.avatar_color };
+  }
+
+  async addGroupMembers(actorId, conversationId, userIds = [], { isSiteAdmin = false } = {}) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId && c.is_group);
+    if (!conv) throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
+    if (!adminIds.includes(actorId) && !isSiteAdmin) {
+      throw Object.assign(new Error('Nur Gruppen-Admins können Mitglieder hinzufügen.'), { statusCode: 403 });
+    }
+    const toAdd = [...new Set((Array.isArray(userIds) ? userIds : []).map(String))].filter(
+      (uid) => uid && !conv.participant_ids.includes(uid)
+    );
+    if (conv.participant_ids.length + toAdd.length > 50) {
+      throw Object.assign(new Error('Eine Gruppe kann maximal 50 Mitglieder haben.'), { statusCode: 400 });
+    }
+    const added = [];
+    for (const uid of toAdd) {
+      const u = this.data.users.find((x) => x.id === uid && !x.is_suspended);
+      if (!u) continue;
+      if (u.allow_dms === 'NONE') {
+        throw Object.assign(new Error(`@${u.username} erlaubt keine Gruppeneinladungen.`), { statusCode: 403 });
+      }
+      if (this.isBlockedBetweenSync(actorId, uid)) {
+        throw Object.assign(new Error(`@${u.username} kann wegen einer Blockierung nicht hinzugefügt werden.`), { statusCode: 403 });
+      }
+      conv.participant_ids.push(uid);
+      added.push(uid);
+    }
+    this.save();
+    return { added };
+  }
+
+  async removeGroupMember(actorId, conversationId, targetUserId, { isSiteAdmin = false } = {}) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId && c.is_group);
+    if (!conv) throw Object.assign(new Error('Gruppe nicht gefunden.'), { statusCode: 404 });
+    const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
+    const isSelf = actorId === targetUserId;
+    if (!isSelf && !adminIds.includes(actorId) && !isSiteAdmin) {
+      throw Object.assign(new Error('Keine Berechtigung, dieses Mitglied zu entfernen.'), { statusCode: 403 });
+    }
+    if (!conv.participant_ids.includes(targetUserId)) {
+      throw Object.assign(new Error('Nutzer ist kein Mitglied dieser Gruppe.'), { statusCode: 404 });
+    }
+    conv.participant_ids = conv.participant_ids.filter((id) => id !== targetUserId);
+    conv.admin_ids = adminIds.filter((id) => id !== targetUserId);
+    if (conv.participant_ids.length === 0) {
+      this.data.conversations = this.data.conversations.filter((c) => c.id !== conversationId);
+      this.data.messages = this.data.messages.filter((m) => m.conversation_id !== conversationId);
+      this.data.muted_conversations = this.data.muted_conversations.filter((mc) => mc.conversation_id !== conversationId);
+      this.save();
+      return { ok: true, deleted_group: true };
+    }
+    if (conv.admin_ids.length === 0) {
+      conv.admin_ids = [conv.participant_ids[0]];
+      conv.created_by = conv.participant_ids[0];
+    }
+    this.save();
+    return { ok: true, deleted_group: false };
+  }
+
   async markConversationRead(userId, conversationId) {
     const now = new Date().toISOString();
-    let changed = false;
+    const conv = this.data.conversations.find((c) => c.id === conversationId);
+    if (conv) {
+      conv.last_read_by = conv.last_read_by || {};
+      conv.last_read_by[userId] = now;
+    }
     for (const m of this.data.messages) {
       if (m.conversation_id === conversationId && m.sender_id !== userId && !m.read_at) {
         m.read_at = now;
-        changed = true;
       }
     }
-    if (changed) this.save();
+    this.save();
   }
 
   async setConversationMuted(userId, conversationId, muted) {
@@ -749,12 +894,45 @@ export class LocalFileStore {
     this.save();
   }
 
-  async deleteConversationForUser(userId, conversationId) {
-    this.data.deleted_conversations = (this.data.deleted_conversations || []).filter(
-      (dc) => !(dc.user_id === userId && dc.conversation_id === conversationId)
-    );
-    this.data.deleted_conversations.push({ user_id: userId, conversation_id: conversationId });
+  async deleteConversationForUser(userId, conversationId, { isSiteAdmin = false, mode = 'auto' } = {}) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId);
+    if (!conv) return { ok: true, deleted: true };
+    if (!conv.participant_ids.includes(userId) && !isSiteAdmin) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
+    if (!conv.is_group) {
+      // Echtes Hard-Delete fuer 1:1-Chats inkl. aller Nachrichten!
+      this.data.conversations = this.data.conversations.filter((c) => c.id !== conversationId);
+      this.data.messages = this.data.messages.filter((m) => m.conversation_id !== conversationId);
+      this.data.muted_conversations = this.data.muted_conversations.filter((mc) => mc.conversation_id !== conversationId);
+      this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((dc) => dc.conversation_id !== conversationId);
+      this.save();
+      return { ok: true, deleted: true };
+    }
+    const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
+    if (mode === 'delete_all' && (adminIds.includes(userId) || isSiteAdmin)) {
+      this.data.conversations = this.data.conversations.filter((c) => c.id !== conversationId);
+      this.data.messages = this.data.messages.filter((m) => m.conversation_id !== conversationId);
+      this.data.muted_conversations = this.data.muted_conversations.filter((mc) => mc.conversation_id !== conversationId);
+      this.save();
+      return { ok: true, deleted: true };
+    }
+    return this.removeGroupMember(userId, conversationId, userId, { isSiteAdmin });
+  }
+
+  async deleteMessage(userId, messageId, { isSiteAdmin = false } = {}) {
+    const idx = this.data.messages.findIndex((m) => m.id === messageId);
+    if (idx < 0) throw Object.assign(new Error('Nachricht nicht gefunden.'), { statusCode: 404 });
+    const msg = this.data.messages[idx];
+    const conv = this.data.conversations.find((c) => c.id === msg.conversation_id);
+    const adminIds = conv && conv.is_group ? (Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : []) : [];
+    const allowed = msg.sender_id === userId || isSiteAdmin || adminIds.includes(userId);
+    if (!allowed) {
+      throw Object.assign(new Error('Du darfst nur deine eigenen Nachrichten löschen.'), { statusCode: 403 });
+    }
+    this.data.messages.splice(idx, 1);
     this.save();
+    return { ok: true, id: messageId, conversation_id: msg.conversation_id };
   }
 
   async blockUser(userId, targetId) {
@@ -918,11 +1096,13 @@ export class LocalFileStore {
       })),
       artworks: this.data.artworks.map((a) => {
         const up = a.uploader_id ? this.data.users.find((u) => u.id === a.uploader_id) : null;
+        const ar = a.artist_id ? this.data.artists.find((x) => x.id === a.artist_id) : null;
         const sp = a.spot_id ? this.data.spots.find((s) => s.id === a.spot_id) : null;
         const tl = a.transit_line_id ? this.data.transit_lines.find((t) => t.id === a.transit_line_id) : null;
         return {
           ...a,
           uploader_username: up ? up.username : null,
+          artist_name: ar ? ar.name : '',
           spot_label: sp ? sp.address_label : null,
           spot_district: sp ? sp.district : '',
           transit_code: tl ? tl.code : null,
@@ -997,6 +1177,59 @@ export class LocalFileStore {
     for (const sr of this.data.status_requests) {
       if (sr.artwork_id === artworkId && sr.state === 'PENDING') sr.state = 'APPROVED';
     }
+    this.save();
+    return formatArtworkForViewer(aw, null);
+  }
+
+  async adminUpdateArtwork(artworkId, patch = {}) {
+    const aw = this.data.artworks.find((a) => a.id === artworkId);
+    if (!aw) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
+
+    if (patch.artistName !== undefined) {
+      const cleaned = String(patch.artistName || '').trim();
+      if (!cleaned) {
+        aw.artist_id = null;
+      } else {
+        let artist = this.data.artists.find((a) => a.name.toLowerCase() === cleaned.toLowerCase());
+        if (!artist) {
+          artist = { id: randomId('art'), name: cleaned, crew: null, linked_user_id: null, bio: '' };
+          this.data.artists.push(artist);
+        }
+        aw.artist_id = artist.id;
+      }
+    }
+    if (patch.title !== undefined && patch.title) aw.title = patch.title;
+    if (patch.description !== undefined) aw.description = patch.description;
+    if (patch.style !== undefined && patch.style) aw.style = patch.style;
+    if (patch.surface !== undefined && patch.surface) aw.surface = patch.surface;
+    if (patch.status !== undefined && patch.status) {
+      if (patch.status !== aw.status) {
+        for (const sr of this.data.status_requests) {
+          if (sr.artwork_id === artworkId && sr.state === 'PENDING') sr.state = 'APPROVED';
+        }
+      }
+      aw.status = patch.status;
+    }
+    if (patch.capturedAt !== undefined && patch.capturedAt) aw.captured_at = patch.capturedAt;
+    if (patch.tags !== undefined) aw.tags = patch.tags;
+    if (patch.commentsDisabled !== undefined) aw.comments_disabled = Boolean(patch.commentsDisabled);
+    if (patch.anonymousUpload !== undefined) aw.anonymous_upload = Boolean(patch.anonymousUpload);
+
+    if (aw.transit_line_id && (patch.rollingStock !== undefined || patch.trainFormat !== undefined || patch.sightingStation !== undefined)) {
+      aw.train_meta = aw.train_meta && typeof aw.train_meta === 'object' ? { ...aw.train_meta } : {};
+      if (patch.rollingStock !== undefined) aw.train_meta.rolling_stock = patch.rollingStock;
+      if (patch.trainFormat !== undefined) aw.train_meta.format = patch.trainFormat;
+      if (patch.sightingStation !== undefined) aw.train_meta.sighting_station = patch.sightingStation;
+    }
+
+    if (aw.spot_id && (patch.spotAddressLabel !== undefined || patch.spotDistrict !== undefined)) {
+      const sp = this.data.spots.find((s) => s.id === aw.spot_id);
+      if (sp) {
+        if (patch.spotAddressLabel !== undefined && patch.spotAddressLabel) sp.address_label = patch.spotAddressLabel;
+        if (patch.spotDistrict !== undefined) sp.district = patch.spotDistrict;
+      }
+    }
+
     this.save();
     return formatArtworkForViewer(aw, null);
   }

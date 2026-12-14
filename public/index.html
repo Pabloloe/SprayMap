@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -346,7 +346,10 @@
           <aside class="dm-sidebar">
             <div class="dm-sidebar-head">
               <h2>Nachrichten</h2>
-              <button class="btn btn-sm btn-ghost" id="newChatBtn">Neuer Chat</button>
+              <div class="dm-head-actions">
+                <button class="btn btn-sm btn-ghost" id="newGroupBtn" title="Neue Gruppe erstellen">Gruppe</button>
+                <button class="btn btn-sm btn-primary" id="newChatBtn">+ Chat</button>
+              </div>
             </div>
             <div class="dm-list" id="dmConversationList"></div>
           </aside>
@@ -669,7 +672,18 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL: USER LIST (FOLLOWER / FOLGT / NEUER CHAT) ==================== -->
+  <!-- ==================== MODAL: ADMIN UPLOAD BEARBEITEN ==================== -->
+  <div class="modal-backdrop hidden" id="adminEditModal">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2 id="adminEditModalTitle">Upload bearbeiten</h2>
+        <button class="icon-close" data-close-modal="adminEditModal" aria-label="Schließen">✕</button>
+      </div>
+      <div class="modal-body" id="adminEditModalBody"></div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: USER LIST (FOLLOWER / FOLGT / NEUER CHAT / GRUPPE) ==================== -->
   <div class="modal-backdrop hidden" id="userListModal">
     <div class="modal modal-sm">
       <div class="modal-header">
@@ -784,6 +798,6 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

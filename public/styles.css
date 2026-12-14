@@ -2699,6 +2699,128 @@ body[data-active-view="messages"] .legal-corner-bar {
   color: var(--text);
 }
 
+/* ==================== GROUP CHATS & SINGLE MESSAGE DELETE ==================== */
+.dm-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.group-avatar {
+  border-radius: 10px !important;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.group-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--blue);
+  flex-shrink: 0;
+}
+
+.friend-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(48, 164, 108, 0.16);
+  color: var(--green);
+  flex-shrink: 0;
+}
+
+.group-selected-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.group-member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(212, 255, 51, 0.14);
+  border: 1px solid rgba(212, 255, 51, 0.35);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.group-member-chip button {
+  background: none;
+  border: none;
+  padding: 0 2px;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.group-member-chip button:hover { color: #fff; }
+
+.user-list-row.selected {
+  border-color: rgba(212, 255, 51, 0.45);
+  background: rgba(212, 255, 51, 0.06);
+}
+
+.msg-sender-link {
+  background: none;
+  border: none;
+  padding: 0;
+  margin-bottom: -3px;
+  align-self: flex-start;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.msg-sender-link:hover { text-decoration: underline; }
+
+.msg-meta {
+  align-items: center;
+}
+.msg-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
+.msg-delete-btn {
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 5px;
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.65;
+  transition: color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+}
+.msg-bubble:hover .msg-delete-btn,
+.msg-delete-btn:focus-visible {
+  opacity: 1;
+}
+.msg-delete-btn:hover {
+  color: var(--red);
+  background: rgba(229, 72, 77, 0.12);
+}
+
 /* Final authoritative mobile overrides (guaranteed to win cascade over late component definitions) */
 @media (max-width: 899px) {
   .legal-corner-bar { display: none !important; }

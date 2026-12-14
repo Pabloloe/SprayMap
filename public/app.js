@@ -82,7 +82,10 @@ const SVG = {
   flag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>',
   more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="15 18 9 12 15 6"/></svg>',
-  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>'
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'
 };
 
 const state = {
@@ -348,6 +351,26 @@ function isFollowedByUser(targetId) {
   if (!state.activeUserId || !targetId || state.activeUserId === targetId) return false;
   return (state.follows || []).some((f) => f.follower_id === targetId && f.following_id === state.activeUserId);
 }
+function isMutualFriend(targetId) {
+  return isFollowingUser(targetId) && isFollowedByUser(targetId);
+}
+function isGroupAdmin(conv, userId = state.activeUserId) {
+  if (!conv || !conv.is_group || !userId) return false;
+  return (Array.isArray(conv.admin_ids) && conv.admin_ids.includes(userId)) || conv.created_by === userId;
+}
+function makeGroupInitials(title) {
+  const words = String(title || 'GR')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+  return String(title || 'GR').trim().slice(0, 2).toUpperCase() || 'GR';
+}
+function groupAvatarHtml(conv, sizeClass = '') {
+  const bg = conv?.avatar_color || '#38bdf8';
+  const initials = makeGroupInitials(conv?.title || 'Gruppe');
+  return `<span class="avatar-circle group-avatar ${sizeClass}" style="background:${esc(bg)};color:#101215" title="${esc(conv?.title || 'Gruppe')}">${esc(initials)}</span>`;
+}
 
 function followButtonHtml(targetUserId, extraClass = '') {
   if (!targetUserId || targetUserId === state.activeUserId || isUserBlocked(targetUserId)) return '';
@@ -394,12 +417,45 @@ function openFollowListModal(userId, tab = 'followers') {
   byId('userListModal').classList.remove('hidden');
 }
 
-function openNewChatModal() {
-  if (!requireSignedIn('Melde dich an, um einen Chat zu starten.')) return;
-  state.openUserListModalState = { mode: 'newChat', query: '' };
+function openNewChatModal(initialMode = 'newChat') {
+  if (!requireSignedIn('Melde dich an, um einen Chat oder eine Gruppe zu starten.')) return;
+  state.openUserListModalState = {
+    mode: initialMode === 'createGroup' ? 'createGroup' : 'newChat',
+    query: '',
+    groupTitle: '',
+    groupColor: AVATAR_SWATCHES[1],
+    selectedIds: []
+  };
+  renderUserListModal();
+  byId('userListModal').classList.remove('hidden');
+  setTimeout(() => (initialMode === 'createGroup' ? byId('groupTitleInput') : byId('userListSearchInput'))?.focus(), 40);
+}
+
+function openAddGroupMemberModal(convId) {
+  if (!requireSignedIn()) return;
+  state.openUserListModalState = {
+    mode: 'addGroupMember',
+    convId,
+    query: '',
+    selectedIds: []
+  };
   renderUserListModal();
   byId('userListModal').classList.remove('hidden');
   setTimeout(() => byId('userListSearchInput')?.focus(), 40);
+}
+
+function sortUsersByFriendship(list) {
+  return list.slice().sort((a, b) => {
+    const score = (u) => (isMutualFriend(u.id) ? 3 : isFollowingUser(u.id) ? 2 : isFollowedByUser(u.id) ? 1 : 0);
+    return score(b) - score(a) || getFollowerCount(b.id) - getFollowerCount(a.id) || a.username.localeCompare(b.username);
+  });
+}
+
+function userRelationBadgeHtml(uid) {
+  if (isMutualFriend(uid)) return `<span class="friend-pill">Freund</span>`;
+  if (isFollowingUser(uid)) return `<span class="follows-you-pill">Gefolgt</span>`;
+  if (isFollowedByUser(uid)) return `<span class="follows-you-pill">Folgt dir</span>`;
+  return '';
 }
 
 function renderUserListModal() {
@@ -437,7 +493,7 @@ function renderUserListModal() {
                         <div style="min-width:0">
                           <div class="user-list-name">
                             <span>@${esc(u.username)}</span>
-                            ${isFollowedByUser(u.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
+                            ${isMutualFriend(u.id) ? `<span class="friend-pill">Freund</span>` : isFollowedByUser(u.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
                           </div>
                           <div class="user-list-sub">${fCount} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
                         </div>
@@ -458,17 +514,22 @@ function renderUserListModal() {
     );
   } else if (st.mode === 'newChat') {
     const q = (st.query || '').trim().toLowerCase();
-    const candidates = state.users
-      .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
-      .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
-      .sort((a, b) => Number(isFollowingUser(b.id)) - Number(isFollowingUser(a.id)) || getFollowerCount(b.id) - getFollowerCount(a.id));
+    const candidates = sortUsersByFriendship(
+      state.users
+        .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+    );
 
     titleEl.textContent = 'Neuer Chat';
     body.innerHTML = `
+      <div class="target-toggle" style="margin-bottom:12px">
+        <button type="button" class="target-toggle-btn active" data-chat-modal-mode="newChat">Direktchat</button>
+        <button type="button" class="target-toggle-btn" data-chat-modal-mode="createGroup">Neue Gruppe</button>
+      </div>
       <div class="form-field" style="margin-bottom:12px">
         <input type="search" id="userListSearchInput" class="input-dark" placeholder="@Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
       </div>
-      <div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto">
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto">
         ${
           candidates.length === 0
             ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine passenden Nutzer für Direktnachrichten gefunden.</div>`
@@ -480,7 +541,7 @@ function renderUserListModal() {
                       <div style="min-width:0">
                         <div class="user-list-name">
                           <span>@${esc(u.username)}</span>
-                          ${isFollowingUser(u.id) ? `<span class="follows-you-pill">Gefolgt</span>` : ''}
+                          ${userRelationBadgeHtml(u.id)}
                         </div>
                         <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
                       </div>
@@ -492,6 +553,14 @@ function renderUserListModal() {
         }
       </div>
     `;
+    body.querySelectorAll('[data-chat-modal-mode]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        st.mode = btn.dataset.chatModalMode;
+        st.selectedIds = st.selectedIds || [];
+        st.groupColor = st.groupColor || AVATAR_SWATCHES[1];
+        renderUserListModal();
+      })
+    );
     const searchInput = byId('userListSearchInput');
     if (searchInput) {
       searchInput.addEventListener('input', (e) => {
@@ -511,6 +580,239 @@ function renderUserListModal() {
         startOrOpenChatWith(btn.dataset.pickChatUser);
       })
     );
+  } else if (st.mode === 'createGroup') {
+    const q = (st.query || '').trim().toLowerCase();
+    const selectedSet = new Set(st.selectedIds || []);
+    const candidates = sortUsersByFriendship(
+      state.users
+        .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+    );
+    const selectedUsers = (st.selectedIds || []).map(getUser).filter(Boolean);
+
+    titleEl.textContent = 'Neue Gruppe erstellen';
+    body.innerHTML = `
+      <div class="target-toggle" style="margin-bottom:12px">
+        <button type="button" class="target-toggle-btn" data-chat-modal-mode="newChat">Direktchat</button>
+        <button type="button" class="target-toggle-btn active" data-chat-modal-mode="createGroup">Neue Gruppe</button>
+      </div>
+      <form id="createGroupForm" style="display:flex;flex-direction:column;gap:11px">
+        <div class="form-field">
+          <label class="mini-label">Gruppenname *</label>
+          <input type="text" id="groupTitleInput" class="input-dark" maxlength="60" placeholder="z. B. Berlin Crew, Spot-Hunt…" value="${esc(st.groupTitle || '')}" required />
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Gruppenfarbe</label>
+          <div class="color-swatches">
+            ${AVATAR_SWATCHES.map(
+              (col) => `<button type="button" class="color-swatch${(st.groupColor || AVATAR_SWATCHES[1]) === col ? ' active' : ''}" data-grp-color="${col}" style="background:${col}" aria-label="Farbe ${col}"></button>`
+            ).join('')}
+          </div>
+        </div>
+        ${
+          selectedUsers.length > 0
+            ? `<div class="group-selected-chips">
+                ${selectedUsers
+                  .map(
+                    (u) => `<span class="group-member-chip">@${esc(u.username)} <button type="button" data-unpick-member="${esc(u.id)}" aria-label="Entfernen">×</button></span>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+        <div class="form-field">
+          <label class="mini-label">Freunde & Mitglieder auswählen (${selectedUsers.length} gewählt)</label>
+          <input type="search" id="userListSearchInput" class="input-dark" placeholder="Freunde oder @Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px;max-height:220px;overflow-y:auto">
+          ${
+            candidates.length === 0
+              ? `<div class="muted" style="padding:14px 6px;text-align:center">Keine passenden Nutzer gefunden.</div>`
+              : candidates
+                  .map((u) => {
+                    const picked = selectedSet.has(u.id);
+                    return `
+                      <div class="user-list-row${picked ? ' selected' : ''}">
+                        <div class="user-list-identity" style="cursor:pointer" data-toggle-grp-member="${esc(u.id)}">
+                          ${avatarHtml(u, 'sm')}
+                          <div style="min-width:0">
+                            <div class="user-list-name">
+                              <span>@${esc(u.username)}</span>
+                              ${userRelationBadgeHtml(u.id)}
+                            </div>
+                            <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                          </div>
+                        </div>
+                        <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-grp-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+        <button type="submit" class="btn btn-primary" id="createGroupSubmitBtn" ${selectedUsers.length === 0 ? 'disabled' : ''}>
+          Gruppe erstellen (${selectedUsers.length} ${selectedUsers.length === 1 ? 'Mitglied' : 'Mitglieder'})
+        </button>
+      </form>
+    `;
+
+    body.querySelectorAll('[data-chat-modal-mode]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        st.mode = btn.dataset.chatModalMode;
+        renderUserListModal();
+      })
+    );
+    byId('groupTitleInput')?.addEventListener('input', (e) => {
+      st.groupTitle = e.target.value;
+    });
+    body.querySelectorAll('[data-grp-color]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        st.groupColor = btn.dataset.grpColor;
+        renderUserListModal();
+      })
+    );
+    const searchInput = byId('userListSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        const pos = e.target.selectionStart;
+        st.query = e.target.value;
+        renderUserListModal();
+        const again = byId('userListSearchInput');
+        if (again) {
+          again.focus();
+          try { again.setSelectionRange(pos, pos); } catch (_) {}
+        }
+      });
+    }
+    const togglePick = (uid) => {
+      const list = new Set(st.selectedIds || []);
+      if (list.has(uid)) list.delete(uid);
+      else list.add(uid);
+      st.selectedIds = Array.from(list);
+      renderUserListModal();
+    };
+    body.querySelectorAll('[data-toggle-grp-member]').forEach((el) =>
+      el.addEventListener('click', () => togglePick(el.dataset.toggleGrpMember))
+    );
+    body.querySelectorAll('[data-unpick-member]').forEach((btn) =>
+      btn.addEventListener('click', () => togglePick(btn.dataset.unpickMember))
+    );
+
+    byId('createGroupForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = (st.groupTitle || byId('groupTitleInput')?.value || '').trim();
+      if (title.length < 2) return toast('Bitte gib einen Gruppennamen (mind. 2 Zeichen) ein.', true);
+      if (!st.selectedIds || st.selectedIds.length === 0) return toast('Bitte wähle mindestens ein Mitglied aus.', true);
+      const submitBtn = byId('createGroupSubmitBtn');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const res = await api('/api/conversations/group', {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            member_ids: st.selectedIds,
+            avatar_color: st.groupColor || AVATAR_SWATCHES[1]
+          })
+        });
+        byId('userListModal').classList.add('hidden');
+        state.draftChatRecipientId = null;
+        state.activeConversationId = res.conversation_id;
+        state.mobileThreadOpen = true;
+        state.dmInfoOpen = false;
+        applyBootstrap(res.state);
+        switchView('messages');
+        toast(`Gruppe „${title}“ erstellt.`);
+      } catch (err) {
+        toast(err.message, true);
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+  } else if (st.mode === 'addGroupMember') {
+    const conv = state.conversations.find((c) => c.id === st.convId);
+    if (!conv) {
+      byId('userListModal').classList.add('hidden');
+      return;
+    }
+    const existingSet = new Set(conv.participant_ids || []);
+    const selectedSet = new Set(st.selectedIds || []);
+    const q = (st.query || '').trim().toLowerCase();
+    const candidates = sortUsersByFriendship(
+      state.users
+        .filter((u) => !existingSet.has(u.id) && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+    );
+
+    titleEl.textContent = `Mitglieder hinzufügen · ${conv.title || 'Gruppe'}`;
+    body.innerHTML = `
+      <div class="form-field" style="margin-bottom:10px">
+        <input type="search" id="userListSearchInput" class="input-dark" placeholder="Freunde oder @Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;max-height:280px;overflow-y:auto;margin-bottom:12px">
+        ${
+          candidates.length === 0
+            ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine weiteren Nutzer zum Hinzufügen verfügbar.</div>`
+            : candidates
+                .map((u) => {
+                  const picked = selectedSet.has(u.id);
+                  return `
+                    <div class="user-list-row${picked ? ' selected' : ''}">
+                      <div class="user-list-identity" style="cursor:pointer" data-toggle-add-member="${esc(u.id)}">
+                        ${avatarHtml(u, 'sm')}
+                        <div style="min-width:0">
+                          <div class="user-list-name">
+                            <span>@${esc(u.username)}</span>
+                            ${userRelationBadgeHtml(u.id)}
+                          </div>
+                          <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                        </div>
+                      </div>
+                      <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-add-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="userListModal">Abbrechen</button>
+        <button type="button" class="btn btn-primary" id="confirmAddMembersBtn" ${selectedSet.size === 0 ? 'disabled' : ''}>Hinzufügen (${selectedSet.size})</button>
+      </div>
+    `;
+    body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('userListModal').classList.add('hidden'));
+    const searchInput = byId('userListSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        const pos = e.target.selectionStart;
+        st.query = e.target.value;
+        renderUserListModal();
+        const again = byId('userListSearchInput');
+        if (again) {
+          again.focus();
+          try { again.setSelectionRange(pos, pos); } catch (_) {}
+        }
+      });
+    }
+    body.querySelectorAll('[data-toggle-add-member]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const uid = el.dataset.toggleAddMember;
+        const set = new Set(st.selectedIds || []);
+        if (set.has(uid)) set.delete(uid);
+        else set.add(uid);
+        st.selectedIds = Array.from(set);
+        renderUserListModal();
+      })
+    );
+    byId('confirmAddMembersBtn')?.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/members`, {
+          method: 'POST',
+          body: JSON.stringify({ user_ids: st.selectedIds })
+        });
+        byId('userListModal').classList.add('hidden');
+        applyBootstrap(res.state);
+        toast(`${(res.added || []).length} Mitglied(er) hinzugefügt.`);
+      } catch (err) { toast(err.message, true); }
+    });
   }
 }
 
@@ -2207,6 +2509,11 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
         </button>
         <button class="btn btn-sm btn-ghost" id="shareArtworkBtn">${SVG.share}<span>Teilen</span></button>
         ${
+          isModeratorUser()
+            ? `<button class="btn btn-sm btn-ghost" id="adminEditArtworkBtn" aria-label="Werk bearbeiten">${SVG.edit}<span>Bearbeiten</span></button>`
+            : ''
+        }
+        ${
           artwork.is_mine || (state.activeUserId && artwork.uploader_id === state.activeUserId) || isModeratorUser()
             ? `<button class="btn btn-sm btn-danger" id="deleteArtworkBtn" aria-label="Werk löschen">${
                 isModeratorUser() && !artwork.is_mine && artwork.uploader_id !== state.activeUserId ? 'Mod: Entfernen' : 'Löschen'
@@ -2271,6 +2578,7 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
   byId('saveArtworkBtn')?.addEventListener('click', () => openSaveListModal(artwork.id));
   byId('shareArtworkBtn')?.addEventListener('click', () => openShareModal(artwork.id));
   byId('reportArtworkBtn')?.addEventListener('click', () => openReportModal({ type: 'ARTWORK', artworkId: artwork.id }));
+  byId('adminEditArtworkBtn')?.addEventListener('click', () => openAdminEditArtworkModal(artwork));
   byId('deleteArtworkBtn')?.addEventListener('click', () => confirmDeleteArtwork(artwork));
 
   container.querySelectorAll('[data-filter-style]').forEach((el) => el.addEventListener('click', () => jumpToExploreFilter({ style: el.dataset.filterStyle })));
@@ -2564,15 +2872,27 @@ function confirmBlockUser(targetUserId) {
   byId('confirmModal').classList.remove('hidden');
 }
 
-function confirmDeleteConversation(convId, otherUsername) {
+function confirmDeleteConversation(convId, label, { isGroup = false, mode = 'auto' } = {}) {
   if (!requireSignedIn()) return;
-  byId('confirmTitle').textContent = `Chat mit @${otherUsername} löschen?`;
+  const isLeave = isGroup && mode === 'leave';
+  const isGroupDeleteAll = isGroup && mode === 'delete_all';
+  byId('confirmTitle').textContent = isLeave
+    ? `Gruppe „${label}“ verlassen?`
+    : isGroupDeleteAll
+      ? `Gruppe „${label}“ endgültig löschen?`
+      : `Chat mit @${label} endgültig löschen?`;
+  const desc = isLeave
+    ? 'Du wirst aus der Gruppe entfernt und erhältst keine neuen Nachrichten mehr. Wenn kein Mitglied mehr übrig ist, wird die Gruppe komplett gelöscht.'
+    : isGroupDeleteAll
+      ? 'Die gesamte Gruppe inklusive aller Nachrichten wird dauerhaft aus der Datenbank gelöscht und kann nicht wiederhergestellt werden.'
+      : 'Der gesamte Chatverlauf inklusive aller Nachrichten wird endgültig gelöscht. Wenn du später erneut mit dieser Person schreibst, startet ein komplett leerer Chat.';
+
   const body = byId('confirmBody');
   body.innerHTML = `
-    <p class="muted" style="margin-bottom:16px">Der Chat wird aus deiner Nachrichtenliste entfernt.</p>
+    <p class="muted" style="margin-bottom:16px">${desc}</p>
     <div style="display:flex;justify-content:flex-end;gap:8px">
       <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
-      <button type="button" class="btn btn-danger" id="executeDeleteChatBtn">Löschen</button>
+      <button type="button" class="btn btn-danger" id="executeDeleteChatBtn">${isLeave ? 'Gruppe verlassen' : 'Endgültig löschen'}</button>
     </div>
   `;
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
@@ -2581,13 +2901,40 @@ function confirmDeleteConversation(convId, otherUsername) {
     try {
       const res = await api('/api/conversations/delete', {
         method: 'POST',
-        body: JSON.stringify({ conversation_id: convId })
+        body: JSON.stringify({ conversation_id: convId, mode })
       });
       state.activeConversationId = null;
+      state.draftChatRecipientId = null;
       state.mobileThreadOpen = false;
       state.dmInfoOpen = false;
       applyBootstrap(res.state);
-      toast('Chat gelöscht.');
+      toast(isLeave ? 'Gruppe verlassen.' : isGroupDeleteAll ? 'Gruppe endgültig gelöscht.' : 'Chat endgültig gelöscht.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function confirmDeleteMessage(msg) {
+  if (!requireSignedIn() || !msg) return;
+  byId('confirmTitle').textContent = 'Nachricht löschen?';
+  const preview = msg.body ? `„${esc(msg.body.slice(0, 120))}${msg.body.length > 120 ? '…' : ''}“` : 'Geteilter Beitrag';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:16px">Diese Nachricht wird endgültig für alle Chat-Teilnehmer gelöscht:<br/><strong>${preview}</strong></p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+      <button type="button" class="btn btn-danger" id="executeDeleteMsgBtn">Löschen</button>
+    </div>
+  `;
+  body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('executeDeleteMsgBtn').addEventListener('click', async () => {
+    byId('confirmModal').classList.add('hidden');
+    try {
+      const res = await api(`/api/messages/${encodeURIComponent(msg.id)}`, { method: 'DELETE' });
+      applyBootstrap(res.state);
+      toast('Nachricht gelöscht.');
     } catch (err) {
       toast(err.message, true);
     }
@@ -2908,21 +3255,30 @@ function renderArtworkCard(aw) {
   `;
 }
 
-// ==================== VIEW 3: CHATS (DESKTOP + MOBILE 2-SCREEN + CHAT SETTINGS) ====================
+// ==================== VIEW 3: CHATS & GRUPPEN (DESKTOP + MOBILE 2-SCREEN + SETTINGS) ====================
 function getMyConversations() {
   return state.conversations
     .filter((c) => c.participant_ids.includes(state.activeUserId))
     .map((conv) => {
+      const isGroup = Boolean(conv.is_group);
       const msgs = state.messages
-        .filter((m) => m.conversation_id === conv.id)
+        .filter((m) => m.conversation_id === conv.id && (!isGroup || !isUserBlocked(m.sender_id)))
         .sort((a, b) => a.created_at.localeCompare(b.created_at));
-      const otherId = conv.participant_ids.find((id) => id !== state.activeUserId) || state.activeUserId;
-      const otherUser = getUser(otherId);
-      const blocked = isUserBlocked(otherId);
-      const userMuted = isUserMuted(otherId);
+      const otherId = isGroup ? null : conv.participant_ids.find((id) => id !== state.activeUserId) || state.activeUserId;
+      const otherUser = otherId ? getUser(otherId) : null;
+      const blocked = !isGroup && otherId ? isUserBlocked(otherId) : false;
+      const userMuted = !isGroup && otherId ? isUserMuted(otherId) : false;
       const chatMuted = isConversationMuted(conv.id);
-      const unread = chatMuted || userMuted || blocked ? 0 : msgs.filter((m) => m.sender_id !== state.activeUserId && !m.read_at).length;
-      return { conv, msgs, lastMsg: msgs[msgs.length - 1] || null, otherUser, unread, blocked, userMuted, chatMuted };
+      const lastReadTs = conv.my_last_read_at || null;
+      const unread =
+        chatMuted || userMuted || blocked
+          ? 0
+          : msgs.filter((m) => {
+              if (m.sender_id === state.activeUserId) return false;
+              if (isGroup) return !lastReadTs || m.created_at > lastReadTs;
+              return !m.read_at && (!lastReadTs || m.created_at > lastReadTs);
+            }).length;
+      return { conv, isGroup, msgs, lastMsg: msgs[msgs.length - 1] || null, otherUser, unread, blocked, userMuted, chatMuted };
     })
     .sort((a, b) => (b.lastMsg ? b.lastMsg.created_at : b.conv.created_at).localeCompare(a.lastMsg ? a.lastMsg.created_at : a.conv.created_at));
 }
@@ -2935,8 +3291,8 @@ function renderMessages() {
     byId('dmConversationList').innerHTML = `<div class="muted" style="padding:18px">Melde dich an, um Nachrichten zu schreiben.</div>`;
     byId('dmThreadPanel').innerHTML = `
       <div class="guest-empty-card">
-        <h2>Private Nachrichten</h2>
-        <p>Tausche dich anonym unter deinem Pseudonym aus und teile Spots direkt im Chat.</p>
+        <h2>Private Nachrichten & Gruppen</h2>
+        <p>Tausche dich anonym unter deinem Pseudonym aus, erstelle Gruppen mit Freunden und teile Spots direkt im Chat.</p>
         <div class="guest-empty-actions">
           <button type="button" class="btn btn-primary" id="dmGuestRegisterBtn">Konto erstellen</button>
           <button type="button" class="btn btn-ghost" id="dmGuestLoginBtn">Anmelden</button>
@@ -2955,6 +3311,9 @@ function renderMessages() {
   byId('mobileUnreadBadge').textContent = String(totalUnread);
   byId('mobileUnreadBadge').classList.toggle('hidden', totalUnread === 0);
 
+  if (state.activeConversationId && !convs.some((c) => c.conv.id === state.activeConversationId)) {
+    state.activeConversationId = null;
+  }
   if (!state.activeConversationId && !state.draftChatRecipientId && convs.length > 0) {
     state.activeConversationId = convs[0].conv.id;
   }
@@ -2963,23 +3322,33 @@ function renderMessages() {
 
   const listEl = byId('dmConversationList');
   if (convs.length === 0) {
-    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats. Klicke auf „Neuer Chat“ oder wähle einen Nutzer.</div>`;
+    listEl.innerHTML = `<div class="muted" style="padding:18px">Noch keine Chats oder Gruppen. Starte oben einen neuen Chat oder erstelle eine Gruppe mit Freunden.</div>`;
   } else {
     listEl.innerHTML = convs
-      .map(({ conv, lastMsg, otherUser, unread, blocked, chatMuted }) => {
-        const preview = blocked
-          ? 'Blockiert'
-          : lastMsg
-          ? lastMsg.shared_artwork_id
-            ? `Beitrag geteilt${lastMsg.body ? ' · ' + lastMsg.body : ''}`
-            : lastMsg.body
-          : 'Neuer Chat';
+      .map(({ conv, isGroup, lastMsg, otherUser, unread, blocked, chatMuted }) => {
+        let preview = '';
+        if (blocked) {
+          preview = 'Blockiert';
+        } else if (lastMsg) {
+          const senderObj = isGroup ? getUser(lastMsg.sender_id) : null;
+          const prefix = isGroup ? (lastMsg.sender_id === state.activeUserId ? 'Du: ' : senderObj ? `@${senderObj.username}: ` : '') : '';
+          preview = lastMsg.shared_artwork_id
+            ? `${prefix}Beitrag geteilt${lastMsg.body ? ' · ' + lastMsg.body : ''}`
+            : `${prefix}${lastMsg.body}`;
+        } else {
+          preview = isGroup ? `${conv.participant_ids.length} Mitglieder · Neue Gruppe` : 'Neuer Chat';
+        }
+
+        const displayName = isGroup
+          ? `${conv.title || 'Gruppe'}${chatMuted ? ' · Stumm' : ''}`
+          : `@${otherUser ? otherUser.username : 'chat'}${chatMuted ? ' · Stumm' : ''}`;
+
         return `
           <button class="dm-conv-item${state.activeConversationId === conv.id && !state.draftChatRecipientId ? ' active' : ''}" data-open-conv="${esc(conv.id)}">
-            ${avatarHtml(otherUser)}
+            ${isGroup ? groupAvatarHtml(conv) : avatarHtml(otherUser)}
             <div class="dm-conv-info">
               <div class="dm-conv-top">
-                <span class="dm-conv-name">@${esc(otherUser ? otherUser.username : 'chat')}${chatMuted ? ' · Stumm' : ''}</span>
+                <span class="dm-conv-name">${isGroup ? `<span class="group-tag-pill">Gruppe</span> ` : ''}${esc(displayName)}</span>
                 ${unread > 0 ? `<span class="nav-badge">${unread}</span>` : `<span class="subtle-meta">${lastMsg ? formatTimeShort(lastMsg.created_at) : ''}</span>`}
               </div>
               <div class="dm-conv-preview">${esc(preview)}</div>
@@ -2999,8 +3368,13 @@ async function selectConversation(convId) {
   state.activeConversationId = convId;
   state.mobileThreadOpen = true;
   state.dmInfoOpen = false;
+  const convObj = state.conversations.find((c) => c.id === convId);
   renderMessages();
-  const hasUnread = state.messages.some((m) => m.conversation_id === convId && m.sender_id !== state.activeUserId && !m.read_at);
+  const hasUnread = state.messages.some((m) => {
+    if (m.conversation_id !== convId || m.sender_id === state.activeUserId) return false;
+    if (convObj?.is_group) return !convObj.my_last_read_at || m.created_at > convObj.my_last_read_at;
+    return !m.read_at;
+  });
   if (hasUnread) {
     try {
       const res = await api('/api/conversations/read', { method: 'POST', body: JSON.stringify({ conversation_id: convId }) });
@@ -3015,47 +3389,67 @@ function renderActiveThread(convs) {
   const draftUser = !current && state.draftChatRecipientId ? getUser(state.draftChatRecipientId) : null;
 
   if (!current && !draftUser) {
-    panel.innerHTML = `<div class="dm-empty">Wähle einen Chat aus, starte einen neuen Chat oder teile einen Beitrag von der Karte.</div>`;
+    panel.innerHTML = `<div class="dm-empty">Wähle einen Chat aus, erstelle eine Gruppe oder teile einen Beitrag von der Karte.</div>`;
     return;
   }
 
   const isDraft = Boolean(draftUser);
   const conv = current ? current.conv : null;
+  const isGroup = Boolean(conv && conv.is_group);
   const msgs = current ? current.msgs : [];
-  const otherUser = current ? current.otherUser : draftUser;
-  if (!otherUser) {
+  const otherUser = !isGroup ? (current ? current.otherUser : draftUser) : null;
+  if (!isGroup && !otherUser) {
     panel.innerHTML = `<div class="dm-empty">Dieser Nutzer ist nicht mehr verfügbar.</div>`;
     return;
   }
-  const blocked = current ? current.blocked : isUserBlocked(otherUser.id);
+  const blocked = !isGroup ? (current ? current.blocked : isUserBlocked(otherUser.id)) : false;
   const chatMuted = current ? current.chatMuted : false;
-  const blockedByMe = isUserBlockedByMe(otherUser.id);
+  const blockedByMe = !isGroup && otherUser ? isUserBlockedByMe(otherUser.id) : false;
   const sharedArtworksInChat = msgs.map((m) => (m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null)).filter(Boolean);
-  const otherFollowers = getFollowerCount(otherUser.id);
+  const otherFollowers = otherUser ? getFollowerCount(otherUser.id) : 0;
+  const myGroupAdmin = isGroup && (isGroupAdmin(conv) || isModeratorUser());
+  const groupMembers = isGroup ? (conv.participant_ids || []).map(getUser).filter(Boolean) : [];
+
+  const headerIdentityHtml = isGroup
+    ? `
+      <button type="button" class="dm-user-trigger" id="dmGroupHeaderInfoBtn" title="Gruppen-Infos öffnen">
+        ${groupAvatarHtml(conv)}
+        <div style="min-width:0">
+          <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
+            <span>${esc(conv.title || 'Gruppe')}</span>
+            <span class="group-tag-pill">Gruppe</span>
+          </div>
+          <div class="subtle-meta">${groupMembers.length} Mitglieder${chatMuted ? ' · Stummgeschaltet' : ' · Gruppen-Infos'}</div>
+        </div>
+      </button>
+    `
+    : `
+      <button type="button" class="dm-user-trigger" data-open-profile="${esc(otherUser.id)}" title="Profil von @${esc(otherUser.username)} öffnen">
+        ${avatarHtml(otherUser)}
+        <div style="min-width:0">
+          <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
+            <span>@${esc(otherUser.username)}</span>
+            ${isMutualFriend(otherUser.id) ? `<span class="friend-pill">Freund</span>` : isFollowedByUser(otherUser.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
+          </div>
+          <div class="subtle-meta">${
+            blocked
+              ? 'Blockiert · Profil öffnen'
+              : chatMuted
+                ? 'Stummgeschaltet · Profil öffnen'
+                : `${otherFollowers} Follower · Profil öffnen`
+          }</div>
+        </div>
+      </button>
+    `;
 
   panel.innerHTML = `
     <div class="dm-thread-header">
-      <div style="display:flex;align-items:center;gap:6px;min-width:0">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">
         <button class="icon-close mobile-only-btn" id="dmMobileBackBtn" aria-label="Zurück">${SVG.back}</button>
-        <button type="button" class="dm-user-trigger" data-open-profile="${esc(otherUser.id)}" title="Profil von @${esc(otherUser.username)} öffnen">
-          ${avatarHtml(otherUser)}
-          <div style="min-width:0">
-            <div class="dm-user-name" style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px">
-              <span>@${esc(otherUser.username)}</span>
-              ${isFollowedByUser(otherUser.id) ? `<span class="follows-you-pill">Folgt dir</span>` : ''}
-            </div>
-            <div class="subtle-meta">${
-              blocked
-                ? 'Blockiert · Profil öffnen'
-                : chatMuted
-                  ? 'Stummgeschaltet · Profil öffnen'
-                  : `${otherFollowers} Follower · Profil öffnen`
-            }</div>
-          </div>
-        </button>
+        ${headerIdentityHtml}
       </div>
       <div class="safety-actions-bar">
-        ${followButtonHtml(otherUser.id)}
+        ${!isGroup && otherUser ? followButtonHtml(otherUser.id) : ''}
         ${
           !isDraft
             ? `<button class="btn btn-sm ${state.dmInfoOpen ? 'btn-primary' : 'btn-ghost'}" id="toggleDmInfoBtn">
@@ -3071,16 +3465,27 @@ function renderActiveThread(convs) {
         <div class="dm-messages" id="dmMessagesScroll">
           ${
             msgs.length === 0
-              ? `<div class="dm-empty" style="padding:36px 16px">Schreibe deine erste Nachricht an <strong>@${esc(otherUser.username)}</strong>.</div>`
+              ? `<div class="dm-empty" style="padding:36px 16px">${
+                  isGroup
+                    ? `Willkommen in <strong>${esc(conv.title || 'eurer Gruppe')}</strong>! Schreibt eure erste Nachricht.`
+                    : `Schreibe deine erste Nachricht an <strong>@${esc(otherUser.username)}</strong>.`
+                }</div>`
               : msgs
                   .map((m) => {
                     const mine = m.sender_id === state.activeUserId;
+                    const senderUser = getUser(m.sender_id);
+                    const canDeleteMsg = mine || myGroupAdmin || isModeratorUser();
                     const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
                     const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
                     const sharedLine = sharedAw && sharedAw.transit_line_id ? getTransitLine(sharedAw.transit_line_id) : null;
                     const locText = sharedLine ? `${sharedLine.city ? sharedLine.city + ' · ' : ''}${sharedLine.code}` : sharedSpot ? sharedSpot.address_label.split(',')[0] : '';
                     return `
                       <div class="msg-bubble${mine ? ' mine' : ''}">
+                        ${
+                          isGroup && !mine
+                            ? `<button type="button" class="msg-sender-link" data-open-profile="${esc(m.sender_id)}">@${esc(senderUser ? senderUser.username : 'nutzer')}</button>`
+                            : ''
+                        }
                         ${m.body ? `<div>${linkifyUserMentionsHtml(m.body)}</div>` : ''}
                         ${
                           sharedAw
@@ -3097,7 +3502,14 @@ function renderActiveThread(convs) {
                         }
                         <div class="msg-meta">
                           <span>${formatTimeShort(m.created_at)}</span>
-                          ${mine ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
+                          <div class="msg-meta-right">
+                            ${mine && !isGroup ? `<span>${m.read_at ? 'Gelesen' : 'Gesendet'}</span>` : ''}
+                            ${
+                              canDeleteMsg
+                                ? `<button type="button" class="msg-delete-btn" data-delete-msg="${esc(m.id)}" title="Nachricht löschen" aria-label="Nachricht löschen">${SVG.trash}</button>`
+                                : ''
+                            }
+                          </div>
                         </div>
                       </div>
                     `;
@@ -3107,13 +3519,15 @@ function renderActiveThread(convs) {
         </div>
 
         ${
-          blocked
+          !isGroup && blocked
             ? `<div class="dm-composer" style="justify-content:center;color:var(--red)">Nachrichten sind durch Blockierung gesperrt.</div>`
-            : otherUser.allow_dms === 'NONE'
-            ? `<div class="dm-composer" style="justify-content:center;color:var(--text-muted)">@${esc(otherUser.username)} empfängt aktuell keine Nachrichten.</div>`
-            : `
+            : !isGroup && otherUser.allow_dms === 'NONE'
+              ? `<div class="dm-composer" style="justify-content:center;color:var(--text-muted)">@${esc(otherUser.username)} empfängt aktuell keine Nachrichten.</div>`
+              : `
           <form class="dm-composer" id="dmComposerForm">
-            <input type="text" id="dmMessageInput" class="input-dark" placeholder="Nachricht an @${esc(otherUser.username)} schreiben…" autocomplete="off" />
+            <input type="text" id="dmMessageInput" class="input-dark" placeholder="${
+              isGroup ? `Nachricht an ${esc(conv.title || 'die Gruppe')} schreiben…` : `Nachricht an @${esc(otherUser.username)} schreiben…`
+            }" autocomplete="off" />
             <button type="submit" class="btn btn-primary">Senden</button>
           </form>
         `
@@ -3122,7 +3536,91 @@ function renderActiveThread(convs) {
 
       ${
         !isDraft && state.dmInfoOpen
-          ? `
+          ? isGroup
+            ? `
+        <aside class="dm-info-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <h3 style="font-size:15px">Gruppen-Infos</h3>
+            <button class="icon-close" id="closeDmInfoBtn" aria-label="Schließen">✕</button>
+          </div>
+
+          ${
+            myGroupAdmin
+              ? `
+            <div class="dm-info-section">
+              <div class="facet-label">Gruppenname ändern</div>
+              <form id="renameGroupForm" style="display:flex;gap:6px">
+                <input type="text" id="renameGroupInput" class="input-dark" maxlength="60" value="${esc(conv.title || '')}" required />
+                <button type="submit" class="btn btn-sm btn-primary">OK</button>
+              </form>
+            </div>
+          `
+              : ''
+          }
+
+          <div class="dm-info-section">
+            <div class="dm-setting-row">
+              <span>${chatMuted ? 'Gruppe stummgeschaltet' : 'Benachrichtigungen'}</span>
+              <button class="btn btn-sm btn-ghost" id="dmToggleChatMuteBtn">${chatMuted ? 'Aktivieren' : 'Stummschalten'}</button>
+            </div>
+          </div>
+
+          <div class="dm-info-section">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div class="facet-label">Mitglieder (${groupMembers.length})</div>
+              ${myGroupAdmin ? `<button type="button" class="btn btn-sm btn-ghost" id="dmAddGroupMemberBtn">+ Hinzufügen</button>` : ''}
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px">
+              ${groupMembers
+                .map((u) => {
+                  const memberIsAdmin = isGroupAdmin(conv, u.id);
+                  const isMe = u.id === state.activeUserId;
+                  return `
+                    <div class="safety-list-item">
+                      <button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">
+                        ${avatarHtml(u, 'sm')}
+                        <div style="min-width:0">
+                          <div class="user-list-name">
+                            <span>@${esc(u.username)}</span>
+                            ${memberIsAdmin ? `<span class="role-badge ADMIN">Admin</span>` : ''}
+                            ${isMe ? `<span class="subtle-meta">(Du)</span>` : ''}
+                          </div>
+                        </div>
+                      </button>
+                      ${
+                        myGroupAdmin && !isMe
+                          ? `<button type="button" class="btn btn-sm btn-ghost" data-remove-grp-member="${esc(u.id)}">Entfernen</button>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          <div class="dm-info-section">
+            <div class="facet-label">Geteilte Beiträge (${sharedArtworksInChat.length})</div>
+            ${
+              sharedArtworksInChat.length === 0
+                ? `<div class="muted">Noch keine Beiträge geteilt.</div>`
+                : `<div class="dm-media-grid">
+                    ${sharedArtworksInChat
+                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
+                      .join('')}
+                  </div>`
+            }
+          </div>
+
+          <div class="dm-info-section">
+            <div class="option-menu-list">
+              <button class="option-menu-btn danger" id="dmLeaveGroupBtn"><span>Gruppe verlassen</span></button>
+              ${myGroupAdmin ? `<button class="option-menu-btn danger" id="dmDeleteGroupAllBtn"><span>Gruppe endgültig löschen</span></button>` : ''}
+            </div>
+          </div>
+        </aside>
+      `
+            : `
         <aside class="dm-info-panel">
           <div style="display:flex;align-items:center;justify-content:space-between">
             <h3 style="font-size:15px">Chat-Einstellungen</h3>
@@ -3154,7 +3652,7 @@ function renderActiveThread(convs) {
               <button class="option-menu-btn" data-open-profile="${esc(otherUser.id)}"><span>Profil @${esc(otherUser.username)} (${otherFollowers} Follower)</span><span>→</span></button>
               <button class="option-menu-btn" id="dmInfoReportBtn"><span>Nutzer melden</span><span>→</span></button>
               <button class="option-menu-btn danger" id="dmInfoBlockBtn"><span>${blockedByMe ? 'Blockierung aufheben' : 'Nutzer blockieren'}</span></button>
-              <button class="option-menu-btn danger" id="dmInfoDeleteChatBtn"><span>Chat löschen</span></button>
+              <button class="option-menu-btn danger" id="dmInfoDeleteChatBtn"><span>Chat endgültig löschen</span></button>
             </div>
           </div>
         </aside>
@@ -3173,15 +3671,58 @@ function renderActiveThread(convs) {
     state.draftChatRecipientId = null;
     renderMessages();
   });
+  byId('dmGroupHeaderInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = !state.dmInfoOpen; renderMessages(); });
   byId('toggleDmInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = !state.dmInfoOpen; renderMessages(); });
   byId('closeDmInfoBtn')?.addEventListener('click', () => { state.dmInfoOpen = false; renderMessages(); });
   panel.querySelectorAll('[data-jump-shared]').forEach((btn) => btn.addEventListener('click', () => openArtworkOnMap(btn.dataset.jumpShared)));
+  panel.querySelectorAll('[data-delete-msg]').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const targetMsg = msgs.find((x) => x.id === btn.dataset.deleteMsg);
+      if (targetMsg) confirmDeleteMessage(targetMsg);
+    })
+  );
 
   if (conv) {
     byId('dmToggleChatMuteBtn')?.addEventListener('click', () => toggleChatMute(conv.id, !chatMuted));
-    byId('dmInfoReportBtn')?.addEventListener('click', () => openReportModal({ type: 'USER', userId: otherUser.id }));
-    byId('dmInfoBlockBtn')?.addEventListener('click', () => (blockedByMe ? unblockUser(otherUser.id) : confirmBlockUser(otherUser.id)));
-    byId('dmInfoDeleteChatBtn')?.addEventListener('click', () => confirmDeleteConversation(conv.id, otherUser.username));
+    if (isGroup) {
+      byId('renameGroupForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const nextTitle = byId('renameGroupInput')?.value.trim() || '';
+        if (nextTitle.length < 2) return toast('Gruppenname braucht mind. 2 Zeichen.', true);
+        try {
+          const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ title: nextTitle })
+          });
+          applyBootstrap(res.state);
+          toast('Gruppenname aktualisiert.');
+        } catch (err) { toast(err.message, true); }
+      });
+      byId('dmAddGroupMemberBtn')?.addEventListener('click', () => openAddGroupMemberModal(conv.id));
+      panel.querySelectorAll('[data-remove-grp-member]').forEach((btn) =>
+        btn.addEventListener('click', async () => {
+          const uid = btn.dataset.removeGrpMember;
+          try {
+            const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/members/${encodeURIComponent(uid)}`, {
+              method: 'DELETE'
+            });
+            applyBootstrap(res.state);
+            toast('Mitglied aus Gruppe entfernt.');
+          } catch (err) { toast(err.message, true); }
+        })
+      );
+      byId('dmLeaveGroupBtn')?.addEventListener('click', () =>
+        confirmDeleteConversation(conv.id, conv.title || 'Gruppe', { isGroup: true, mode: 'leave' })
+      );
+      byId('dmDeleteGroupAllBtn')?.addEventListener('click', () =>
+        confirmDeleteConversation(conv.id, conv.title || 'Gruppe', { isGroup: true, mode: 'delete_all' })
+      );
+    } else if (otherUser) {
+      byId('dmInfoReportBtn')?.addEventListener('click', () => openReportModal({ type: 'USER', userId: otherUser.id }));
+      byId('dmInfoBlockBtn')?.addEventListener('click', () => (blockedByMe ? unblockUser(otherUser.id) : confirmBlockUser(otherUser.id)));
+      byId('dmInfoDeleteChatBtn')?.addEventListener('click', () => confirmDeleteConversation(conv.id, otherUser.username));
+    }
   }
   panel.querySelectorAll('[data-chat-media-idx]').forEach((tile) => tile.addEventListener('click', () => openLightbox(sharedArtworksInChat, Number(tile.dataset.chatMediaIdx))));
 
@@ -3718,7 +4259,9 @@ function confirmDeleteAccount() {
 async function startOrOpenChatWith(recipientId) {
   if (!requireSignedIn('Melde dich an, um Direktnachrichten zu senden.')) return;
   if (!recipientId || recipientId === state.activeUserId) return;
-  let existing = state.conversations.find((c) => c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(recipientId));
+  let existing = state.conversations.find(
+    (c) => !c.is_group && c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(recipientId)
+  );
   if (existing) {
     state.draftChatRecipientId = null;
     state.activeConversationId = existing.id;
@@ -4115,11 +4658,12 @@ function openShareModal(artworkId) {
   const line = aw && aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
   if (!aw) return;
 
-  const recipients = state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id));
+  const myGroups = state.conversations.filter((c) => c.is_group && c.participant_ids.includes(state.activeUserId));
+  const recipients = sortUsersByFriendship(state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE'));
   const body = byId('shareModalBody');
-  if (recipients.length === 0) {
+  if (myGroups.length === 0 && recipients.length === 0) {
     body.innerHTML = `
-      <p class="muted" style="margin-bottom:14px">Aktuell sind noch keine anderen Nutzer für Direktnachrichten verfügbar.</p>
+      <p class="muted" style="margin-bottom:14px">Aktuell sind noch keine Gruppen oder anderen Nutzer für Nachrichten verfügbar.</p>
       <div style="display:flex;justify-content:flex-end">
         <button type="button" class="btn btn-ghost" data-close-modal="shareModal">Schließen</button>
       </div>
@@ -4139,9 +4683,22 @@ function openShareModal(artworkId) {
     </div>
     <form id="shareArtworkForm" style="display:flex;flex-direction:column;gap:12px">
       <div>
-        <label class="mini-label">An</label>
+        <label class="mini-label">An Gruppe oder Kontakt</label>
         <select id="shareRecipientSelect" class="input-dark">
-          ${recipients.map((u) => `<option value="${esc(u.id)}">@${esc(u.username)}</option>`).join('')}
+          ${
+            myGroups.length > 0
+              ? `<optgroup label="Gruppen">
+                  ${myGroups.map((g) => `<option value="conv:${esc(g.id)}">Gruppe: ${esc(g.title || 'Gruppe')} (${g.participant_ids.length})</option>`).join('')}
+                </optgroup>`
+              : ''
+          }
+          ${
+            recipients.length > 0
+              ? `<optgroup label="Direktnachrichten">
+                  ${recipients.map((u) => `<option value="user:${esc(u.id)}">@${esc(u.username)}</option>`).join('')}
+                </optgroup>`
+              : ''
+          }
         </select>
       </div>
       <div>
@@ -4158,15 +4715,20 @@ function openShareModal(artworkId) {
   byId('shareArtworkForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      const targetVal = byId('shareRecipientSelect').value;
+      const payload = {
+        body: byId('shareMessageInput').value.trim(),
+        shared_artwork_id: aw.id
+      };
+      if (targetVal.startsWith('conv:')) payload.conversation_id = targetVal.slice(5);
+      else payload.recipient_id = targetVal.startsWith('user:') ? targetVal.slice(5) : targetVal;
+
       const res = await api('/api/messages', {
         method: 'POST',
-        body: JSON.stringify({
-          recipient_id: byId('shareRecipientSelect').value,
-          body: byId('shareMessageInput').value.trim(),
-          shared_artwork_id: aw.id
-        })
+        body: JSON.stringify(payload)
       });
       byId('shareModal').classList.add('hidden');
+      state.draftChatRecipientId = null;
       state.activeConversationId = res.conversation_id;
       state.mobileThreadOpen = true;
       applyBootstrap(res.state);
@@ -4977,6 +5539,7 @@ function renderAdminView() {
                           <div class="admin-row-title">
                             <span>${esc(a.title)}</span>
                             <span class="role-badge">${esc(a.style)}</span>
+                            ${a.surface ? `<span class="role-badge">${esc(a.surface)}</span>` : ''}
                             ${a.anonymous_upload ? `<span class="role-badge">Anonym gepostet</span>` : ''}
                           </div>
                           <div class="subtle-meta">
@@ -4991,6 +5554,7 @@ function renderAdminView() {
                             .map((st) => `<option value="${st}"${a.status === st ? ' selected' : ''}>${esc(statusLabel(st))}</option>`)
                             .join('')}
                         </select>
+                        <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-edit="${esc(a.id)}">${SVG.edit}<span>Bearbeiten</span></button>
                         <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-open="${esc(a.id)}">Ansehen</button>
                         <button type="button" class="btn btn-sm btn-danger" data-adm-aw-del="${esc(a.id)}">Runternehmen</button>
                       </div>
@@ -5263,6 +5827,12 @@ function renderAdminView() {
       } catch (err) { toast(err.message, true); }
     })
   );
+  container.querySelectorAll('[data-adm-aw-edit]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwEdit) || getArtwork(btn.dataset.admAwEdit);
+      if (aw) openAdminEditArtworkModal(aw);
+    })
+  );
   container.querySelectorAll('[data-adm-aw-open]').forEach((btn) =>
     btn.addEventListener('click', () => {
       openArtworkOnMap(btn.dataset.admAwOpen);
@@ -5319,6 +5889,181 @@ function renderAdminView() {
       } catch (err) { toast(err.message, true); }
     })
   );
+}
+
+function openAdminEditArtworkModal(aw) {
+  if (!isModeratorUser() || !aw) return;
+  const fullAw = getArtwork(aw.id) || aw;
+  const spot = fullAw.spot_id ? getSpot(fullAw.spot_id) : null;
+  const isTransit = Boolean(fullAw.transit_line_id);
+  const artistObj = fullAw.artist_id ? getArtist(fullAw.artist_id) : null;
+  const currentArtistName = aw.artist_name !== undefined ? aw.artist_name : artistObj ? artistObj.name : '';
+  const tagsStr = Array.isArray(fullAw.tags) ? fullAw.tags.join(', ') : Array.isArray(aw.tags) ? aw.tags.join(', ') : '';
+  const tm = fullAw.train_meta || aw.train_meta || {};
+
+  const styleOptions = [...new Set(['Wildstyle', 'Throw-up', 'Mural', 'Stencil', 'Piece', 'Tag', 'Train', fullAw.style].filter(Boolean))];
+  const surfaceOptions = [
+    ...new Set(['Betonwand', 'Hall of Fame', 'Hausfassade', 'Brücke', 'Stromkasten', 'Zug / S-Bahn', 'Sonstige', fullAw.surface].filter(Boolean))
+  ];
+  const statusOptions = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
+
+  byId('adminEditModalTitle').textContent = `Upload bearbeiten`;
+  const body = byId('adminEditModalBody');
+  body.innerHTML = `
+    <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
+      <img src="${esc(fullAw.thumbnail_url || fullAw.image_url)}" alt="${esc(fullAw.title)}" />
+      <div class="shared-aw-info">
+        <div class="shared-aw-title">${esc(fullAw.title)}</div>
+        <div class="shared-aw-sub">
+          ID: <code>${esc(fullAw.id)}</code>${aw.uploader_username ? ` · Uploader: @${esc(aw.uploader_username)}` : ''}
+        </div>
+      </div>
+    </div>
+    <form id="adminEditArtworkForm" style="display:flex;flex-direction:column;gap:12px">
+      <div class="form-field">
+        <label class="mini-label">Name / Titel *</label>
+        <input type="text" id="admEditTitle" class="input-dark" maxlength="100" value="${esc(fullAw.title)}" required />
+      </div>
+      <div class="coord-row">
+        <div class="form-field">
+          <label class="mini-label">Stil</label>
+          <select id="admEditStyle" class="input-dark">
+            ${styleOptions.map((st) => `<option value="${esc(st)}"${fullAw.style === st ? ' selected' : ''}>${esc(st)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Untergrund</label>
+          <select id="admEditSurface" class="input-dark">
+            ${surfaceOptions.map((sf) => `<option value="${esc(sf)}"${fullAw.surface === sf ? ' selected' : ''}>${esc(sf)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="coord-row">
+        <div class="form-field">
+          <label class="mini-label">Status</label>
+          <select id="admEditStatus" class="input-dark">
+            ${statusOptions.map((st) => `<option value="${st}"${fullAw.status === st ? ' selected' : ''}>${esc(statusLabel(st))}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Aufnahmedatum</label>
+          <input type="date" id="admEditCapturedAt" class="input-dark" value="${esc(fullAw.captured_at || '')}" />
+        </div>
+      </div>
+      <div class="coord-row">
+        <div class="form-field">
+          <label class="mini-label">Künstler / Crew</label>
+          <input type="text" id="admEditArtist" class="input-dark" maxlength="60" list="artistDatalist" placeholder="Leer lassen = unbekannt" value="${esc(currentArtistName)}" />
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Tags (kommagetrennt)</label>
+          <input type="text" id="admEditTags" class="input-dark" placeholder="z. B. chrome, hall, legal" value="${esc(tagsStr)}" />
+        </div>
+      </div>
+      ${
+        !isTransit && spot
+          ? `
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">Ort / Adresse (Spot)</label>
+            <input type="text" id="admEditSpotAddress" class="input-dark" maxlength="120" value="${esc(spot.address_label || '')}" />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Bezirk / Stadtteil</label>
+            <input type="text" id="admEditSpotDistrict" class="input-dark" maxlength="60" value="${esc(spot.district || '')}" />
+          </div>
+        </div>
+      `
+          : ''
+      }
+      ${
+        isTransit
+          ? `
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">Zugtyp / Baureihe</label>
+            <input type="text" id="admEditRollingStock" class="input-dark" maxlength="60" value="${esc(tm.rolling_stock || '')}" />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Format</label>
+            <input type="text" id="admEditTrainFormat" class="input-dark" maxlength="40" value="${esc(tm.format || '')}" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Sichtungs-Station</label>
+          <input type="text" id="admEditSightingStation" class="input-dark" maxlength="80" value="${esc(tm.sighting_station || '')}" />
+        </div>
+      `
+          : ''
+      }
+      <div class="form-field">
+        <label class="mini-label">Beschreibung</label>
+        <textarea id="admEditDescription" class="input-dark" rows="3" maxlength="600">${esc(fullAw.description || '')}</textarea>
+      </div>
+      <div class="legal-check-group">
+        <label class="inline-check">
+          <input type="checkbox" id="admEditCommentsDisabled"${fullAw.comments_disabled ? ' checked' : ''} />
+          <span>Kommentare für diesen Beitrag deaktivieren</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="admEditAnonymous"${fullAw.anonymous_upload ? ' checked' : ''} />
+          <span>Uploader öffentlich als „Anonym“ anzeigen</span>
+        </label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="button" class="btn btn-ghost" data-close-modal="adminEditModal">Abbrechen</button>
+        <button type="submit" class="btn btn-primary" id="admEditSaveBtn">Änderungen speichern</button>
+      </div>
+    </form>
+  `;
+
+  body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('adminEditModal').classList.add('hidden'));
+  byId('adminEditArtworkForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const saveBtn = byId('admEditSaveBtn');
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Wird gespeichert…';
+    }
+    try {
+      const payload = {
+        title: byId('admEditTitle').value.trim(),
+        style: byId('admEditStyle').value,
+        surface: byId('admEditSurface').value,
+        status: byId('admEditStatus').value,
+        captured_at: byId('admEditCapturedAt').value,
+        artist_name: byId('admEditArtist').value.trim(),
+        tags: byId('admEditTags').value,
+        description: byId('admEditDescription').value.trim(),
+        comments_disabled: byId('admEditCommentsDisabled').checked,
+        anonymous_upload: byId('admEditAnonymous').checked
+      };
+      if (!isTransit && spot) {
+        payload.spot_address_label = byId('admEditSpotAddress')?.value.trim();
+        payload.spot_district = byId('admEditSpotDistrict')?.value.trim();
+      }
+      if (isTransit) {
+        payload.rolling_stock = byId('admEditRollingStock')?.value.trim();
+        payload.train_format = byId('admEditTrainFormat')?.value.trim();
+        payload.sighting_station = byId('admEditSightingStation')?.value.trim();
+      }
+      const res = await api(`/api/admin/artworks/${encodeURIComponent(fullAw.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload)
+      });
+      byId('adminEditModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      if (state.activeView === 'admin') await loadAdminOverview(true);
+      toast('Upload erfolgreich aktualisiert.');
+    } catch (err) {
+      toast(err.message, true);
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Änderungen speichern';
+      }
+    }
+  });
+  byId('adminEditModal').classList.remove('hidden');
 }
 
 function openAdminDeleteArtworkModal(aw) {
@@ -5608,7 +6353,8 @@ function bindStaticEvents() {
   byId('exploreSort').addEventListener('change', (e) => { state.exploreFilters.sort = e.target.value; renderExplore(); });
   byId('resetExploreFiltersBtn').addEventListener('click', () => jumpToExploreFilter({}));
 
-  byId('newChatBtn').addEventListener('click', () => openNewChatModal());
+  byId('newChatBtn').addEventListener('click', () => openNewChatModal('newChat'));
+  byId('newGroupBtn')?.addEventListener('click', () => openNewChatModal('createGroup'));
 
   // Globale delegierte Klick-Handler für native Profil-, Follow- & Rechts-Navigation überall in der App
   document.addEventListener('click', (e) => {

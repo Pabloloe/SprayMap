@@ -516,7 +516,7 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ...res, state });
     }
 
-    // ==================== DIRECT MESSAGES ====================
+    // ==================== DIRECT MESSAGES & GROUP CHATS ====================
     if (method === 'POST' && pathname === '/api/messages') {
       const me = requireAuth(authUser);
       if (!checkRateLimit(`dm:${me.id}`, 40, 5 * 60 * 1000)) {
@@ -536,6 +536,33 @@ export async function handleApiRequest(req, context = null) {
         body: text,
         sharedArtworkId
       });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...result, state }, 201);
+    }
+
+    const delMsgMatch = pathname.match(/^\/api\/messages\/([^/]+)$/);
+    if (method === 'DELETE' && delMsgMatch) {
+      const me = requireAuth(authUser);
+      const result = await store.deleteMessage(me.id, delMsgMatch[1], { isSiteAdmin: isModerator(me) });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...result, state });
+    }
+
+    if (method === 'POST' && pathname === '/api/conversations/group') {
+      const me = requireAuth(authUser);
+      if (!checkRateLimit(`grp:${me.id}`, 12, 10 * 60 * 1000)) {
+        return jsonResponse({ error: 'Zu viele Gruppen in kurzer Zeit erstellt.' }, 429);
+      }
+      const body = await readJson(req);
+      const title = sanitizeText(body.title, 60);
+      if (title.length < 2) {
+        return jsonResponse({ error: 'Bitte gib einen Gruppennamen (mind. 2 Zeichen) ein.' }, 400);
+      }
+      const safetyCheck = checkContentSafety(title);
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+      const memberIds = Array.isArray(body.member_ids) ? body.member_ids.map(String) : [];
+      const avatarColor = sanitizeHexColor(body.avatar_color, '#38bdf8');
+      const result = await store.createGroupConversation(me.id, { title, memberIds, avatarColor });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ...result, state }, 201);
     }
@@ -562,10 +589,62 @@ export async function handleApiRequest(req, context = null) {
       const me = requireAuth(authUser);
       const body = await readJson(req);
       if (body.conversation_id) {
-        await store.deleteConversationForUser(me.id, String(body.conversation_id));
+        await store.deleteConversationForUser(me.id, String(body.conversation_id), {
+          isSiteAdmin: isModerator(me),
+          mode: body.mode === 'delete_all' ? 'delete_all' : body.mode === 'leave' ? 'leave' : 'auto'
+        });
       }
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, state });
+    }
+
+    const convMembersMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/members$/);
+    if (method === 'POST' && convMembersMatch) {
+      const me = requireAuth(authUser);
+      const body = await readJson(req);
+      const userIds = Array.isArray(body.user_ids)
+        ? body.user_ids.map(String)
+        : body.user_id
+          ? [String(body.user_id)]
+          : [];
+      if (userIds.length === 0) {
+        return jsonResponse({ error: 'Bitte wähle mindestens einen Nutzer aus.' }, 400);
+      }
+      const res = await store.addGroupMembers(me.id, convMembersMatch[1], userIds, { isSiteAdmin: isModerator(me) });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, ...res, state });
+    }
+
+    const convMemberItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/members\/([^/]+)$/);
+    if (method === 'DELETE' && convMemberItemMatch) {
+      const me = requireAuth(authUser);
+      const res = await store.removeGroupMember(me.id, convMemberItemMatch[1], convMemberItemMatch[2], {
+        isSiteAdmin: isModerator(me)
+      });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...res, state });
+    }
+
+    const convItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
+    if (method === 'PATCH' && convItemMatch) {
+      const me = requireAuth(authUser);
+      const body = await readJson(req);
+      const patch = { isSiteAdmin: isModerator(me) };
+      if (body.title !== undefined) {
+        const title = sanitizeText(body.title, 60);
+        if (title.length < 2) {
+          return jsonResponse({ error: 'Gruppenname muss mindestens 2 Zeichen lang sein.' }, 400);
+        }
+        const safetyCheck = checkContentSafety(title);
+        if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+        patch.title = title;
+      }
+      if (body.avatar_color !== undefined) {
+        patch.avatarColor = sanitizeHexColor(body.avatar_color, '#38bdf8');
+      }
+      const updated = await store.updateGroupConversation(me.id, convItemMatch[1], patch);
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, conversation: updated, state });
     }
 
     // ==================== FOLLOWS (FOLGEN / ENTFOLGEN) ====================
@@ -761,6 +840,49 @@ export async function handleApiRequest(req, context = null) {
     }
 
     const adminAwMatch = pathname.match(/^\/api\/admin\/artworks\/([^/]+)$/);
+    if (method === 'PATCH' && adminAwMatch) {
+      const mod = requireModerator(authUser);
+      const body = await readJson(req);
+      const patch = {};
+      if (body.title !== undefined) {
+        const title = sanitizeText(body.title, 100);
+        if (!title) return jsonResponse({ error: 'Titel darf nicht leer sein.' }, 400);
+        patch.title = title;
+      }
+      if (body.description !== undefined) patch.description = sanitizeText(body.description, 600);
+      if (body.style !== undefined) patch.style = sanitizeText(body.style, 40) || 'Wildstyle';
+      if (body.surface !== undefined) patch.surface = sanitizeText(body.surface, 40) || 'Betonwand';
+      if (body.status !== undefined) {
+        if (!ALLOWED_STATUSES.has(body.status)) return jsonResponse({ error: 'Ungültiger Status.' }, 400);
+        patch.status = body.status;
+      }
+      if (body.captured_at !== undefined) {
+        const cap = sanitizeText(body.captured_at, 20);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(cap)) patch.capturedAt = cap;
+      }
+      if (body.artist_name !== undefined) patch.artistName = sanitizeText(body.artist_name, 60);
+      if (body.tags !== undefined) {
+        const rawTags = Array.isArray(body.tags) ? body.tags : String(body.tags || '').split(',');
+        patch.tags = [...new Set(rawTags.map((t) => sanitizeText(t, 28).toLowerCase()).filter(Boolean))].slice(0, 10);
+      }
+      if (body.rolling_stock !== undefined) patch.rollingStock = sanitizeText(body.rolling_stock, 60);
+      if (body.train_format !== undefined) patch.trainFormat = sanitizeText(body.train_format, 40);
+      if (body.sighting_station !== undefined) patch.sightingStation = sanitizeText(body.sighting_station, 80);
+      if (body.spot_address_label !== undefined) patch.spotAddressLabel = sanitizeText(body.spot_address_label, 120);
+      if (body.spot_district !== undefined) patch.spotDistrict = sanitizeText(body.spot_district, 60);
+      if (body.comments_disabled !== undefined) patch.commentsDisabled = Boolean(body.comments_disabled);
+      if (body.anonymous_upload !== undefined) patch.anonymousUpload = Boolean(body.anonymous_upload);
+
+      const safetyCheck = checkContentSafety(
+        [patch.title, patch.description, patch.artistName, ...(patch.tags || []), patch.spotAddressLabel].filter(Boolean).join(' ')
+      );
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+
+      const artwork = await store.adminUpdateArtwork(adminAwMatch[1], patch);
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, artwork, state });
+    }
+
     if (method === 'DELETE' && adminAwMatch) {
       const mod = requireModerator(authUser);
       const delRes = await store.deleteArtwork(mod.id, adminAwMatch[1], { forceModerator: true });
