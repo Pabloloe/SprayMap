@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=14" />
+  <link rel="stylesheet" href="/styles.css?v=15" />
 </head>
 <body>
   <div id="app" class="app-shell">
     <!-- TOP HEADER -->
-    <header class="topbar">
+    <header class="topbar" id="appTopbar">
       <div class="topbar-left">
         <button class="brand" id="brandHomeBtn" aria-label="SPRAYMAP Startseite">
           <span class="brand-mark"></span>
@@ -28,6 +28,7 @@
             placeholder="Suchen: Orte, Linien, Shops, @Nutzer…"
             autocomplete="off"
           />
+          <button type="button" class="icon-close mobile-search-close" id="mobileSearchCloseBtn" aria-label="Suche schließen">✕</button>
           <div class="search-dropdown hidden" id="searchDropdown"></div>
         </div>
       </div>
@@ -59,6 +60,10 @@
       </nav>
 
       <div class="topbar-right">
+        <button class="icon-btn mobile-search-toggle" id="mobileSearchToggleBtn" title="Suchen" aria-label="Suche öffnen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        </button>
+
         <button class="icon-btn hidden" id="openModerationBtn" title="Freigaben & Mitteilungen" aria-label="Freigaben und Mitteilungen">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           <span class="mini-count hidden" id="reportCountBadge">0</span>
@@ -322,6 +327,15 @@
               </div>
             </div>
             <div class="artwork-grid" id="exploreGrid"></div>
+            <div class="inline-legal-footer">
+              <button type="button" data-open-legal="privacy">Datenschutz</button>
+              <span>·</span>
+              <button type="button" data-open-legal="terms">AGB</button>
+              <span>·</span>
+              <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+              <span>·</span>
+              <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+            </div>
           </div>
         </div>
       </section>
@@ -766,6 +780,6 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/app.js?v=14"></script>
+  <script src="/app.js?v=15"></script>
 </body>
 </html>

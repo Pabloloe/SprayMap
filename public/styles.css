@@ -1776,42 +1776,89 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
 }
 .toast.error { border-color: var(--red); color: #ff8c90; }
 
-/* MapLibre Controls */
+/* MapLibre Controls — positioned cleanly above the Map FAB so they never overlap */
 .maplibregl-ctrl-group {
   background: var(--surface) !important;
   border: 1px solid var(--border-strong) !important;
 }
 .maplibregl-ctrl-group button { filter: invert(0.88); }
+.maplibregl-ctrl-bottom-right {
+  bottom: 64px !important;
+  right: 10px !important;
+}
+
+.mobile-search-toggle,
+.mobile-search-close {
+  display: none;
+}
+
+.profile-hero-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.inline-legal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 28px;
+  padding: 16px 10px 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.inline-legal-footer button {
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.inline-legal-footer button:hover { color: var(--text); text-decoration: underline; }
+.inline-legal-footer .legal-report-link { color: var(--amber); font-weight: 500; }
+
+/* Never let desktop floating legal pill collide with DM sidebar or composer */
+body[data-active-view="messages"] .legal-corner-bar {
+  display: none;
+}
 
 /* ==========================================================================
-   MOBILE & TABLET RESPONSIVE LAYOUT (<= 899px)
+   MOBILE & TABLET RESPONSIVE LAYOUT (<= 899px) — ZERO OVERLAPS, NATIVE FEEL
    ========================================================================== */
 @media (max-width: 899px) {
   .topbar {
     height: 54px;
-    padding: 0 12px;
-    gap: 8px;
+    padding: 0 10px;
+    gap: 6px;
   }
+  .topbar-left { gap: 8px; }
+  .topbar-right { gap: 6px; }
   .brand-title { font-size: 14px; }
   .main-nav, .desktop-upload-btn, .user-pill-name { display: none; }
   .mobile-only-btn { display: inline-flex; }
 
-  .search-wrap { max-width: none; }
+  .search-wrap { max-width: none; min-width: 0; }
   .search-dropdown {
     position: fixed;
     top: 56px;
-    left: 10px;
-    right: 10px;
+    left: 8px;
+    right: 8px;
     min-width: 0;
+    max-height: calc(100dvh - 130px);
   }
 
-  /* Native-feel Mobile Bottom Tab Bar */
+  /* Native-feel Mobile Bottom Tab Bar — Flex supports BOTH 5 tabs (user) AND 6 tabs (admin) cleanly! */
   .mobile-tabbar {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    align-items: center;
+    display: flex;
+    align-items: stretch;
+    justify-content: space-around;
     height: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
-    padding-bottom: env(safe-area-inset-bottom);
+    padding: 0 2px env(safe-area-inset-bottom);
     background: var(--surface);
     border-top: 1px solid var(--border);
     flex-shrink: 0;
@@ -1819,11 +1866,14 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   }
 
   .tab-item {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
+    gap: 2px;
+    padding: 4px 2px;
     border: none;
     background: none;
     color: var(--text-dim);
@@ -1832,8 +1882,9 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
     cursor: pointer;
     position: relative;
     height: 100%;
+    white-space: nowrap;
   }
-  .tab-item svg { width: 20px; height: 20px; }
+  .tab-item svg { width: 19px; height: 19px; flex-shrink: 0; }
   .tab-item.active { color: var(--text); }
   .tab-upload-circle {
     width: 38px;
@@ -1847,30 +1898,88 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   }
   .mobile-badge {
     position: absolute;
-    top: 6px;
-    right: calc(50% - 18px);
+    top: 5px;
+    right: calc(50% - 17px);
   }
 
-  /* Map Overlays on Mobile */
+  /* Hide fixed floating legal pill on mobile (replaced by Topbar shield icon + inline footer -> ZERO overlaps!) */
+  .legal-corner-bar {
+    display: none !important;
+  }
+
+  /* Prevent iOS Safari auto-zoom on form fields */
+  .input-dark,
+  .search-wrap input,
+  .dm-composer input,
+  textarea {
+    font-size: 16px;
+  }
+
+  /* Map Overlays on Mobile — cleanly layered with zero collisions */
   .map-overlay-top {
-    top: 10px;
-    left: 10px;
-    right: 10px;
+    top: 8px;
+    left: 8px;
+    right: 8px;
     flex-direction: column;
     align-items: stretch;
-    gap: 8px;
+    gap: 6px;
   }
-  .map-filter-controls { justify-content: space-between; }
+  .map-filter-controls {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .map-filter-controls .compact-select {
+    flex: 1;
+    min-width: 0;
+    text-overflow: ellipsis;
+  }
+  .map-popover {
+    width: min(260px, calc(100vw - 20px));
+    right: 0;
+  }
   .map-overlay-bottom {
-    bottom: 12px;
-    left: 10px;
-    right: 10px;
+    bottom: 10px;
+    left: 8px;
+    right: 8px;
+    gap: 8px;
   }
   .map-fab span { display: none; }
   .map-fab { width: 44px; height: 44px; padding: 0; justify-content: center; }
-  .spot-strip { max-width: calc(100% - 56px); }
-  .map-pick-banner { top: 96px; font-size: 12px; max-width: calc(100% - 20px); white-space: normal; }
-  .map-hint-pill { top: 96px; left: 10px; }
+  .spot-strip { max-width: calc(100% - 54px); }
+  .map-pick-banner {
+    top: 90px;
+    font-size: 12px;
+    max-width: calc(100% - 16px);
+    white-space: normal;
+    text-align: center;
+    padding: 7px 12px;
+  }
+  .map-hint-pill {
+    top: 90px;
+    left: 8px;
+    max-width: calc(100% - 16px);
+  }
+  .maplibregl-ctrl-bottom-right {
+    bottom: 66px !important;
+    right: 6px !important;
+  }
+  .maplibregl-ctrl-bottom-left {
+    bottom: 8px !important;
+    left: 8px !important;
+    max-width: calc(100% - 76px);
+  }
+
+  /* Map Consent Gate scrollable on short phones */
+  .map-consent-gate {
+    padding: 14px;
+    align-items: center;
+  }
+  .map-consent-card {
+    padding: 20px 16px;
+    gap: 10px;
+  }
+  .map-consent-actions .btn { flex: 1; }
 
   /* Spot Drawer -> Mobile Bottom Sheet */
   .spot-drawer {
@@ -1880,25 +1989,31 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
     bottom: 0;
     width: 100%;
     max-width: 100%;
-    height: 78dvh;
+    height: 80dvh;
     border-radius: 20px 20px 0 0;
     border-left: none;
     border-right: none;
     border-bottom: none;
+    z-index: 38;
   }
   .sheet-handle-wrap {
     display: flex;
     justify-content: center;
-    padding: 8px 0 2px;
+    padding: 10px 0 4px;
     flex-shrink: 0;
+    cursor: grab;
   }
   .sheet-handle {
-    width: 38px;
+    width: 40px;
     height: 4px;
     border-radius: 99px;
-    background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.25);
   }
-  .hero-stage { height: 215px; min-height: 200px; }
+  .drawer-scroll {
+    padding: 12px 14px calc(28px + env(safe-area-inset-bottom));
+  }
+  .hero-stage { height: 215px; min-height: 195px; }
+  .social-bar { flex-wrap: wrap; gap: 10px; }
 
   /* Explore Mobile Drawer Sidebar */
   .explore-layout { grid-template-columns: 1fr; }
@@ -1907,9 +2022,12 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
     inset: 0;
     z-index: 90;
     display: none;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
   }
   .facet-sidebar.open { display: flex; }
-  .explore-main { padding: 16px 14px 32px; }
+  .explore-main { padding: 14px 12px 24px; }
+  .explore-header { flex-direction: column; align-items: stretch; gap: 10px; }
+  .explore-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .artwork-grid { grid-template-columns: 1fr; gap: 14px; }
 
   /* Direct Messages: Clean Mobile 2-Screen Flow */
@@ -1917,6 +2035,11 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   .dm-layout .dm-thread-panel { display: none; }
   .dm-layout.mobile-thread-open .dm-sidebar { display: none; }
   .dm-layout.mobile-thread-open .dm-thread-panel { display: flex; }
+  .dm-thread-header { padding: 8px 10px; gap: 6px; }
+  .dm-user-trigger { flex: 1; min-width: 0; overflow: hidden; padding: 3px 4px; }
+  .dm-user-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dm-messages { padding: 12px 10px; }
+  .dm-composer { padding: 10px 10px; gap: 6px; }
 
   .dm-info-panel {
     position: fixed;
@@ -1924,31 +2047,81 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
     width: 100%;
     z-index: 95;
     border-left: none;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
   }
   .msg-bubble { max-width: 86%; }
 
   /* Profile Mobile */
-  .profile-container { padding: 16px 14px 40px; }
-  .profile-hero { padding: 16px; gap: 14px; }
-  .profile-stats { width: 100%; justify-content: space-around; padding-top: 8px; border-top: 1px solid var(--border); }
+  .profile-container { padding: 14px 12px 32px; }
+  .profile-hero { padding: 16px 14px; gap: 14px; }
+  .profile-identity { width: 100%; }
+  .profile-hero-right { width: 100%; align-items: stretch; }
+  .profile-stats { width: 100%; justify-content: space-around; gap: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .profile-hero-right .safety-actions-bar { width: 100%; }
+  .profile-hero-right .safety-actions-bar > .btn { flex: 1; min-width: 0; }
+  .safety-grid { grid-template-columns: 1fr; }
 
-  /* Modals -> Fullscreen Mobile Sheets */
+  /* Admin Center Mobile */
+  .admin-container { padding: 14px 12px 32px; gap: 14px; }
+  .admin-kpi-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .admin-row { flex-direction: column; align-items: stretch; gap: 10px; }
+  .admin-row-main { min-width: 0; width: 100%; }
+  .admin-row-actions { justify-content: flex-start; }
+  .admin-toolbar .input-dark { min-width: 0; max-width: none; width: 100%; }
+
+  /* Modals -> Fullscreen Mobile Sheets with safe-area padding */
   .modal-backdrop { padding: 0; align-items: flex-end; }
-  .modal, .modal-lg, .modal-sm {
+  .modal, .modal-lg, .modal-md, .modal-sm {
     max-width: 100%;
     max-height: 94dvh;
     border-radius: 18px 18px 0 0;
     border-bottom: none;
   }
+  .modal-header { padding: 14px 16px; gap: 10px; }
+  .modal-header h2 { font-size: 16px; }
+  .modal-body { padding: 14px 16px calc(22px + env(safe-area-inset-bottom)); }
   .upload-grid { grid-template-columns: 1fr; gap: 16px; }
   .coord-row { grid-template-columns: 1fr; }
   .entity-split { grid-template-columns: 1fr; }
+  .user-list-sub { max-width: 165px; }
 
   /* Lightbox Mobile */
   .lightbox-stage { padding: 10px 6px; }
   .lightbox-nav { width: 36px; height: 36px; font-size: 20px; }
-  .toast-stack { bottom: calc(var(--tabbar-h) + 14px); width: calc(100% - 28px); }
+  .toast-stack {
+    bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 10px);
+    width: calc(100% - 24px);
+  }
   #openRegisterBtn { display: none; }
+}
+
+/* Compact Phone Topbar (<= 680px): Expandable Full-Width Search & Clean Chat Header */
+@media (max-width: 680px) {
+  .mobile-search-toggle { display: inline-flex; }
+  .topbar .search-wrap { display: none; }
+
+  .topbar.mobile-search-open .brand,
+  .topbar.mobile-search-open .topbar-right {
+    display: none;
+  }
+  .topbar.mobile-search-open .topbar-left {
+    width: 100%;
+    flex: 1;
+  }
+  .topbar.mobile-search-open .search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  .topbar.mobile-search-open .mobile-search-close {
+    display: inline-flex;
+  }
+
+  /* Compact DM header so @username + Follow + Info icon never squeeze on 360px screens */
+  #toggleDmInfoBtn span { display: none; }
+  #toggleDmInfoBtn { padding: 0 9px; }
+  .dm-user-trigger .follows-you-pill { display: none; }
 }
 
 /* ==================== PRODUCTION AUTH, EMPTY STATES & LEGAL ==================== */
@@ -2069,6 +2242,8 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   display: grid;
   place-items: center;
   padding: 20px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   background:
     radial-gradient(circle at 20% 20%, rgba(212, 255, 51, 0.08), transparent 42%),
     radial-gradient(circle at 80% 80%, rgba(56, 189, 248, 0.08), transparent 45%),
@@ -2174,17 +2349,6 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
 .mod-status-pill.resolved {
   background: rgba(48, 164, 108, 0.16);
   color: var(--green);
-}
-
-@media (max-width: 860px) {
-  .legal-corner-bar {
-    left: 50%;
-    transform: translateX(-50%);
-    bottom: calc(var(--tabbar-h) + 8px);
-    padding: 4px 10px;
-    font-size: 11px;
-    white-space: nowrap;
-  }
 }
 
 .danger-zone {
@@ -2341,12 +2505,6 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   color: var(--red);
 }
 
-@media (max-width: 860px) {
-  .admin-container { padding: 16px 14px 96px; }
-  .admin-row { flex-direction: column; align-items: stretch; }
-  .admin-row-actions { justify-content: flex-start; }
-}
-
 /* ==================== FOLLOW SYSTEM & NATIVE USER NAVIGATION ==================== */
 .stat-block-btn {
   background: none;
@@ -2498,4 +2656,27 @@ select.input-dark option { background: #15181f; color: #f3f4f6; }
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+/* Final authoritative mobile overrides (guaranteed to win cascade over late component definitions) */
+@media (max-width: 899px) {
+  .legal-corner-bar { display: none !important; }
+  .map-consent-gate { padding: 14px; }
+  .map-consent-card { padding: 20px 16px; gap: 10px; }
+  .map-consent-actions .btn { flex: 1; }
+
+  .admin-container { padding: 14px 12px 32px; gap: 14px; }
+  .admin-kpi-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .admin-row { flex-direction: column; align-items: stretch; gap: 10px; }
+  .admin-row-main { min-width: 0; width: 100%; }
+  .admin-row-actions { justify-content: flex-start; }
+  .admin-toolbar .input-dark { min-width: 0; max-width: none; width: 100%; }
+
+  .dm-user-trigger { flex: 1; min-width: 0; overflow: hidden; padding: 3px 4px; }
+  .dm-user-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .user-list-sub { max-width: 165px; }
+}
+
+@media (max-width: 680px) {
+  .dm-user-trigger .follows-you-pill { display: none; }
 }

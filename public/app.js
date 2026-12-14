@@ -736,6 +736,7 @@ function revokeMapConsent() {
 
 // ==================== INIT ====================
 async function init() {
+  document.body.dataset.activeView = state.activeView;
   loadOsmCacheFromStorage();
   bindStaticEvents();
   updateMapConsentGateUI();
@@ -3382,7 +3383,7 @@ function renderProfile() {
         </div>
       </div>
 
-      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:12px">
+      <div class="profile-hero-right">
         <div class="profile-stats">
           <div class="stat-block"><div class="stat-val">${allUploads.length}</div><div class="stat-label">Beiträge</div></div>
           <button type="button" class="stat-block stat-block-btn" data-open-follows="${esc(user.id)}" data-follows-tab="followers">
@@ -3850,12 +3851,16 @@ function renderSearchDropdown(data) {
   dropdown.innerHTML = html;
   dropdown.classList.remove('hidden');
 
-  dropdown.querySelectorAll('[data-s-store]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openStoreDrawer(btn.dataset.sStore); }));
-  dropdown.querySelectorAll('[data-s-line]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openTransitLineDrawer(btn.dataset.sLine); }));
-  dropdown.querySelectorAll('[data-s-user]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openUserProfile(btn.dataset.sUser); }));
+  const closeMobileSearch = () => {
+    dropdown.classList.add('hidden');
+    byId('appTopbar')?.classList.remove('mobile-search-open');
+  };
+  dropdown.querySelectorAll('[data-s-store]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openStoreDrawer(btn.dataset.sStore); }));
+  dropdown.querySelectorAll('[data-s-line]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openTransitLineDrawer(btn.dataset.sLine); }));
+  dropdown.querySelectorAll('[data-s-user]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openUserProfile(btn.dataset.sUser); }));
   dropdown.querySelectorAll('[data-s-cat-type]').forEach((btn) =>
     btn.addEventListener('click', () => {
-      dropdown.classList.add('hidden');
+      closeMobileSearch();
       const { sCatType: type, sCatId: id } = btn.dataset;
       if (type === 'STYLE') jumpToExploreFilter({ style: id });
       else if (type === 'SURFACE') jumpToExploreFilter({ surface: id });
@@ -3863,7 +3868,7 @@ function renderSearchDropdown(data) {
       else if (type === 'TAG') jumpToExploreFilter({ tag: id });
     })
   );
-  dropdown.querySelectorAll('[data-s-artwork]').forEach((btn) => btn.addEventListener('click', () => { dropdown.classList.add('hidden'); openArtworkOnMap(btn.dataset.sArtwork); }));
+  dropdown.querySelectorAll('[data-s-artwork]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openArtworkOnMap(btn.dataset.sArtwork); }));
 }
 
 // ==================== UPLOAD MODAL + MINI-MAP ====================
@@ -4766,7 +4771,9 @@ function switchView(viewName, { skipHistory = false } = {}) {
     viewName = 'map';
   }
   state.activeView = viewName;
+  document.body.dataset.activeView = viewName;
   byId('exploreSidebar')?.classList.remove('open');
+  byId('appTopbar')?.classList.remove('mobile-search-open');
   document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
   if (viewName === 'map' && state.map && !state.useFallbackMap) {
@@ -5478,6 +5485,32 @@ function bindStaticEvents() {
   const searchInput = byId('globalSearchInput');
   searchInput.addEventListener('input', (e) => handleGlobalSearchInput(e.target.value));
   searchInput.addEventListener('focus', (e) => { if (e.target.value.trim()) handleGlobalSearchInput(e.target.value); });
+
+  // Mobile expandable full-width search bar (keeps mobile topbar 100% uncluttered)
+  byId('mobileSearchToggleBtn')?.addEventListener('click', () => {
+    byId('appTopbar')?.classList.add('mobile-search-open');
+    setTimeout(() => searchInput.focus(), 30);
+  });
+  byId('mobileSearchCloseBtn')?.addEventListener('click', () => {
+    searchInput.value = '';
+    byId('searchDropdown').classList.add('hidden');
+    byId('appTopbar')?.classList.remove('mobile-search-open');
+  });
+
+  // Mobile bottom-sheet swipe-down gesture to close Spot Drawer naturally
+  let sheetTouchStartY = 0;
+  const drawerEl = byId('spotDrawer');
+  const handleSwipeEl = drawerEl?.querySelector('.sheet-handle-wrap');
+  const headerSwipeEl = drawerEl?.querySelector('.drawer-header');
+  [handleSwipeEl, headerSwipeEl].filter(Boolean).forEach((el) => {
+    el.addEventListener('touchstart', (e) => {
+      sheetTouchStartY = e.changedTouches[0].clientY;
+    }, { passive: true });
+    el.addEventListener('touchend', (e) => {
+      const dy = e.changedTouches[0].clientY - sheetTouchStartY;
+      if (dy > 55 && isMobile()) closeSpotDrawer();
+    }, { passive: true });
+  });
 
   document.addEventListener('keydown', (e) => {
     if (state.lightbox.open) {
