@@ -6,15 +6,22 @@ const GATE_MAX_ATTEMPTS = 10;
 const GATE_WINDOW_MS = 10 * 60 * 1000;
 const gateRateBuckets = new Map<string, number[]>();
 
-function checkEdgeRateLimit(ip: string): boolean {
+function isEdgeRateLimited(ip: string): boolean {
   const now = Date.now();
   const cutoff = now - GATE_WINDOW_MS;
-  let hits = gateRateBuckets.get(ip) || [];
-  hits = hits.filter((t) => t > cutoff);
-  if (hits.length >= GATE_MAX_ATTEMPTS) {
-    gateRateBuckets.set(ip, hits);
+  const hits = (gateRateBuckets.get(ip) || []).filter((t) => t > cutoff);
+  if (hits.length === 0) {
+    gateRateBuckets.delete(ip);
     return false;
   }
+  gateRateBuckets.set(ip, hits);
+  return hits.length >= GATE_MAX_ATTEMPTS;
+}
+
+function recordEdgeFailedAttempt(ip: string): void {
+  const now = Date.now();
+  const cutoff = now - GATE_WINDOW_MS;
+  const hits = (gateRateBuckets.get(ip) || []).filter((t) => t > cutoff);
   hits.push(now);
   gateRateBuckets.set(ip, hits);
   if (gateRateBuckets.size > 2000) {
@@ -22,7 +29,6 @@ function checkEdgeRateLimit(ip: string): boolean {
       if (v.length === 0 || v[v.length - 1] < cutoff) gateRateBuckets.delete(k);
     }
   }
-  return true;
 }
 
 async function createSignedGateToken(signingSecret: string): Promise<string> {
@@ -217,7 +223,7 @@ function renderGatePage(nextPath: string, errorMessage = ""): Response {
       "X-Robots-Tag": "noindex, nofollow",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer"
+      "Referrer-Policy": "same-origin"
     }
   });
 }
@@ -237,7 +243,7 @@ export default async (request: Request, context: Context) => {
   if (url.pathname === "/__gate/logout") {
     const fetchSite = (request.headers.get("sec-fetch-site") || "").toLowerCase();
     const origin = request.headers.get("origin");
-    if (fetchSite === "cross-site" || (origin && origin !== url.origin)) {
+    if (fetchSite === "cross-site" || (origin && origin !== "null" && origin !== url.origin)) {
       return new Response("Forbidden", { status: 403 });
     }
     const isHttps = url.protocol === "https:";
@@ -254,11 +260,12 @@ export default async (request: Request, context: Context) => {
 
   // Passwort-Formular verarbeiten
   if (url.pathname === "/__gate/unlock" && request.method.toUpperCase() === "POST") {
+    const fetchSite = (request.headers.get("sec-fetch-site") || "").toLowerCase();
     const origin = request.headers.get("origin");
-    if (origin && origin !== url.origin) {
+    if (fetchSite === "cross-site" || (origin && origin !== "null" && origin !== url.origin)) {
       return renderGatePage("/", "Ungültige Anfragequelle.");
     }
-    if (!checkEdgeRateLimit(clientIp)) {
+    if (isEdgeRateLimited(clientIp)) {
       return renderGatePage("/", "Zu viele Fehlversuche. Bitte 10 Minuten warten.");
     }
 
@@ -276,6 +283,7 @@ export default async (request: Request, context: Context) => {
     const expectedDigest = await computeHmacHex(signingSecret, "pw:" + gatePassword);
 
     if (!constantTimeEqual(submittedDigest, expectedDigest)) {
+      recordEdgeFailedAttempt(clientIp);
       await new Promise((r) => setTimeout(r, 400));
       return renderGatePage(nextPath, "Falsches Passwort. Bitte erneut versuchen.");
     }

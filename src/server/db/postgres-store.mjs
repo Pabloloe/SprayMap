@@ -184,7 +184,7 @@ export class PostgresStore {
          avatar_color, avatar_text, avatar_initials, role, allow_dms,
          terms_accepted_at, terms_version, public_key, encrypted_private_key, e2ee_updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL', NOW(), $9, $10, $11, CASE WHEN $10 IS NOT NULL THEN NOW() ELSE NULL END)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'USER', 'ALL', NOW(), $9, $10::text, $11::text, CASE WHEN $10::text IS NOT NULL THEN NOW() ELSE NULL END)
        RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms,
                  public_key, encrypted_private_key, terms_accepted_at, terms_version, created_at`,
       [id, username, usernameLower, passwordHash, bio, avatarColor, avatarText, avatarInitials, termsVersion, publicKey, encryptedPrivateKey]
@@ -202,9 +202,9 @@ export class PostgresStore {
            avatar_text = $4,
            allow_dms = $5,
            password_hash = $6,
-           public_key = $7,
-           encrypted_private_key = $8,
-           e2ee_updated_at = CASE WHEN $7 IS DISTINCT FROM public_key OR $8 IS DISTINCT FROM encrypted_private_key THEN NOW() ELSE e2ee_updated_at END
+           public_key = $7::text,
+           encrypted_private_key = $8::text,
+           e2ee_updated_at = CASE WHEN $7::text IS DISTINCT FROM public_key OR $8::text IS DISTINCT FROM encrypted_private_key THEN NOW() ELSE e2ee_updated_at END
        WHERE id = $1
        RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms,
                  public_key, encrypted_private_key, created_at`,
