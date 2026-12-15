@@ -58,25 +58,26 @@ export function validateMagicBytes(buffer) {
   ) {
     return { mime: 'image/webp', ext: 'webp' };
   }
-  if (buffer.subarray(0, 3).toString('ascii') === 'GIF') {
-    return { mime: 'image/gif', ext: 'gif' };
-  }
   return null;
 }
 
 /**
- * Echtes binäres Entfernen von EXIF / GPS / XMP / IPTC / Kommentaren auf Byte-Ebene.
+ * Echtes binäres Entfernen von EXIF / GPS / XMP / IPTC / Kommentaren auf Byte-Ebene (Fail-Closed).
  * Läuft ohne native C++-Binaries 100% deterministisch auf macOS & AWS Lambda (Netlify).
  */
 export function stripImageMetadata(buffer, mime) {
   try {
-    if (mime === 'image/jpeg') return stripJpegMetadata(buffer);
-    if (mime === 'image/png') return stripPngMetadata(buffer);
-    if (mime === 'image/webp') return stripWebpMetadata(buffer);
+    let stripped = null;
+    if (mime === 'image/jpeg') stripped = stripJpegMetadata(buffer);
+    else if (mime === 'image/png') stripped = stripPngMetadata(buffer);
+    else if (mime === 'image/webp') stripped = stripWebpMetadata(buffer);
+    if (!stripped || stripped.length < 16) {
+      return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als JPEG, PNG oder WebP speichern.' };
+    }
+    return { ok: true, buffer: stripped };
   } catch (_) {
-    // Bei ungewöhnlicher Containerstruktur Originalbuffer nicht korrumpieren
+    return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als JPEG, PNG oder WebP speichern.' };
   }
-  return buffer;
 }
 
 function stripJpegMetadata(buf) {
@@ -194,10 +195,11 @@ export function decodeDataUrlImage(dataUrl) {
   }
   const magic = validateMagicBytes(rawBuf);
   if (!magic) {
-    return { ok: false, error: 'Ungültiges Bildformat (nur JPEG, PNG, WebP oder GIF erlaubt).' };
+    return { ok: false, error: 'Ungültiges Bildformat (nur JPEG, PNG oder WebP erlaubt).' };
   }
-  const cleanBuf = stripImageMetadata(rawBuf, magic.mime);
-  return { ok: true, buffer: cleanBuf, mime: magic.mime, ext: magic.ext };
+  const stripped = stripImageMetadata(rawBuf, magic.mime);
+  if (!stripped.ok) return stripped;
+  return { ok: true, buffer: stripped.buffer, mime: magic.mime, ext: magic.ext };
 }
 
 export async function saveUploadedImage(dataUrl, prefix = 'art') {

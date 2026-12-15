@@ -2,7 +2,7 @@
  * SPRAYMAP — Cryptography, Sessions, Rate Limiting & Security Helpers
  */
 import crypto from 'node:crypto';
-import { getEnv, isProductionContext } from './env.mjs';
+import { getEnv, isNetlifyRuntime, isProductionContext } from './env.mjs';
 
 export const SESSION_COOKIE_NAME = 'spraymap_sid';
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 Tage
@@ -41,7 +41,15 @@ export function generateSessionToken() {
 }
 
 export function hashSessionToken(rawToken) {
-  const pepper = getEnv('SESSION_SECRET', 'spraymap-local-dev-pepper-change-in-prod');
+  const configured = getEnv('SESSION_SECRET', '');
+  const isRemoteProd =
+    isProductionContext() ||
+    getEnv('NODE_ENV') === 'production' ||
+    (isNetlifyRuntime() && getEnv('NETLIFY_LOCAL') !== 'true');
+  if (!configured && isRemoteProd) {
+    throw new Error('SESSION_SECRET ist in der Produktionsumgebung nicht konfiguriert.');
+  }
+  const pepper = configured || 'spraymap-local-dev-pepper-change-in-prod';
   return crypto.createHmac('sha256', pepper).update(String(rawToken)).digest('hex');
 }
 
@@ -187,28 +195,72 @@ export function distanceMeters(lat1, lng1, lat2, lng2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function sanitizePublicUser(u) {
+export function sanitizePublicUser(u, { includeRole = false } = {}) {
   if (!u) return null;
-  return {
+  const out = {
     id: u.id,
     username: u.username,
     bio: u.bio || '',
-    avatar_color: u.avatar_color || '#30a46c',
-    avatar_text: u.avatar_text || '#ffffff',
+    avatar_color: sanitizeHexColor(u.avatar_color, '#30a46c'),
+    avatar_text: sanitizeHexColor(u.avatar_text, '#ffffff'),
     avatar_initials: u.avatar_initials || makeInitials(u.username),
-    role: u.role || 'USER',
     allow_dms: u.allow_dms || 'ALL',
     public_key: u.public_key || null,
     created_at: typeof u.created_at === 'string' ? u.created_at.slice(0, 10) : new Date(u.created_at).toISOString().slice(0, 10)
   };
+  if (includeRole) out.role = u.role || 'USER';
+  return out;
 }
 
 export function sanitizeOwnUser(u) {
   if (!u) return null;
   return {
-    ...sanitizePublicUser(u),
+    ...sanitizePublicUser(u, { includeRole: true }),
     encrypted_private_key: u.encrypted_private_key || null
   };
+}
+
+export function sanitizeTransitLine(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sanitizeText(raw.id, 80);
+  if (!id || !/^[a-zA-Z0-9_.:-]{2,80}$/.test(id)) return null;
+  const stations = Array.isArray(raw.stations)
+    ? raw.stations.slice(0, 30).map((s) => sanitizeText(s, 60)).filter(Boolean)
+    : [];
+  const coordinates = Array.isArray(raw.coordinates)
+    ? raw.coordinates
+        .slice(0, 200)
+        .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+        .map((pt) => [Number(pt[0]), Number(pt[1])])
+        .filter(([lng, lat]) => Number.isFinite(lng) && Number.isFinite(lat) && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90)
+    : [];
+  const multiCoordinates = Array.isArray(raw.multiCoordinates)
+    ? raw.multiCoordinates
+        .slice(0, 20)
+        .filter((seg) => Array.isArray(seg))
+        .map((seg) =>
+          seg
+            .slice(0, 120)
+            .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+            .map((pt) => [Number(pt[0]), Number(pt[1])])
+            .filter(([lng, lat]) => Number.isFinite(lng) && Number.isFinite(lat) && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90)
+        )
+        .filter((seg) => seg.length >= 2)
+    : undefined;
+
+  const clean = {
+    id,
+    city: sanitizeText(raw.city, 60),
+    code: sanitizeText(raw.code, 20) || 'S/U',
+    name: sanitizeText(raw.name, 80) || 'ÖPNV-Linie',
+    operator: sanitizeText(raw.operator, 60) || 'ÖPNV',
+    color: sanitizeHexColor(raw.color, '#0091ff'),
+    description: sanitizeText(raw.description, 200),
+    stations,
+    coordinates
+  };
+  if (multiCoordinates && multiCoordinates.length > 0) clean.multiCoordinates = multiCoordinates;
+  return clean;
 }
 
 export function validatePublicKeyJwkString(raw) {

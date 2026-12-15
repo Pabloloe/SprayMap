@@ -40,7 +40,7 @@ const MIME_TYPES = {
 function serveStatic(res, pathname) {
   const safeRel = pathname === '/' ? '/index.html' : pathname;
   let fullPath = path.normalize(path.join(PUBLIC_DIR, safeRel));
-  if (!fullPath.startsWith(PUBLIC_DIR)) {
+  if (fullPath !== PUBLIC_DIR && !fullPath.startsWith(PUBLIC_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -65,6 +65,8 @@ function serveStatic(res, pathname) {
       : ext === '.html' || ext === '.js' || ext === '.css'
       ? 'no-cache'
       : 'public, max-age=3600',
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://basemaps.cartocdn.com https://*.basemaps.cartocdn.com https://*.cartocdn.com; font-src 'self' data: https://basemaps.cartocdn.com https://*.basemaps.cartocdn.com https://*.cartocdn.com; connect-src 'self' blob: https://basemaps.cartocdn.com https://*.basemaps.cartocdn.com https://*.cartocdn.com https://overpass-api.de https://overpass.kumi.systems; worker-src 'self' blob:; child-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin'

@@ -109,6 +109,26 @@ export class LocalFileStore {
     this.save();
   }
 
+  async deleteOtherSessions(userId, keepTokenHash = null) {
+    this.data.sessions = this.data.sessions.filter(
+      (s) => s.user_id !== userId || (keepTokenHash && s.token_hash === keepTokenHash)
+    );
+    this.save();
+  }
+
+  async consumeRateLimit(bucketKey, maxCount, windowMs) {
+    this.rateBuckets = this.rateBuckets || new Map();
+    const now = Date.now();
+    const key = String(bucketKey).slice(0, 120);
+    const cur = this.rateBuckets.get(key);
+    if (!cur || cur.resetAt <= now) {
+      this.rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return 1 <= maxCount;
+    }
+    cur.count += 1;
+    return cur.count <= maxCount;
+  }
+
   async getUserByUsernameLower(lower) {
     return this.data.users.find((u) => u.username_lower === lower) || null;
   }
@@ -322,9 +342,10 @@ export class LocalFileStore {
     const surfaces = [...new Set([...defaultSurfaces, ...artworks.map((a) => a.surface).filter(Boolean)])];
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
 
+    const viewerIsMod = Boolean(currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN'));
     return {
       currentUser,
-      users: this.data.users.filter((u) => !u.is_suspended).map(sanitizePublicUser),
+      users: this.data.users.filter((u) => !u.is_suspended).map((u) => sanitizePublicUser(u, { includeRole: viewerIsMod })),
       artists: this.data.artists,
       spots: this.data.spots,
       transit_lines: this.data.transit_lines,
@@ -501,7 +522,25 @@ export class LocalFileStore {
         });
       } else if (input.markPreviousOverpainted) {
         for (const aw of this.data.artworks) {
-          if (aw.spot_id === spotId && aw.status === 'ACTIVE') aw.status = 'OVERPAINTED';
+          if (aw.spot_id !== spotId || aw.status !== 'ACTIVE') continue;
+          if (input.actorIsModerator || aw.uploader_id === userId) {
+            aw.status = 'OVERPAINTED';
+          } else {
+            const existsReq = this.data.status_requests.some(
+              (sr) => sr.artwork_id === aw.id && sr.state === 'PENDING' && sr.proposed_status === 'OVERPAINTED'
+            );
+            if (!existsReq) {
+              this.data.status_requests.unshift({
+                id: randomId('sreq'),
+                artwork_id: aw.id,
+                requester_id: userId,
+                proposed_status: 'OVERPAINTED',
+                reason: 'Neues Foto an diesem Spot hochgeladen',
+                state: 'PENDING',
+                created_at: new Date().toISOString()
+              });
+            }
+          }
         }
       }
     }
@@ -723,6 +762,8 @@ export class LocalFileStore {
     for (const [uid, wrapped] of Object.entries(keyEnvelopes)) {
       if (!uid || !wrapped) continue;
       if (allowedSet && !allowedSet.has(uid)) continue;
+      // Unveraenderlich: bestehende Schluesselpakete koennen niemals ueberschrieben werden!
+      if (conv.key_envelopes[vKey][uid]) continue;
       conv.key_envelopes[vKey][uid] = wrapped;
       stored++;
     }
@@ -784,9 +825,17 @@ export class LocalFileStore {
     if (!conv.participant_ids.includes(actorId) && !isSiteAdmin) {
       throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
     }
-    const ver = Math.max(1, Number(keyVersion || Number(conv.current_key_version || 0) + 1));
+    const curVer = Number(conv.current_key_version || 0);
+    const expectedNextVer = curVer + 1;
+    const ver = Number(keyVersion || expectedNextVer);
+    if (!Number.isInteger(ver) || ver !== expectedNextVer) {
+      throw Object.assign(
+        new Error(`Ungültige Schlüssel-Version (erwartet Version ${expectedNextVer}; bestehende Schlüssel können nicht überschrieben werden).`),
+        { statusCode: 409 }
+      );
+    }
     const adminIds = Array.isArray(conv.admin_ids) ? conv.admin_ids : conv.created_by ? [conv.created_by] : [];
-    if (conv.is_group && Number(conv.current_key_version || 0) > 0 && ver > Number(conv.current_key_version || 0)) {
+    if (conv.is_group && curVer > 0) {
       if (!adminIds.includes(actorId) && !isSiteAdmin) {
         throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
       }

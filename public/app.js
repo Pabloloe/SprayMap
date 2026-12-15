@@ -205,7 +205,13 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeCssColor(raw, fallback = '#0091ff') {
+  const s = String(raw || '').trim();
+  return /^#[0-9a-fA-F]{3,6}$/.test(s) ? s : fallback;
 }
 
 function byId(id) { return document.getElementById(id); }
@@ -377,9 +383,9 @@ function makeGroupInitials(title) {
   return String(title || 'GR').trim().slice(0, 2).toUpperCase() || 'GR';
 }
 function groupAvatarHtml(conv, sizeClass = '') {
-  const bg = conv?.avatar_color || '#38bdf8';
+  const bg = safeCssColor(conv?.avatar_color, '#38bdf8');
   const initials = makeGroupInitials(conv?.title || 'Gruppe');
-  return `<span class="avatar-circle group-avatar ${sizeClass}" style="background:${esc(bg)};color:#101215" title="${esc(conv?.title || 'Gruppe')}">${esc(initials)}</span>`;
+  return `<span class="avatar-circle group-avatar ${sizeClass}" style="background:${bg};color:#101215" title="${esc(conv?.title || 'Gruppe')}">${esc(initials)}</span>`;
 }
 
 function followButtonHtml(targetUserId, extraClass = '') {
@@ -926,7 +932,7 @@ function formatTimeShort(iso) {
 
 function avatarHtml(user, sizeClass = '') {
   if (!user) return `<span class="avatar-circle ${sizeClass}" style="background:#262d3d;color:#939db0">?</span>`;
-  return `<span class="avatar-circle ${sizeClass}" style="background:${esc(user.avatar_color)};color:${esc(user.avatar_text || '#101215')}">${esc(user.avatar_initials)}</span>`;
+  return `<span class="avatar-circle ${sizeClass}" style="background:${safeCssColor(user.avatar_color, '#30a46c')};color:${safeCssColor(user.avatar_text, '#101215')}">${esc(user.avatar_initials)}</span>`;
 }
 
 function getMapPadding() {
@@ -1337,6 +1343,63 @@ function openE2eeUnlockModal(mode = 'unlock') {
   setTimeout(() => byId('e2eeVaultPassword')?.focus(), 40);
 }
 
+function openE2eeSeparatePassphraseModal() {
+  if (!requireSignedIn() || !hasE2eeSupport() || !state.currentUser?.encrypted_private_key) return;
+  byId('confirmTitle').textContent = 'Eigenes Tresor-Passwort (Zero-Knowledge)';
+  const body = byId('confirmBody');
+  body.innerHTML = `
+    <p class="muted" style="margin-bottom:12px">
+      Lege ein separates Passwort ausschließlich für deinen lokalen E2EE-Schlüssel-Tresor fest. Dieses Passwort wird <strong>niemals</strong> an den Server übertragen — dadurch bleibt dein Tresor selbst bei einem kompromittierten Server unknackbar. Merke es dir gut (keine Wiederherstellung).
+    </p>
+    <form id="e2eeRewrapForm" style="display:flex;flex-direction:column;gap:11px">
+      <div class="form-field">
+        <label class="mini-label">Aktuelles Tresor-Passwort (Standard: dein Login-Passwort) *</label>
+        <input type="password" id="e2eeOldVaultPw" class="input-dark" autocomplete="current-password" required />
+      </div>
+      <div class="form-field">
+        <label class="mini-label">Neues separates Tresor-Passwort (mind. 8 Zeichen) *</label>
+        <input type="password" id="e2eeNewVaultPw" class="input-dark" minlength="8" autocomplete="new-password" required />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+        <button type="submit" class="btn btn-primary" id="e2eeRewrapSubmitBtn">🔒 Tresor neu verschlüsseln</button>
+      </div>
+    </form>
+  `;
+  body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+  byId('e2eeRewrapForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const oldPw = byId('e2eeOldVaultPw').value;
+    const newPw = byId('e2eeNewVaultPw').value;
+    const btn = byId('e2eeRewrapSubmitBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Wird neu verschlüsselt…';
+    }
+    try {
+      const rw = await window.SprayMapE2EE.rewrapPrivateKeyVault(state.currentUser.encrypted_private_key, oldPw, newPw);
+      const res = await api('/api/users/me/vault', {
+        method: 'POST',
+        body: JSON.stringify({ encrypted_private_key: rw.encryptedPrivateKey })
+      });
+      await window.SprayMapE2EE.storePrivateKey(state.activeUserId, rw.nonExtractablePrivateKey);
+      state.e2ee.privateKey = rw.nonExtractablePrivateKey;
+      state.e2ee.unlocked = true;
+      byId('confirmModal').classList.add('hidden');
+      applyBootstrap(res.state);
+      toast('🔒 E2EE-Tresor jetzt mit separatem Zero-Knowledge-Passwort geschützt.');
+    } catch (err) {
+      toast(err.message, true);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🔒 Tresor neu verschlüsseln';
+      }
+    }
+  });
+  byId('confirmModal').classList.remove('hidden');
+  setTimeout(() => byId('e2eeOldVaultPw')?.focus(), 40);
+}
+
 function isModeratorUser() {
   return Boolean(state.currentUser && (state.currentUser.role === 'MODERATOR' || state.currentUser.role === 'ADMIN'));
 }
@@ -1682,12 +1745,15 @@ out geom;`;
     succeeded = true;
     scheduleSaveOsmCache();
 
-    // Persist permanently to local server disk cache so this town is instant (< 2 ms) forever!
-    fetch('/api/transit/cache', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cell_key: cellKey, city: cityLabel, lines: freshlyParsedLines })
-    }).catch(() => {});
+    // Nur angemeldet im Server-Cache persistieren (verhindert unauthentifiziertes Cache-Poisoning)
+    if (isSignedIn()) {
+      fetch('/api/transit/cache', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cell_key: cellKey, city: cityLabel, lines: freshlyParsedLines })
+      }).catch(() => {});
+    }
   } catch (_) {}
 
   if (reqSeq !== activeOsmRequestSeq) {
@@ -2155,10 +2221,10 @@ function renderMapPins() {
       el.className = `store-pin${isSel ? ' selected' : ''}`;
       el.innerHTML = `
         <div class="store-pin-inner">
-          <div class="store-pin-badge" style="background:${esc(line.color)}">
+          <div class="store-pin-badge" style="background:${safeCssColor(line.color)}">
             ${esc(line.code)}${count > 0 ? ` · ${count}` : ''}
           </div>
-          <div class="store-pin-tip" style="background:${esc(line.color)}"></div>
+          <div class="store-pin-tip" style="background:${safeCssColor(line.color)}"></div>
         </div>
       `;
       el.addEventListener('click', (e) => {
@@ -2326,7 +2392,7 @@ function renderMapSpotStrip() {
       const active = state.drawerMode === 'TRANSIT' && (state.selectedTransitLineId === line.id || state.selectedTransitLineId === line.alias_seed_id) ? ' active' : '';
       return `
         <button class="spot-pill-card${active}" data-jump-line="${esc(line.id)}">
-          <span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>
+          <span class="transit-code-badge" style="background:${safeCssColor(line.color)}">${esc(line.code)}</span>
           <div>
             <div class="spot-pill-name">${esc(line.city || line.operator)}</div>
             <div class="spot-pill-meta">${count} ${count === 1 ? 'Bild' : 'Bilder'}</div>
@@ -2569,7 +2635,7 @@ function renderTransitDrawerContent() {
   const routeBox = `
     <div class="info-box">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>
+        <span class="transit-code-badge" style="background:${safeCssColor(line.color)}">${esc(line.code)}</span>
         <span class="subtle-meta">${artworks.length} ${artworks.length === 1 ? 'Bild' : 'Bilder'}</span>
       </div>
       ${line.stations && line.stations.length ? `<div class="station-chips">${line.stations.map((st) => `<span class="station-chip">${esc(st)}</span>`).join('')}</div>` : ''}
@@ -3596,7 +3662,7 @@ function renderArtworkCard(aw) {
         <img src="${esc(aw.image_url)}" alt="${esc(aw.title)}" loading="lazy" />
         <div class="art-card-overlay">
           <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
-          ${line ? `<span class="transit-code-badge" style="background:${esc(line.color)}">${esc(line.code)}</span>` : ''}
+          ${line ? `<span class="transit-code-badge" style="background:${safeCssColor(line.color)}">${esc(line.code)}</span>` : ''}
         </div>
         <div class="card-action-btns">
           <button type="button" class="card-icon-btn${savedRec ? ' saved' : ''}" data-save-card="${esc(aw.id)}" aria-label="Speichern">${savedRec ? SVG.bookmarkFilled : SVG.bookmark}</button>
@@ -4561,13 +4627,15 @@ function renderProfile() {
     try {
       const patchBody = { current_password: cur, new_password: next };
       let rewrappedKey = null;
+      let separateVaultKept = false;
       if (hasE2eeSupport() && state.currentUser?.encrypted_private_key) {
         try {
           const rw = await window.SprayMapE2EE.rewrapPrivateKeyVault(state.currentUser.encrypted_private_key, cur, next);
           patchBody.encrypted_private_key = rw.encryptedPrivateKey;
           rewrappedKey = rw.nonExtractablePrivateKey;
-        } catch (vaultErr) {
-          throw new Error(vaultErr.message || 'Aktuelles Passwort für Schlüssel-Tresor stimmt nicht.');
+        } catch (_) {
+          // Wenn der Nutzer ein eigenes Zero-Knowledge Tresor-Passwort gesetzt hat, bleibt dieses unberuehrt!
+          separateVaultKept = true;
         }
       }
       const res = await api('/api/users/me', {
@@ -4582,12 +4650,17 @@ function renderProfile() {
       byId('curPasswordInput').value = '';
       byId('newPasswordInput').value = '';
       applyBootstrap(res.state);
-      toast('Passwort & E2EE-Tresor aktualisiert.');
+      toast(
+        separateVaultKept
+          ? 'Login-Passwort aktualisiert & andere Sitzungen beendet (dein separates E2EE-Tresor-Passwort bleibt unverändert).'
+          : 'Passwort & E2EE-Tresor aktualisiert (andere Sitzungen wurden beendet).'
+      );
     } catch (err) { toast(err.message, true); }
   });
 
   byId('settingsE2eeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
   byId('settingsE2eeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
+  byId('settingsE2eeRewrapBtn')?.addEventListener('click', () => openE2eeSeparatePassphraseModal());
 
   byId('settingsLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
   byId('settingsExportDataBtn')?.addEventListener('click', async () => {
@@ -4694,11 +4767,10 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
                   ? `<div class="e2ee-fingerprint-box"><span class="subtle-meta">Dein Schlüssel-Fingerabdruck (ECDH P-256)</span><code>${esc(state.e2ee.fingerprints.get(state.activeUserId))}</code></div>`
                   : ''
               }
-              ${
-                !state.e2ee.unlocked
-                  ? `<div><button type="button" class="btn btn-sm btn-primary" id="settingsE2eeUnlockBtn">Schlüssel entsperren</button></div>`
-                  : ''
-              }
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                ${!state.e2ee.unlocked ? `<button type="button" class="btn btn-sm btn-primary" id="settingsE2eeUnlockBtn">Schlüssel entsperren</button>` : ''}
+                <button type="button" class="btn btn-sm btn-ghost" id="settingsE2eeRewrapBtn">Eigenes Tresor-Passwort (Zero-Knowledge)</button>
+              </div>
             `
             : `
               <p class="muted" style="font-size:12px">Aktiviere E2EE, damit deine 1:1- und Gruppen-Nachrichten direkt im Browser verschlüsselt werden und für Server & Datenbank unlesbar bleiben.</p>
@@ -4887,7 +4959,7 @@ function renderSearchDropdown(data) {
       .map(
         (l) => `
       <button class="search-item" data-s-line="${esc(l.id)}">
-        <span class="transit-code-badge" style="background:${esc(l.color)}">${esc(l.code)}</span>
+        <span class="transit-code-badge" style="background:${safeCssColor(l.color)}">${esc(l.code)}</span>
         <div class="search-item-main">
           <div class="search-item-title">${esc(l.name)}</div>
           <div class="search-item-sub">${esc(l.city || l.operator)} · ${l.artwork_count} Bilder</div>

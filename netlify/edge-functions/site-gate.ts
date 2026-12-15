@@ -1,6 +1,47 @@
 import type { Config, Context } from "@netlify/edge-functions";
 
 const GATE_COOKIE_NAME = "spraymap_gate";
+const GATE_TOKEN_MAX_AGE_SECONDS = 12 * 60 * 60; // Serverseitiges Maximum: 12 Stunden
+const GATE_MAX_ATTEMPTS = 10;
+const GATE_WINDOW_MS = 10 * 60 * 1000;
+const gateRateBuckets = new Map<string, number[]>();
+
+function checkEdgeRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - GATE_WINDOW_MS;
+  let hits = gateRateBuckets.get(ip) || [];
+  hits = hits.filter((t) => t > cutoff);
+  if (hits.length >= GATE_MAX_ATTEMPTS) {
+    gateRateBuckets.set(ip, hits);
+    return false;
+  }
+  hits.push(now);
+  gateRateBuckets.set(ip, hits);
+  if (gateRateBuckets.size > 2000) {
+    for (const [k, v] of gateRateBuckets.entries()) {
+      if (v.length === 0 || v[v.length - 1] < cutoff) gateRateBuckets.delete(k);
+    }
+  }
+  return true;
+}
+
+async function createSignedGateToken(signingSecret: string): Promise<string> {
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const sig = await computeHmacHex(signingSecret, `spraymap-gate-v2:${issuedAt}`);
+  return `v2.${issuedAt}.${sig}`;
+}
+
+async function verifySignedGateToken(signingSecret: string, rawCookie: string): Promise<boolean> {
+  if (!rawCookie) return false;
+  const parts = rawCookie.split(".");
+  if (parts.length !== 3 || parts[0] !== "v2") return false;
+  const issuedAt = Number(parts[1]);
+  if (!Number.isFinite(issuedAt)) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (issuedAt > nowSec + 60 || nowSec - issuedAt > GATE_TOKEN_MAX_AGE_SECONDS) return false;
+  const expectedSig = await computeHmacHex(signingSecret, `spraymap-gate-v2:${issuedAt}`);
+  return constantTimeEqual(parts[2], expectedSig);
+}
 
 function toHex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer))
@@ -171,10 +212,12 @@ function renderGatePage(nextPath: string, errorMessage = ""): Response {
     status: 401,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
       "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
       "X-Robots-Tag": "noindex, nofollow",
       "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY"
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer"
     }
   });
 }
@@ -187,11 +230,16 @@ export default async (request: Request, context: Context) => {
   }
 
   const url = new URL(request.url);
-  const signingSecret = (Netlify.env.get("SESSION_SECRET") || "spraymap-edge-gate-secret") + "::" + gatePassword;
-  const expectedToken = await computeHmacHex(signingSecret, "spraymap-gate-session-v1");
+  const signingSecret = (Netlify.env.get("SESSION_SECRET") || "") + "::" + gatePassword;
+  const clientIp = context.ip || request.headers.get("x-nf-client-connection-ip") || "unknown";
 
-  // Sitzung manuell sperren / abmelden
+  // Sitzung manuell sperren / abmelden (blockiert Cross-Site-Logout-CSRF)
   if (url.pathname === "/__gate/logout") {
+    const fetchSite = (request.headers.get("sec-fetch-site") || "").toLowerCase();
+    const origin = request.headers.get("origin");
+    if (fetchSite === "cross-site" || (origin && origin !== url.origin)) {
+      return new Response("Forbidden", { status: 403 });
+    }
     const isHttps = url.protocol === "https:";
     const clearCookie = `${GATE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
     return new Response(null, {
@@ -206,6 +254,14 @@ export default async (request: Request, context: Context) => {
 
   // Passwort-Formular verarbeiten
   if (url.pathname === "/__gate/unlock" && request.method.toUpperCase() === "POST") {
+    const origin = request.headers.get("origin");
+    if (origin && origin !== url.origin) {
+      return renderGatePage("/", "Ungültige Anfragequelle.");
+    }
+    if (!checkEdgeRateLimit(clientIp)) {
+      return renderGatePage("/", "Zu viele Fehlversuche. Bitte 10 Minuten warten.");
+    }
+
     let submitted = "";
     let nextPath = "/";
     try {
@@ -220,12 +276,14 @@ export default async (request: Request, context: Context) => {
     const expectedDigest = await computeHmacHex(signingSecret, "pw:" + gatePassword);
 
     if (!constantTimeEqual(submittedDigest, expectedDigest)) {
+      await new Promise((r) => setTimeout(r, 400));
       return renderGatePage(nextPath, "Falsches Passwort. Bitte erneut versuchen.");
     }
 
-    // Strikter Browser-Session-Cookie (KEIN Max-Age / KEIN Expires -> nach Schließen der Sitzung erneut Passwort nötig!)
+    // Strikter Browser-Session-Cookie (KEIN Max-Age / KEIN Expires) + serverseitiger 12h-Ablauf im Token
     const isHttps = url.protocol === "https:";
-    const sessionCookie = `${GATE_COOKIE_NAME}=${expectedToken}; Path=/; HttpOnly; SameSite=Lax${isHttps ? "; Secure" : ""}`;
+    const signedToken = await createSignedGateToken(signingSecret);
+    const sessionCookie = `${GATE_COOKIE_NAME}=${signedToken}; Path=/; HttpOnly; SameSite=Lax${isHttps ? "; Secure" : ""}`;
     return new Response(null, {
       status: 303,
       headers: {
@@ -236,9 +294,9 @@ export default async (request: Request, context: Context) => {
     });
   }
 
-  // Prüfen, ob gültiges Sitzungscookie vorhanden ist
+  // Prüfen, ob gültiges, nicht abgelaufenes Sitzungscookie vorhanden ist
   const cookieVal = context.cookies.get(GATE_COOKIE_NAME) || "";
-  if (cookieVal && constantTimeEqual(cookieVal, expectedToken)) {
+  if (cookieVal && (await verifySignedGateToken(signingSecret, cookieVal))) {
     return;
   }
 

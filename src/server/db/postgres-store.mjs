@@ -114,6 +114,33 @@ export class PostgresStore {
     await this.q(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash]);
   }
 
+  async deleteOtherSessions(userId, keepTokenHash = null) {
+    if (keepTokenHash) {
+      await this.q(`DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, [userId, keepTokenHash]);
+    } else {
+      await this.q(`DELETE FROM sessions WHERE user_id = $1`, [userId]);
+    }
+  }
+
+  async consumeRateLimit(bucketKey, maxCount, windowMs) {
+    const resetIso = new Date(Date.now() + windowMs).toISOString();
+    const rows = await this.q(
+      `INSERT INTO rate_limits (bucket_key, hit_count, window_reset_at)
+       VALUES ($1, 1, $2::timestamptz)
+       ON CONFLICT (bucket_key) DO UPDATE SET
+         hit_count = CASE WHEN rate_limits.window_reset_at <= NOW() THEN 1 ELSE rate_limits.hit_count + 1 END,
+         window_reset_at = CASE WHEN rate_limits.window_reset_at <= NOW() THEN $2::timestamptz ELSE rate_limits.window_reset_at END
+       RETURNING hit_count`,
+      [String(bucketKey).slice(0, 120), resetIso]
+    );
+    const hits = Number(rows[0]?.hit_count || 1);
+    // Gelegentlich abgelaufene Buckets bereinigen (ca. 2% der Calls)
+    if (Math.random() < 0.02) {
+      this.q(`DELETE FROM rate_limits WHERE window_reset_at < NOW() - INTERVAL '1 hour'`).catch(() => {});
+    }
+    return hits <= maxCount;
+  }
+
   async getUserByUsernameLower(lower) {
     const rows = await this.q(
       `SELECT id, username, username_lower, password_hash, bio,
@@ -449,9 +476,10 @@ export class PostgresStore {
     const surfaces = [...new Set([...defaultSurfaces, ...artworks.map((a) => a.surface).filter(Boolean)])];
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
 
+    const viewerIsMod = Boolean(currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN'));
     return {
       currentUser,
-      users: usersRows.map(sanitizePublicUser),
+      users: usersRows.map((u) => sanitizePublicUser(u, { includeRole: viewerIsMod })),
       artists: artistsRows,
       spots: spotsRows.map((s) => ({
         id: s.id,
@@ -706,10 +734,36 @@ export class PostgresStore {
             [spotId, input.lat, input.lng, input.addressLabel, input.district, input.spotDescription || '', userId]
           );
         } else if (input.markPreviousOverpainted) {
-          await client.query(
-            `UPDATE artworks SET status = 'OVERPAINTED' WHERE spot_id = $1 AND status = 'ACTIVE'`,
-            [spotId]
-          );
+          if (input.actorIsModerator) {
+            await client.query(
+              `UPDATE artworks SET status = 'OVERPAINTED' WHERE spot_id = $1 AND status = 'ACTIVE'`,
+              [spotId]
+            );
+          } else {
+            // Eigene Werke am Spot direkt auf OVERPAINTED setzen
+            await client.query(
+              `UPDATE artworks SET status = 'OVERPAINTED' WHERE spot_id = $1 AND status = 'ACTIVE' AND uploader_id = $2`,
+              [spotId, userId]
+            );
+            // Fuer fremde aktive Werke am selben Spot geordnet eine Uploader-Freigabe (status_request) anlegen
+            const { rows: foreignActive } = await client.query(
+              `SELECT id FROM artworks WHERE spot_id = $1 AND status = 'ACTIVE' AND (uploader_id IS NULL OR uploader_id <> $2)`,
+              [spotId, userId]
+            );
+            for (const faw of foreignActive) {
+              const { rows: existsReq } = await client.query(
+                `SELECT 1 FROM status_requests WHERE artwork_id = $1 AND state = 'PENDING' AND proposed_status = 'OVERPAINTED' LIMIT 1`,
+                [faw.id]
+              );
+              if (existsReq.length === 0) {
+                await client.query(
+                  `INSERT INTO status_requests (id, artwork_id, requester_id, proposed_status, reason, state)
+                   VALUES ($1, $2, $3, 'OVERPAINTED', 'Neues Foto an diesem Spot hochgeladen', 'PENDING')`,
+                  [randomId('sreq'), faw.id, userId]
+                );
+              }
+            }
+          }
         }
       }
 
@@ -959,11 +1013,11 @@ export class PostgresStore {
     for (const [uid, wrapped] of Object.entries(keyEnvelopes)) {
       if (!uid || !wrapped) continue;
       if (allowedSet && !allowedSet.has(uid)) continue;
+      // Unveraenderlich (DO NOTHING): bestehende Schluesselpakete koennen nicht durch Dritte ueberschrieben/sabotiert werden!
       await this.q(
         `INSERT INTO conversation_key_envelopes (conversation_id, user_id, key_version, wrapped_key)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT (conversation_id, user_id, key_version)
-         DO UPDATE SET wrapped_key = EXCLUDED.wrapped_key`,
+         ON CONFLICT (conversation_id, user_id, key_version) DO NOTHING`,
         [conversationId, uid, keyVersion, wrapped]
       );
       storedCount++;
@@ -1046,8 +1100,16 @@ export class PostgresStore {
     if (!myPart && !isSiteAdmin) {
       throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
     }
-    const ver = Math.max(1, Number(keyVersion || Number(conv.current_key_version || 0) + 1));
-    if (conv.is_group && Number(conv.current_key_version || 0) > 0 && ver > Number(conv.current_key_version || 0)) {
+    const curVer = Number(conv.current_key_version || 0);
+    const expectedNextVer = curVer + 1;
+    const ver = Number(keyVersion || expectedNextVer);
+    if (!Number.isInteger(ver) || ver !== expectedNextVer) {
+      throw Object.assign(
+        new Error(`Ungültige Schlüssel-Version (erwartet Version ${expectedNextVer}; bestehende Schlüssel können nicht überschrieben werden).`),
+        { statusCode: 409 }
+      );
+    }
+    if (conv.is_group && curVer > 0) {
       const isGroupAdmin = Boolean(myPart && (myPart.role === 'ADMIN' || conv.created_by === actorId));
       if (!isGroupAdmin && !isSiteAdmin) {
         throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
