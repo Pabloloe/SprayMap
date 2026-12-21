@@ -774,6 +774,16 @@ select.input-dark option { background: #ffffff; color: #0b1120; }
 .view { display: none; height: 100%; width: 100%; }
 .view.active { display: block; }
 
+/* Vollflächige Scroll-Container für zentrierte Seiten (Scrollen funktioniert links, mittig & rechts) */
+#view-profile,
+#view-admin,
+#view-guide {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
 /* Mobile Bottom Tabbar (Hidden on Desktop) */
 .mobile-tabbar { display: none; }
 
@@ -2129,9 +2139,6 @@ select.input-dark option { background: #ffffff; color: #0b1120; }
 
 /* ==================== VIEW 4: PROFILE (Architektur-Rahmen + Verlängerte Fluchtlinien) ==================== */
 .profile-container {
-  height: 100%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 26px 28px 64px;
   max-width: 1140px;
   margin: 0 auto;
@@ -2890,9 +2897,6 @@ body[data-active-view="messages"] .legal-corner-bar { display: none; }
   max-width: 1140px;
   margin: 0 auto;
   padding: 24px 22px 84px;
-  height: 100%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -3878,9 +3882,6 @@ body[data-active-view="messages"] .legal-corner-bar { display: none; }
   max-width: 1080px;
   margin: 0 auto;
   padding: 26px 24px 80px;
-  height: 100%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 20px;
