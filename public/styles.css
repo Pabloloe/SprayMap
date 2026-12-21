@@ -105,6 +105,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .hidden { display: none !important; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .muted { color: var(--text-muted); font-size: 13px; }
 .subtle-meta { font-size: 11.5px; color: var(--text-dim); font-family: var(--font-mono); }
 .coord-subtle {
@@ -2391,6 +2402,9 @@ select.input-dark option { background: #ffffff; color: #0b1120; }
   border-radius: 0;
   padding: 0;
 }
+.target-toggle.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
 .target-toggle-btn {
   padding: 8px 10px;
   border-radius: 0;
@@ -4213,6 +4227,19 @@ body[data-active-view="messages"] .legal-corner-bar { display: none; }
   background: color-mix(in oklab, var(--green) 11%, white);
   border: 1px solid var(--green);
   color: var(--green);
+}
+.feature-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  background: var(--signal-soft);
+  border: 1px solid var(--signal);
+  color: var(--signal);
 }
 
 /* Luftigere E2EE-Checkliste + kompakte Box für Teilen/Verteilen-Modal */

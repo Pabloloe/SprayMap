@@ -1413,9 +1413,10 @@ export class LocalFileStore {
 
   async createStoreSubmission(submitterId, input) {
     this.data.store_submissions = this.data.store_submissions || [];
-    const kind = String(input.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    const rawKind = String(input.kind || 'STORE').toUpperCase();
+    const kind = rawKind === 'HOF' ? 'HOF' : rawKind === 'FEATURE' ? 'FEATURE' : 'STORE';
     const sub = {
-      id: randomId(kind === 'HOF' ? 'hofsub' : 'stsub'),
+      id: randomId(kind === 'HOF' ? 'hofsub' : kind === 'FEATURE' ? 'ftsub' : 'stsub'),
       kind,
       name: input.name,
       city: input.city,
@@ -1449,54 +1450,59 @@ export class LocalFileStore {
       throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
     }
 
-    const kind = String(sub.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    const rawKind = String(sub.kind || 'STORE').toUpperCase();
+    const kind = rawKind === 'HOF' ? 'HOF' : rawKind === 'FEATURE' ? 'FEATURE' : 'STORE';
     let createdStore = null;
     let createdHall = null;
     if (decision === 'APPROVE') {
-      const finalLat = Number.isFinite(lat) ? lat : sub.lat;
-      const finalLng = Number.isFinite(lng) ? lng : sub.lng;
-      if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
-        throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten (Breitengrad & Längengrad) erforderlich.'), { statusCode: 400 });
-      }
-      sub.lat = finalLat;
-      sub.lng = finalLng;
-      if (kind === 'HOF') {
-        createdHall = {
-          id: randomId('hof'),
-          is_custom: true,
-          name: sub.name,
-          city: sub.city,
-          address: sub.address,
-          lat: finalLat,
-          lng: finalLng,
-          surface: sub.hours || 'Freigegebene Wandfläche',
-          rules:
-            (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
-            'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.',
-          description: sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
-        };
-        this.data.halls.push(createdHall);
-        sub.approved_hall_id = createdHall.id;
+      if (kind === 'FEATURE') {
+        sub.status = 'APPROVED';
       } else {
-        createdStore = {
-          id: randomId('store'),
-          name: sub.name,
-          city: sub.city,
-          address: sub.address,
-          lat: finalLat,
-          lng: finalLng,
-          hours: sub.hours || 'Öffnungszeiten vor Ort erfragen',
-          brands: Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'],
-          description: sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
-        };
-        this.data.stores.push(createdStore);
-        sub.approved_store_id = createdStore.id;
+        const finalLat = Number.isFinite(lat) ? lat : sub.lat;
+        const finalLng = Number.isFinite(lng) ? lng : sub.lng;
+        if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
+          throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten (Breitengrad & Längengrad) erforderlich.'), { statusCode: 400 });
+        }
+        sub.lat = finalLat;
+        sub.lng = finalLng;
+        if (kind === 'HOF') {
+          createdHall = {
+            id: randomId('hof'),
+            is_custom: true,
+            name: sub.name,
+            city: sub.city,
+            address: sub.address,
+            lat: finalLat,
+            lng: finalLng,
+            surface: sub.hours || 'Freigegebene Wandfläche',
+            rules:
+              (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
+              'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.',
+            description: sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
+          };
+          this.data.halls.push(createdHall);
+          sub.approved_hall_id = createdHall.id;
+        } else {
+          createdStore = {
+            id: randomId('store'),
+            name: sub.name,
+            city: sub.city,
+            address: sub.address,
+            lat: finalLat,
+            lng: finalLng,
+            hours: sub.hours || 'Öffnungszeiten vor Ort erfragen',
+            brands: Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'],
+            description: sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
+          };
+          this.data.stores.push(createdStore);
+          sub.approved_store_id = createdStore.id;
+        }
+        sub.status = 'APPROVED';
       }
-      sub.status = 'APPROVED';
     } else {
       sub.status = 'REJECTED';
     }
-    sub.review_note = reviewNote || '';
+    sub.review_note = reviewNote || (kind === 'FEATURE' && decision === 'APPROVE' ? 'Als Feature-Idee übernommen / geplant' : '');
     sub.reviewed_by = reviewerId;
     sub.reviewed_at = new Date().toISOString();
     this.save();

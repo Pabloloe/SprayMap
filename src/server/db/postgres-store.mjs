@@ -1872,15 +1872,18 @@ export class PostgresStore {
 
     const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
     const totalHalls = VERIFIED_HALLS.length + extraHallsRows.filter((h) => h && !baseHallIds.has(h.id)).length;
-    const storeSubs = storeSubsRows.map((s) => ({
-      ...s,
-      kind: String(s.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE',
-      lat: s.lat !== null && s.lat !== undefined ? Number(s.lat) : null,
-      lng: s.lng !== null && s.lng !== undefined ? Number(s.lng) : null,
-      brands: Array.isArray(s.brands) ? s.brands : [],
-      created_at: toIsoTs(s.created_at),
-      reviewed_at: toIsoTs(s.reviewed_at)
-    }));
+    const storeSubs = storeSubsRows.map((s) => {
+      const k = String(s.kind || 'STORE').toUpperCase();
+      return {
+        ...s,
+        kind: k === 'HOF' ? 'HOF' : k === 'FEATURE' ? 'FEATURE' : 'STORE',
+        lat: s.lat !== null && s.lat !== undefined ? Number(s.lat) : null,
+        lng: s.lng !== null && s.lng !== undefined ? Number(s.lng) : null,
+        brands: Array.isArray(s.brands) ? s.brands : [],
+        created_at: toIsoTs(s.created_at),
+        reviewed_at: toIsoTs(s.reviewed_at)
+      };
+    });
 
     const baseStats = statsRows[0] || {
       total_users: 0,
@@ -1978,8 +1981,9 @@ export class PostgresStore {
   }
 
   async createStoreSubmission(submitterId, input) {
-    const kind = String(input.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
-    const id = randomId(kind === 'HOF' ? 'hofsub' : 'stsub');
+    const rawKind = String(input.kind || 'STORE').toUpperCase();
+    const kind = rawKind === 'HOF' ? 'HOF' : rawKind === 'FEATURE' ? 'FEATURE' : 'STORE';
+    const id = randomId(kind === 'HOF' ? 'hofsub' : kind === 'FEATURE' ? 'ftsub' : 'stsub');
     const [row] = await this.q(
       `INSERT INTO store_submissions (id, kind, name, city, address, lat, lng, hours, brands, description, contact_info, submitted_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -2009,65 +2013,73 @@ export class PostgresStore {
     if (sub.status !== 'PENDING') {
       throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
     }
-    const kind = String(sub.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    const rawKind = String(sub.kind || 'STORE').toUpperCase();
+    const kind = rawKind === 'HOF' ? 'HOF' : rawKind === 'FEATURE' ? 'FEATURE' : 'STORE';
     let createdStore = null;
     let createdHall = null;
     if (decision === 'APPROVE') {
-      const finalLat = Number.isFinite(lat) ? lat : Number(sub.lat);
-      const finalLng = Number.isFinite(lng) ? lng : Number(sub.lng);
-      if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
-        throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten erforderlich.'), { statusCode: 400 });
-      }
-      if (kind === 'HOF') {
-        const hallId = randomId('hof');
-        const rulesText =
-          (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
-          'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.';
-        const [hl] = await this.q(
-          `INSERT INTO halls (id, name, city, address, lat, lng, surface, rules, description)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING *`,
-          [
-            hallId,
-            sub.name,
-            sub.city,
-            sub.address,
-            finalLat,
-            finalLng,
-            sub.hours || 'Freigegebene Wandfläche',
-            rulesText,
-            sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
-          ]
-        );
-        createdHall = hl;
+      if (kind === 'FEATURE') {
         await this.q(
-          `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_hall_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
-          [submissionId, finalLat, finalLng, reviewNote || '', hallId, reviewerId]
+          `UPDATE store_submissions SET status = 'APPROVED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1`,
+          [submissionId, reviewNote || 'Als Feature-Idee übernommen / geplant', reviewerId]
         );
       } else {
-        const storeId = randomId('store');
-        const brands = Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'];
-        const [st] = await this.q(
-          `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING *`,
-          [
-            storeId,
-            sub.name,
-            sub.city,
-            sub.address,
-            finalLat,
-            finalLng,
-            sub.hours || 'Öffnungszeiten vor Ort erfragen',
-            brands,
-            sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
-          ]
-        );
-        createdStore = st;
-        await this.q(
-          `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_store_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
-          [submissionId, finalLat, finalLng, reviewNote || '', storeId, reviewerId]
-        );
+        const finalLat = Number.isFinite(lat) ? lat : Number(sub.lat);
+        const finalLng = Number.isFinite(lng) ? lng : Number(sub.lng);
+        if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
+          throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten erforderlich.'), { statusCode: 400 });
+        }
+        if (kind === 'HOF') {
+          const hallId = randomId('hof');
+          const rulesText =
+            (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
+            'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.';
+          const [hl] = await this.q(
+            `INSERT INTO halls (id, name, city, address, lat, lng, surface, rules, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING *`,
+            [
+              hallId,
+              sub.name,
+              sub.city,
+              sub.address,
+              finalLat,
+              finalLng,
+              sub.hours || 'Freigegebene Wandfläche',
+              rulesText,
+              sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
+            ]
+          );
+          createdHall = hl;
+          await this.q(
+            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_hall_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
+            [submissionId, finalLat, finalLng, reviewNote || '', hallId, reviewerId]
+          );
+        } else {
+          const storeId = randomId('store');
+          const brands = Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'];
+          const [st] = await this.q(
+            `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING *`,
+            [
+              storeId,
+              sub.name,
+              sub.city,
+              sub.address,
+              finalLat,
+              finalLng,
+              sub.hours || 'Öffnungszeiten vor Ort erfragen',
+              brands,
+              sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
+            ]
+          );
+          createdStore = st;
+          await this.q(
+            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_store_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
+            [submissionId, finalLat, finalLng, reviewNote || '', storeId, reviewerId]
+          );
+        }
       }
     } else {
       await this.q(

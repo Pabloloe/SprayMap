@@ -1030,43 +1030,67 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ok: true, state });
     }
 
-    // ==================== SUBMIT: LOKALE SHOPS & HALLS OF FAME VORSCHLAGEN (MIT & OHNE KONTO) ====================
+    // ==================== SUBMIT: SHOPS, HALLS OF FAME & FEATURE-IDEEN (MIT & OHNE KONTO) ====================
     if (method === 'POST' && (pathname === '/api/store-submissions' || pathname === '/api/place-submissions')) {
       const rateKey = authUser ? `stsub:${authUser.id}` : `stsub:ip:${ip}`;
-      if (!(await enforceRateLimit(store, rateKey, 5, 30 * 60 * 1000))) {
+      if (!(await enforceRateLimit(store, rateKey, 6, 30 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Einreichungen in kurzer Zeit. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
-      const kind = String(body.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
-      if (kind === 'HOF') {
-        if (body.is_legal_hall_confirmed !== true && body.is_physical_store_confirmed !== true) {
-          return jsonResponse({ error: 'Bitte bestätige, dass es sich nach deinem Kenntnisstand um eine legal freigegebene Hall of Fame handelt.' }, 400);
-        }
-      } else if (body.is_physical_store_confirmed !== true) {
-        return jsonResponse({ error: 'Bitte bestätige, dass es sich um ein reales, lokales Ladengeschäft vor Ort handelt (kein reiner Online-Shop).' }, 400);
-      }
-      const name = sanitizeText(body.name, 90);
-      const city = sanitizeText(body.city, 60);
-      const address = sanitizeText(body.address, 160);
-      if (name.length < 2 || city.length < 2 || address.length < 5) {
-        return jsonResponse({ error: 'Bitte gib Name, Stadt und Adresse / genaue Lage an.' }, 400);
-      }
-      const hours = sanitizeText(body.hours || body.surface, 120);
-      const description = sanitizeText(body.description, 500);
-      const contactInfo = sanitizeText(body.contact_info, 160);
-      const rawBrands = Array.isArray(body.brands) ? body.brands : String(body.brands || body.rules || '').split(',');
-      const brands = [...new Set(rawBrands.map((b) => sanitizeText(b, 60)).filter(Boolean))].slice(0, 12);
+      const rawKind = String(body.kind || 'STORE').toUpperCase();
+      const kind = rawKind === 'HOF' ? 'HOF' : rawKind === 'FEATURE' ? 'FEATURE' : 'STORE';
 
+      let name = '';
+      let city = '';
+      let address = '';
+      let hours = '';
+      let description = '';
+      let contactInfo = '';
+      let brands = [];
       let lat = null;
       let lng = null;
-      if (body.lat !== undefined && body.lat !== null && body.lat !== '' && body.lng !== undefined && body.lng !== null && body.lng !== '') {
-        const pLat = Number(body.lat);
-        const pLng = Number(body.lng);
-        if (!Number.isFinite(pLat) || !Number.isFinite(pLng) || pLat < -90 || pLat > 90 || pLng < -180 || pLng > 180) {
-          return jsonResponse({ error: 'Ungültige Koordinaten angegeben.' }, 400);
+
+      if (kind === 'FEATURE') {
+        name = sanitizeText(body.name || body.title, 100);
+        city = sanitizeText(body.city || body.category, 60) || 'Allgemein';
+        address = sanitizeText(body.address || body.priority, 60) || 'Wichtig';
+        description = sanitizeText(body.description, 1000);
+        contactInfo = sanitizeText(body.contact_info, 160);
+        if (name.length < 3) {
+          return jsonResponse({ error: 'Bitte gib einen kurzen Titel für deine Feature-Idee an (mind. 3 Zeichen).' }, 400);
         }
-        lat = pLat;
-        lng = pLng;
+        if (description.length < 8) {
+          return jsonResponse({ error: 'Bitte beschreibe kurz, was dir fehlt oder wie das Feature funktionieren soll (mind. 8 Zeichen).' }, 400);
+        }
+      } else {
+        if (kind === 'HOF') {
+          if (body.is_legal_hall_confirmed !== true && body.is_physical_store_confirmed !== true) {
+            return jsonResponse({ error: 'Bitte bestätige, dass es sich nach deinem Kenntnisstand um eine legal freigegebene Hall of Fame handelt.' }, 400);
+          }
+        } else if (body.is_physical_store_confirmed !== true) {
+          return jsonResponse({ error: 'Bitte bestätige, dass es sich um ein reales, lokales Ladengeschäft vor Ort handelt (kein reiner Online-Shop).' }, 400);
+        }
+        name = sanitizeText(body.name, 90);
+        city = sanitizeText(body.city, 60);
+        address = sanitizeText(body.address, 160);
+        if (name.length < 2 || city.length < 2 || address.length < 5) {
+          return jsonResponse({ error: 'Bitte gib Name, Stadt und Adresse / genaue Lage an.' }, 400);
+        }
+        hours = sanitizeText(body.hours || body.surface, 120);
+        description = sanitizeText(body.description, 500);
+        contactInfo = sanitizeText(body.contact_info, 160);
+        const rawBrands = Array.isArray(body.brands) ? body.brands : String(body.brands || body.rules || '').split(',');
+        brands = [...new Set(rawBrands.map((b) => sanitizeText(b, 60)).filter(Boolean))].slice(0, 12);
+
+        if (body.lat !== undefined && body.lat !== null && body.lat !== '' && body.lng !== undefined && body.lng !== null && body.lng !== '') {
+          const pLat = Number(body.lat);
+          const pLng = Number(body.lng);
+          if (!Number.isFinite(pLat) || !Number.isFinite(pLng) || pLat < -90 || pLat > 90 || pLng < -180 || pLng > 180) {
+            return jsonResponse({ error: 'Ungültige Koordinaten angegeben.' }, 400);
+          }
+          lat = pLat;
+          lng = pLng;
+        }
       }
 
       const safetyCheck = checkContentSafety(name, city, address, hours, description, brands.join(' '));

@@ -151,7 +151,8 @@ function stripWebpMetadata(buf) {
   if (buf.length < 16 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
     return buf;
   }
-  const dropTypes = new Set(['EXIF', 'XMP ']);
+  // EXIF, XMP und fremde ICC-Farbprofile (ICCP) strippen -> einheitliches sRGB ohne Kamera-Metadaten
+  const dropTypes = new Set(['EXIF', 'XMP ', 'ICCP']);
   const kept = [];
   let offset = 12;
 
@@ -163,9 +164,9 @@ function stripWebpMetadata(buf) {
 
     if (!dropTypes.has(fourcc)) {
       const slice = Buffer.from(buf.subarray(offset, Math.min(offset + padded, buf.length)));
-      // In VP8X-Header die EXIF (bit 3 = 0x08) und XMP (bit 2 = 0x04) Flags löschen
+      // In VP8X-Header die ICC (bit 5 = 0x20), EXIF (bit 3 = 0x08) und XMP (bit 2 = 0x04) Flags löschen
       if (fourcc === 'VP8X' && slice.length >= 12) {
-        slice[8] = slice[8] & ~(0x08 | 0x04);
+        slice[8] = slice[8] & ~(0x20 | 0x08 | 0x04);
       }
       kept.push(slice);
     }

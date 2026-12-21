@@ -1523,15 +1523,28 @@ async function init() {
       initMap();
     }
 
-    // Optionaler Deep-Link ?profile=username oder ?view=guide
+    // Optionaler Deep-Link ?profile=username, ?view=guide&tab=..., ?view=explore oder ?q=... (SEO SearchAction)
     const params = new URLSearchParams(window.location.search);
     const profName = params.get('profile');
     const viewParam = params.get('view');
+    const tabParam = params.get('tab');
+    const queryParam = params.get('q');
     if (profName) {
       const target = state.users.find((u) => u.username.toLowerCase() === profName.toLowerCase());
       if (target) openUserProfile(target.id);
-    } else if (viewParam && ['explore', 'messages', 'profile', 'guide', 'admin'].includes(viewParam)) {
+    } else if (queryParam && queryParam.trim()) {
+      state.exploreFilters.query = queryParam.trim();
+      switchView('explore', { skipHistory: true });
+      renderExplore();
+    } else if (viewParam === 'guide') {
+      if (tabParam && ['manifest', 'graffiti', 'legal'].includes(tabParam)) {
+        state.guideTab = tabParam;
+      }
+      switchView('guide', { skipHistory: true });
+    } else if (viewParam && ['explore', 'messages', 'profile', 'admin'].includes(viewParam)) {
       switchView(viewParam, { skipHistory: true });
+    } else {
+      updateSeoMetaForCurrentState();
     }
   } catch (err) {
     toast(`Verbindungsfehler: ${err.message}`, true);
@@ -3078,7 +3091,7 @@ function renderArtworkHeroHtml(artwork, compareTarget) {
         </div>
       `
           : `
-        <img src="${esc(artwork.image_url)}" alt="${esc(artwork.title)}" id="heroClickableImg" />
+        <img src="${esc(artwork.image_url)}" alt="${esc(artwork.title)}" id="heroClickableImg" fetchpriority="high" decoding="async" />
         <div class="hero-badges-top">
           <span class="status-badge status-${esc(artwork.status)}">${statusLabel(artwork.status)}</span>
         </div>
@@ -4128,7 +4141,7 @@ function renderArtworkCard(aw) {
   return `
     <article class="art-card" data-open-artwork="${esc(aw.id)}">
       <div class="art-card-img-wrap">
-        <img src="${esc(aw.image_url)}" alt="${esc(aw.title)}" loading="lazy" />
+        <img src="${esc(aw.image_url)}" alt="${esc(aw.title)} — ${esc(aw.style)} Street-Art${locationLabel ? ` (${esc(locationLabel)})` : ''}" loading="lazy" decoding="async" />
         <div class="art-card-overlay">
           <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
           ${line ? `<span class="transit-code-badge" style="background:${safeCssColor(line.color)}">${esc(line.code)}</span>` : ''}
@@ -6898,6 +6911,86 @@ function renderTopbar() {
   });
 }
 
+const SEO_ORIGIN = 'https://spray-map.netlify.app';
+
+function setMetaTag(attr, key, content) {
+  let el = document.querySelector(`meta[${attr}="${key}"]`);
+  if (!el) {
+    el = document.createElement('meta');
+    el.setAttribute(attr, key);
+    document.head.appendChild(el);
+  }
+  el.setAttribute('content', content);
+}
+
+function updateSeoMeta({ title, description, path = '/' }) {
+  if (title) document.title = title;
+  if (description) {
+    setMetaTag('name', 'description', description);
+    setMetaTag('property', 'og:description', description);
+    setMetaTag('name', 'twitter:description', description);
+  }
+  if (title) {
+    setMetaTag('property', 'og:title', title);
+    setMetaTag('name', 'twitter:title', title);
+  }
+  const canonicalUrl = `${SEO_ORIGIN}${path.startsWith('/') ? path : '/' + path}`;
+  const link = document.querySelector('link[rel="canonical"]');
+  if (link) link.setAttribute('href', canonicalUrl);
+  setMetaTag('property', 'og:url', canonicalUrl);
+}
+
+function updateSeoMetaForCurrentState() {
+  const v = state.activeView || 'map';
+  if (v === 'explore') {
+    updateSeoMeta({
+      title: 'Entdecken — SPRAYMAP Street-Art & Graffiti-Archiv',
+      description: 'Durchsuche dokumentierte Street-Art, Murals, Pieces, Throw-ups und Train-Sightings nach Stil, Untergrund, Status und Bewertung.',
+      path: '/?view=explore'
+    });
+  } else if (v === 'guide') {
+    const t = state.guideTab || 'manifest';
+    if (t === 'graffiti') {
+      updateSeoMeta({
+        title: 'Graffiti-Leitfaden & Kodex — SPRAYMAP',
+        description: 'Graffiti-Stufen von Tag bis Wholecar, respektvoller Umgang an der Wand, Hall-of-Fame-Etikette und Kultur auf Augenhöhe.',
+        path: '/?view=guide&tab=graffiti'
+      });
+    } else if (t === 'legal') {
+      updateSeoMeta({
+        title: 'Rechts-Einordnung für Graffiti & Street-Art — SPRAYMAP',
+        description: 'Grobe rechtliche Einordnung zu § 303 StGB, Schadensersatz, Verjährung und legalen Halls of Fame in Deutschland (keine Rechtsberatung).',
+        path: '/?view=guide&tab=legal'
+      });
+    } else {
+      updateSeoMeta({
+        title: 'Leitfaden & Manifest — SPRAYMAP',
+        description: 'Wofür SPRAYMAP steht: künstlerische Entfaltung, Unterstützung lokaler Shops, Inklusion und offenes urbanes Kunstarchiv.',
+        path: '/?view=guide'
+      });
+    }
+  } else if (v === 'profile') {
+    const u = state.profileUserId ? getUser(state.profileUserId) || state.currentUser : state.currentUser;
+    updateSeoMeta({
+      title: u ? `@${u.username} — Profil auf SPRAYMAP` : 'Profil — SPRAYMAP',
+      description: u ? `Dokumentierte Street-Art-Beiträge und Entdeckungen von @${u.username} auf SPRAYMAP.` : 'Dein anonymes Profil auf SPRAYMAP.',
+      path: u ? `/?profile=${encodeURIComponent(u.username)}` : '/?view=profile'
+    });
+  } else if (v === 'messages') {
+    updateSeoMeta({
+      title: 'Verschlüsselte Chats (E2EE) — SPRAYMAP',
+      description: 'Ende-zu-Ende-verschlüsselte Direktnachrichten und Gruppen-Chats für vertrauenswürdige Mitglieder der SPRAYMAP Community.',
+      path: '/?view=messages'
+    });
+  } else {
+    updateSeoMeta({
+      title: 'SPRAYMAP — Street-Art Karte, Halls of Fame & Graffiti-Archiv',
+      description: 'Interaktive Street-Art & Graffiti-Karte für Deutschland und Europa: legale Halls of Fame, lokale Graffiti-Shops, ÖPNV-Linien, Wand-Historie und Community-Archiv.',
+      path: '/'
+    });
+  }
+}
+
 function switchView(viewName, { skipHistory = false } = {}) {
   if (viewName === 'admin' && !isModeratorUser()) {
     toast('Kein Zugriff: Nur für Administratoren & Moderatoren.', true);
@@ -6925,12 +7018,17 @@ function switchView(viewName, { skipHistory = false } = {}) {
   if (viewName === 'admin') {
     loadAdminOverview();
   }
+  updateSeoMetaForCurrentState();
   if (!skipHistory && window.history?.pushState) {
     try {
       const url = new URL(window.location.href);
       url.searchParams.delete('profile');
+      url.searchParams.delete('tab');
       if (viewName === 'map') url.searchParams.delete('view');
       else url.searchParams.set('view', viewName);
+      if (viewName === 'guide' && state.guideTab && state.guideTab !== 'manifest') {
+        url.searchParams.set('tab', state.guideTab);
+      }
       window.history.pushState({ view: viewName, profileUserId: viewName === 'profile' ? state.profileUserId : null }, '', url.toString());
     } catch (_) {}
   }
@@ -7302,94 +7400,156 @@ function renderGuideView() {
     btn.addEventListener('click', () => {
       state.guideTab = btn.dataset.guideTab;
       renderGuideView();
+      updateSeoMetaForCurrentState();
+      if (window.history?.replaceState) {
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.set('view', 'guide');
+          if (state.guideTab === 'manifest') url.searchParams.delete('tab');
+          else url.searchParams.set('tab', state.guideTab);
+          window.history.replaceState({ view: 'guide', guideTab: state.guideTab }, '', url.toString());
+        } catch (_) {}
+      }
     })
   );
 }
 
-// ==================== SUBMIT: LOKALEN SHOP ODER HALL OF FAME EINREICHEN (MIT & OHNE KONTO) ====================
+// ==================== SUBMIT: SHOP, HALL OF FAME ODER FEATURE-IDEE EINREICHEN (MIT & OHNE KONTO) ====================
 function openStoreSubmissionModal(initialKind = 'STORE') {
-  let activeKind = String(initialKind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+  const rawInit = String(initialKind || 'STORE').toUpperCase();
+  let activeKind = rawInit === 'HOF' ? 'HOF' : rawInit === 'FEATURE' ? 'FEATURE' : 'STORE';
   const mapCenter = state.map && !state.useFallbackMap ? state.map.getCenter() : null;
 
   function renderSubmitForm() {
     const isHof = activeKind === 'HOF';
-    byId('confirmTitle').textContent = 'Submit — Shop oder Hall of Fame';
+    const isFeature = activeKind === 'FEATURE';
+    byId('confirmTitle').textContent = 'Submit — Shop, Hall oder Feature';
     const body = byId('confirmBody');
     body.innerHTML = `
-      <div class="target-toggle" style="margin-bottom:12px">
-        <button type="button" class="target-toggle-btn${!isHof ? ' active' : ''}" data-sub-kind="STORE">Lokaler Shop</button>
-        <button type="button" class="target-toggle-btn${isHof ? ' active' : ''}" data-sub-kind="HOF">Hall of Fame (legal)</button>
+      <div class="target-toggle cols-3" style="margin-bottom:12px">
+        <button type="button" class="target-toggle-btn${activeKind === 'STORE' ? ' active' : ''}" data-sub-kind="STORE">Lokaler Shop</button>
+        <button type="button" class="target-toggle-btn${isHof ? ' active' : ''}" data-sub-kind="HOF">Hall of Fame</button>
+        <button type="button" class="target-toggle-btn${isFeature ? ' active' : ''}" data-sub-kind="FEATURE">Feature-Idee</button>
       </div>
       <p class="muted" style="margin-bottom:12px;font-size:12.5px">
         ${
-          isHof
-            ? 'Fehlt eine legale Graffiti-Wand / Hall of Fame auf der Karte? Reiche sie hier ein (auch ohne Konto) — wir prüfen die Freigabe und schalten sie live.'
-            : 'Fehlt ein lokaler Graffiti- oder Kunstladen auf der Karte (oder betreibst du selbst einen)? Reiche ihn hier ein (auch ohne Konto) — wir prüfen und ergänzen ihn.'
+          isFeature
+            ? 'Dir fehlt eine wichtige Funktion auf SPRAYMAP oder du hast eine Idee, was noch besser werden kann? Teile es uns direkt mit (auch ohne Konto) — wir lesen jeden Vorschlag.'
+            : isHof
+              ? 'Fehlt eine legale Graffiti-Wand / Hall of Fame auf der Karte? Reiche sie hier ein (auch ohne Konto) — wir prüfen die Freigabe und schalten sie live.'
+              : 'Fehlt ein lokaler Graffiti- oder Kunstladen auf der Karte (oder betreibst du selbst einen)? Reiche ihn hier ein (auch ohne Konto) — wir prüfen und ergänzen ihn.'
         }
       </p>
-      <form id="storeSubmitForm" style="display:flex;flex-direction:column;gap:10px">
-        <div class="coord-row">
-          <div class="form-field">
-            <label class="mini-label">${isHof ? 'Name der Hall of Fame *' : 'Shop-Name *'}</label>
-            <input type="text" id="stSubName" class="input-dark" placeholder="${isHof ? 'z. B. Hall of Fame Nordbahnhof' : 'z. B. Farbwerk Street-Art'}" maxlength="90" required />
-          </div>
-          <div class="form-field">
-            <label class="mini-label">Stadt *</label>
-            <input type="text" id="stSubCity" class="input-dark" placeholder="z. B. Stuttgart" maxlength="60" required />
-          </div>
-        </div>
-        <div class="form-field">
-          <label class="mini-label">${isHof ? 'Adresse / genaue Lage *' : 'Vollständige Adresse (Straße, Nr., PLZ) *'}</label>
-          <input type="text" id="stSubAddress" class="input-dark" placeholder="${isHof ? 'z. B. Mittnachtstraße / Unterführung' : 'z. B. Rotebühlstraße 42, 70178 Stuttgart'}" maxlength="160" required />
-        </div>
-        <div class="coord-row">
-          <div class="form-field">
-            <label class="mini-label">${isHof ? 'Wand-Art / Länge (optional)' : 'Öffnungszeiten (optional)'}</label>
-            <input type="text" id="stSubHours" class="input-dark" placeholder="${isHof ? 'z. B. Betonwand, ca. 120 m, überdacht' : 'z. B. Mo–Fr 11–19 · Sa 11–17'}" maxlength="120" />
-          </div>
-          <div class="form-field">
-            <label class="mini-label">${isHof ? 'Hinweise / Besonderheiten (optional)' : 'Sortiment / Marken (Komma-getrennt)'}</label>
-            <input type="text" id="stSubBrands" class="input-dark" placeholder="${isHof ? 'z. B. frei zugänglich, Schilder beachten' : 'Montana, Molotow, Loop, Caps'}" maxlength="180" />
-          </div>
-        </div>
-        <div class="form-field">
-          <label class="mini-label">Kurzbeschreibung (optional)</label>
-          <textarea id="stSubDesc" class="input-dark" rows="2" maxlength="500" placeholder="${isHof ? 'Zugang, Beleuchtung, Besonderheiten der Wand…' : 'Was zeichnet den Laden vor Ort aus?'}"></textarea>
-        </div>
-        <div class="coord-row">
-          <div class="form-field">
-            <label class="mini-label">Breitengrad / Lat (optional)</label>
-            <input type="number" step="any" id="stSubLat" class="input-dark" placeholder="z. B. 48.7758" />
-          </div>
-          <div class="form-field">
-            <label class="mini-label">Längengrad / Lng (optional)</label>
-            <input type="number" step="any" id="stSubLng" class="input-dark" placeholder="z. B. 9.1829" />
-          </div>
-        </div>
-        ${
-          mapCenter
-            ? `<div><button type="button" class="btn btn-sm btn-ghost" id="stSubUseMapCenterBtn">Aktuelle Kartenmitte übernehmen (${mapCenter.lat.toFixed(4)}, ${mapCenter.lng.toFixed(4)})</button></div>`
-            : ''
-        }
-        <div class="form-field">
-          <label class="mini-label">${isHof ? 'Quelle / Link / Kontakt zur Prüfung (nur Admins, optional)' : 'Website / Instagram / Kontakt zur Prüfung (nur Admins, optional)'}</label>
-          <input type="text" id="stSubContact" class="input-dark" placeholder="${isHof ? 'z. B. Link zur Stadt-Info oder Verein' : 'z. B. @meinshop oder Website-URL'}" maxlength="160" />
-        </div>
-        <div class="legal-check-group">
-          <label class="inline-check legal-check">
-            <input type="checkbox" id="stSubPhysicalCheck" required />
-            <span>${
-              isHof
-                ? 'Ich bestätige nach meinem Kenntnisstand, dass es sich um eine <strong>offiziell freigegebene / legale Hall of Fame</strong> handelt. *'
-                : 'Ich bestätige, dass es sich um ein <strong>reales, lokales Ladengeschäft vor Ort</strong> handelt (kein reiner Online-Shop). *'
-            }</span>
-          </label>
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
-          <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
-          <button type="submit" class="btn btn-primary" id="stSubSubmitBtn">Zur Prüfung einreichen</button>
-        </div>
-      </form>
+      ${
+        isFeature
+          ? `
+            <form id="storeSubmitForm" style="display:flex;flex-direction:column;gap:10px">
+              <div class="form-field">
+                <label class="mini-label">Titel / Kurze Idee *</label>
+                <input type="text" id="stSubName" class="input-dark" placeholder="z. B. Routenplaner zwischen Halls oder Favoriten-Filter" maxlength="100" required />
+              </div>
+              <div class="coord-row">
+                <div class="form-field">
+                  <label class="mini-label">Bereich</label>
+                  <select id="stSubCity" class="input-dark">
+                    <option value="Karte & Spots">Karte & Spots</option>
+                    <option value="Halls & Shops">Halls & Shops</option>
+                    <option value="Uploads & Fotos">Uploads & Fotos</option>
+                    <option value="Profil & Community">Profil & Community</option>
+                    <option value="Chats (E2EE)">Chats (E2EE)</option>
+                    <option value="Design & Bedienung">Design & Bedienung</option>
+                    <option value="Sonstiges">Sonstiges</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label class="mini-label">Wichtigkeit</label>
+                  <select id="stSubAddress" class="input-dark">
+                    <option value="Wichtig für mich" selected>Wichtig für mich</option>
+                    <option value="Nice-to-have">Nice-to-have</option>
+                    <option value="Fehlt dringend / Problem">Fehlt dringend / Problem</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="mini-label">Was fehlt dir & wie soll es funktionieren? *</label>
+                <textarea id="stSubDesc" class="input-dark" rows="4" maxlength="1000" required placeholder="Beschreibe kurz dein Anliegen, den Anwendungsfall und was dir im Alltag auf SPRAYMAP helfen würde…"></textarea>
+              </div>
+              <div class="form-field">
+                <label class="mini-label">Kontakt für Rückfragen (nur Admins, optional)</label>
+                <input type="text" id="stSubContact" class="input-dark" value="${state.currentUser ? '@' + esc(state.currentUser.username) : ''}" placeholder="z. B. @Nutzername oder optional frei lassen" maxlength="160" />
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+                <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+                <button type="submit" class="btn btn-primary" id="stSubSubmitBtn">Feature-Idee einreichen</button>
+              </div>
+            </form>
+          `
+          : `
+            <form id="storeSubmitForm" style="display:flex;flex-direction:column;gap:10px">
+              <div class="coord-row">
+                <div class="form-field">
+                  <label class="mini-label">${isHof ? 'Name der Hall of Fame *' : 'Shop-Name *'}</label>
+                  <input type="text" id="stSubName" class="input-dark" placeholder="${isHof ? 'z. B. Hall of Fame Nordbahnhof' : 'z. B. Farbwerk Street-Art'}" maxlength="90" required />
+                </div>
+                <div class="form-field">
+                  <label class="mini-label">Stadt *</label>
+                  <input type="text" id="stSubCity" class="input-dark" placeholder="z. B. Stuttgart" maxlength="60" required />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="mini-label">${isHof ? 'Adresse / genaue Lage *' : 'Vollständige Adresse (Straße, Nr., PLZ) *'}</label>
+                <input type="text" id="stSubAddress" class="input-dark" placeholder="${isHof ? 'z. B. Mittnachtstraße / Unterführung' : 'z. B. Rotebühlstraße 42, 70178 Stuttgart'}" maxlength="160" required />
+              </div>
+              <div class="coord-row">
+                <div class="form-field">
+                  <label class="mini-label">${isHof ? 'Wand-Art / Länge (optional)' : 'Öffnungszeiten (optional)'}</label>
+                  <input type="text" id="stSubHours" class="input-dark" placeholder="${isHof ? 'z. B. Betonwand, ca. 120 m, überdacht' : 'z. B. Mo–Fr 11–19 · Sa 11–17'}" maxlength="120" />
+                </div>
+                <div class="form-field">
+                  <label class="mini-label">${isHof ? 'Hinweise / Besonderheiten (optional)' : 'Sortiment / Marken (Komma-getrennt)'}</label>
+                  <input type="text" id="stSubBrands" class="input-dark" placeholder="${isHof ? 'z. B. frei zugänglich, Schilder beachten' : 'Montana, Molotow, Loop, Caps'}" maxlength="180" />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="mini-label">Kurzbeschreibung (optional)</label>
+                <textarea id="stSubDesc" class="input-dark" rows="2" maxlength="500" placeholder="${isHof ? 'Zugang, Beleuchtung, Besonderheiten der Wand…' : 'Was zeichnet den Laden vor Ort aus?'}"></textarea>
+              </div>
+              <div class="coord-row">
+                <div class="form-field">
+                  <label class="mini-label">Breitengrad / Lat (optional)</label>
+                  <input type="number" step="any" id="stSubLat" class="input-dark" placeholder="z. B. 48.7758" />
+                </div>
+                <div class="form-field">
+                  <label class="mini-label">Längengrad / Lng (optional)</label>
+                  <input type="number" step="any" id="stSubLng" class="input-dark" placeholder="z. B. 9.1829" />
+                </div>
+              </div>
+              ${
+                mapCenter
+                  ? `<div><button type="button" class="btn btn-sm btn-ghost" id="stSubUseMapCenterBtn">Aktuelle Kartenmitte übernehmen (${mapCenter.lat.toFixed(4)}, ${mapCenter.lng.toFixed(4)})</button></div>`
+                  : ''
+              }
+              <div class="form-field">
+                <label class="mini-label">${isHof ? 'Quelle / Link / Kontakt zur Prüfung (nur Admins, optional)' : 'Website / Instagram / Kontakt zur Prüfung (nur Admins, optional)'}</label>
+                <input type="text" id="stSubContact" class="input-dark" placeholder="${isHof ? 'z. B. Link zur Stadt-Info oder Verein' : 'z. B. @meinshop oder Website-URL'}" maxlength="160" />
+              </div>
+              <div class="legal-check-group">
+                <label class="inline-check legal-check">
+                  <input type="checkbox" id="stSubPhysicalCheck" required />
+                  <span>${
+                    isHof
+                      ? 'Ich bestätige nach meinem Kenntnisstand, dass es sich um eine <strong>offiziell freigegebene / legale Hall of Fame</strong> handelt. *'
+                      : 'Ich bestätige, dass es sich um ein <strong>reales, lokales Ladengeschäft vor Ort</strong> handelt (kein reiner Online-Shop). *'
+                  }</span>
+                </label>
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+                <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+                <button type="submit" class="btn btn-primary" id="stSubSubmitBtn">Zur Prüfung einreichen</button>
+              </div>
+            </form>
+          `
+      }
     `;
 
     body.querySelectorAll('[data-sub-kind]').forEach((btn) =>
@@ -7407,33 +7567,50 @@ function openStoreSubmissionModal(initialKind = 'STORE') {
     byId('storeSubmitForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const btn = byId('stSubSubmitBtn');
+      const prevLabel = btn.textContent;
       btn.disabled = true;
       btn.textContent = 'Wird eingereicht…';
       try {
+        const payload = isFeature
+          ? {
+              kind: 'FEATURE',
+              name: byId('stSubName').value.trim(),
+              city: byId('stSubCity').value.trim(),
+              address: byId('stSubAddress').value.trim(),
+              description: byId('stSubDesc').value.trim(),
+              contact_info: byId('stSubContact').value.trim()
+            }
+          : {
+              kind: activeKind,
+              name: byId('stSubName').value.trim(),
+              city: byId('stSubCity').value.trim(),
+              address: byId('stSubAddress').value.trim(),
+              hours: byId('stSubHours').value.trim(),
+              brands: byId('stSubBrands').value.trim(),
+              description: byId('stSubDesc').value.trim(),
+              lat: byId('stSubLat').value.trim(),
+              lng: byId('stSubLng').value.trim(),
+              contact_info: byId('stSubContact').value.trim(),
+              is_physical_store_confirmed: !isHof ? byId('stSubPhysicalCheck').checked : false,
+              is_legal_hall_confirmed: isHof ? byId('stSubPhysicalCheck').checked : false
+            };
         await api('/api/place-submissions', {
           method: 'POST',
-          body: JSON.stringify({
-            kind: activeKind,
-            name: byId('stSubName').value.trim(),
-            city: byId('stSubCity').value.trim(),
-            address: byId('stSubAddress').value.trim(),
-            hours: byId('stSubHours').value.trim(),
-            brands: byId('stSubBrands').value.trim(),
-            description: byId('stSubDesc').value.trim(),
-            lat: byId('stSubLat').value.trim(),
-            lng: byId('stSubLng').value.trim(),
-            contact_info: byId('stSubContact').value.trim(),
-            is_physical_store_confirmed: !isHof ? byId('stSubPhysicalCheck').checked : false,
-            is_legal_hall_confirmed: isHof ? byId('stSubPhysicalCheck').checked : false
-          })
+          body: JSON.stringify(payload)
         });
         byId('confirmModal').classList.add('hidden');
         if (isModeratorUser()) loadAdminOverview(true);
-        toast(isHof ? 'Danke! Deine Hall of Fame wurde zur Prüfung eingereicht.' : 'Danke! Dein Shop-Vorschlag wurde zur Prüfung eingereicht.');
+        toast(
+          isFeature
+            ? 'Danke! Deine Feature-Idee wurde direkt ans Team übermittelt.'
+            : isHof
+              ? 'Danke! Deine Hall of Fame wurde zur Prüfung eingereicht.'
+              : 'Danke! Dein Shop-Vorschlag wurde zur Prüfung eingereicht.'
+        );
       } catch (err) {
         toast(err.message, true);
         btn.disabled = false;
-        btn.textContent = 'Zur Prüfung einreichen';
+        btn.textContent = prevLabel;
       }
     });
   }
@@ -7761,48 +7938,61 @@ function renderAdminView() {
     tabBodyHtml = `
       <div class="admin-toolbar">
         <div class="muted">${filtered.length} Einreichungen (${stats.pending_store_submissions || 0} offen) · ${stats.total_stores || state.stores.length} Shops · ${stats.total_halls || state.halls.length} Halls live</div>
-        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Name, Stadt, Shop, Hall suchen…" value="${esc(state.admin.query)}" />
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Name, Stadt, Shop, Hall, Feature suchen…" value="${esc(state.admin.query)}" />
       </div>
       <div class="admin-list">
         ${
           filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Noch keine Shop- oder Hall-Einreichungen vorhanden.</div>`
+            ? `<div class="muted" style="padding:18px;text-align:center">Noch keine Shop-, Hall- oder Feature-Einreichungen vorhanden.</div>`
             : filtered
                 .map((s) => {
                   const isPending = s.status === 'PENDING';
-                  const isHof = String(s.kind || 'STORE').toUpperCase() === 'HOF';
+                  const kindUp = String(s.kind || 'STORE').toUpperCase();
+                  const isHof = kindUp === 'HOF';
+                  const isFeature = kindUp === 'FEATURE';
                   const pillCls = s.status === 'APPROVED' ? 'status-pill-active' : s.status === 'REJECTED' ? 'status-pill-suspended' : 'mod-status-pill';
+                  const kindBadge = isFeature
+                    ? `<span class="feature-tag-pill">FEATURE</span>`
+                    : isHof
+                      ? `<span class="hof-tag-pill">HALL OF FAME</span>`
+                      : `<span class="role-badge">SHOP</span>`;
                   return `
                     <div class="admin-row">
                       <div class="admin-row-main">
                         <div class="admin-row-info">
                           <div class="admin-row-title">
-                            <span class="${isHof ? 'hof-tag-pill' : 'role-badge'}">${isHof ? 'HALL OF FAME' : 'SHOP'}</span>
+                            ${kindBadge}
                             <span>${esc(s.name)}</span>
                             <span class="role-badge">${esc(s.city)}</span>
+                            ${isFeature && s.address ? `<span class="role-badge">${esc(s.address)}</span>` : ''}
                             <span class="${pillCls}">${esc(s.status)}</span>
                           </div>
-                          <div style="font-size:13px">${esc(s.address)}</div>
+                          ${!isFeature ? `<div style="font-size:13px">${esc(s.address)}</div>` : ''}
                           <div class="subtle-meta">
-                            ${s.hours ? `${esc(s.hours)} · ` : ''}${Array.isArray(s.brands) && s.brands.length ? `${esc(s.brands.join(', '))} · ` : ''}Eingereicht: ${formatDateDE(s.created_at)} (${s.submitter_username ? '@' + esc(s.submitter_username) : 'Gast'})
+                            ${!isFeature && s.hours ? `${esc(s.hours)} · ` : ''}${!isFeature && Array.isArray(s.brands) && s.brands.length ? `${esc(s.brands.join(', '))} · ` : ''}Eingereicht: ${formatDateDE(s.created_at)} (${s.submitter_username ? '@' + esc(s.submitter_username) : 'Gast'})
                           </div>
-                          ${s.description ? `<div class="muted" style="font-size:12.5px">„${esc(s.description)}“</div>` : ''}
-                          ${s.contact_info ? `<div class="subtle-meta">Prüf-Kontakt / Quelle: <strong>${esc(s.contact_info)}</strong></div>` : ''}
+                          ${s.description ? `<div class="${isFeature ? '' : 'muted'}" style="font-size:13px">${isFeature ? esc(s.description) : `„${esc(s.description)}“`}</div>` : ''}
+                          ${s.contact_info ? `<div class="subtle-meta">${isFeature ? 'Kontakt' : 'Prüf-Kontakt / Quelle'}: <strong>${esc(s.contact_info)}</strong></div>` : ''}
                           ${s.review_note ? `<div class="subtle-meta">Notiz: ${esc(s.review_note)}</div>` : ''}
                         </div>
                       </div>
                       <div class="admin-row-actions">
                         ${
                           isPending
-                            ? `
-                              <div class="admin-store-coords">
-                                <input type="number" step="any" class="input-dark" id="admStLat_${esc(s.id)}" value="${s.lat !== null && s.lat !== undefined ? esc(String(s.lat)) : ''}" placeholder="Lat (z. B. 48.77)" aria-label="Breitengrad" />
-                                <input type="number" step="any" class="input-dark" id="admStLng_${esc(s.id)}" value="${s.lng !== null && s.lng !== undefined ? esc(String(s.lng)) : ''}" placeholder="Lng (z. B. 9.18)" aria-label="Längengrad" />
-                              </div>
-                              <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-id="${esc(s.id)}">Auf Karte übernehmen</button>
-                              <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
-                            `
-                            : `<span class="subtle-meta">${s.status === 'APPROVED' ? 'Live auf der Karte' : 'Abgelehnt'}</span>`
+                            ? isFeature
+                              ? `
+                                <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Übernehmen / Geplant</button>
+                                <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
+                              `
+                              : `
+                                <div class="admin-store-coords">
+                                  <input type="number" step="any" class="input-dark" id="admStLat_${esc(s.id)}" value="${s.lat !== null && s.lat !== undefined ? esc(String(s.lat)) : ''}" placeholder="Lat (z. B. 48.77)" aria-label="Breitengrad" />
+                                  <input type="number" step="any" class="input-dark" id="admStLng_${esc(s.id)}" value="${s.lng !== null && s.lng !== undefined ? esc(String(s.lng)) : ''}" placeholder="Lng (z. B. 9.18)" aria-label="Längengrad" />
+                                </div>
+                                <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Auf Karte übernehmen</button>
+                                <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
+                              `
+                            : `<span class="subtle-meta">${s.status === 'APPROVED' ? (isFeature ? 'Geplant / Übernommen' : 'Live auf der Karte') : 'Abgelehnt'}</span>`
                         }
                       </div>
                     </div>
@@ -8099,11 +8289,13 @@ function renderAdminView() {
     })
   );
 
-  // Store submission review
+  // Store / Hall / Feature submission review
   container.querySelectorAll('[data-adm-store-act]').forEach((btn) =>
     btn.addEventListener('click', async () => {
       const subId = btn.dataset.admStoreId;
       const decision = btn.dataset.admStoreAct;
+      const kindUp = btn.dataset.admStoreKind || 'STORE';
+      const isFeature = kindUp === 'FEATURE';
       const lat = byId(`admStLat_${subId}`)?.value.trim() || '';
       const lng = byId(`admStLng_${subId}`)?.value.trim() || '';
       try {
@@ -8111,18 +8303,25 @@ function renderAdminView() {
           method: 'POST',
           body: JSON.stringify({
             decision,
-            lat,
-            lng,
-            review_note: decision === 'APPROVE' ? 'Geprüft und auf der Karte freigeschaltet' : 'Nach Prüfung nicht aufgenommen'
+            lat: isFeature ? undefined : lat,
+            lng: isFeature ? undefined : lng,
+            review_note:
+              decision === 'APPROVE'
+                ? isFeature
+                  ? 'Als Feature-Idee übernommen / geplant'
+                  : 'Geprüft und auf der Karte freigeschaltet'
+                : 'Nach Prüfung nicht aufgenommen'
           })
         });
         applyBootstrap(res.state);
         await loadAdminOverview(true);
         toast(
           decision === 'APPROVE'
-            ? res.hall
-              ? 'Hall of Fame freigegeben & live auf der Karte sichtbar!'
-              : 'Shop freigegeben & live auf der Karte sichtbar!'
+            ? isFeature
+              ? 'Feature-Idee als geplant übernommen!'
+              : res.hall
+                ? 'Hall of Fame freigegeben & live auf der Karte sichtbar!'
+                : 'Shop freigegeben & live auf der Karte sichtbar!'
             : 'Vorschlag abgelehnt.'
         );
       } catch (err) { toast(err.message, true); }
@@ -8701,7 +8900,8 @@ function bindStaticEvents() {
     if (storeSubmitTrigger) {
       e.preventDefault();
       byId('mapFilterPopover')?.classList.add('hidden');
-      const kind = storeSubmitTrigger.dataset.openStoreSubmit === 'HOF' ? 'HOF' : 'STORE';
+      const rawK = String(storeSubmitTrigger.dataset.openStoreSubmit || '').toUpperCase();
+      const kind = rawK === 'HOF' ? 'HOF' : rawK === 'FEATURE' ? 'FEATURE' : 'STORE';
       openStoreSubmissionModal(kind);
       return;
     }
@@ -8980,22 +9180,213 @@ function bindStaticEvents() {
   });
 }
 
-function renderCanvasScaled(img, maxDim, quality) {
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-  const w = Math.max(1, Math.round(img.width * scale));
-  const h = Math.max(1, Math.round(img.height * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
+/**
+ * Einheitliche SPRAYMAP sRGB-Normalisierung & dezentes Editorial Color-Grading:
+ * - Konvertiert fremde Farbprofile (Display-P3, ProPhoto, HDR, Kamera-ICCs) deterministisch in sRGB
+ * - Gleicht Dynamikumfang (flaue/überbelichtete Fotos) behutsam per 1.5%/98.5%-Perzentil an
+ * - Neutralisiert starke Farbstiche (z. B. Natriumdampf/Leuchtstoff) dezent um 22 % ohne Stimmung zu zerstören
+ * - Wendet eine einheitliche filmische S-Kurve + sanfte Sättigungs-Harmonisierung an
+ */
+function applyUnifiedSrgbColorGrade(ctx, w, h) {
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+  const totalPx = w * h;
+  if (totalPx < 16) return;
 
-  // Canvas re-encoding strips ALL EXIF, camera & GPS metadata client-side (server strips again as defense-in-depth)
+  // Pass 1: Subsampled Histogramm + Mittelton-Farbbalance + Sättigungsprofil
+  const step = Math.max(1, Math.floor(totalPx / 24000));
+  const hist = new Uint32Array(256);
+  let samples = 0;
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let midSamples = 0;
+  let satSum = 0;
+
+  for (let p = 0; p < totalPx; p += step) {
+    const i = p * 4;
+    if (d[i + 3] < 200) continue;
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    const lum = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
+    hist[lum]++;
+    samples++;
+    if (lum >= 32 && lum <= 224) {
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      midSamples++;
+    }
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    if (maxC > 12) satSum += (maxC - minC) / maxC;
+  }
+  if (samples < 16) return;
+
+  // Perzentil-Schwarz-/Weißpunkt (1.5 % / 98.5 %) für sanfte Dynamik-Angleichung
+  const loTargetCount = samples * 0.015;
+  const hiTargetCount = samples * 0.985;
+  let acc = 0;
+  let lo = 0;
+  let hi = 255;
+  let loFound = false;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (!loFound && acc >= loTargetCount) {
+      lo = v;
+      loFound = true;
+    }
+    if (acc >= hiTargetCount) {
+      hi = v;
+      break;
+    }
+  }
+
+  // Konservative Teil-Korrektur (50 %), damit Nachtaufnahmen & helle Wände authentisch bleiben
+  const effectiveRange = hi - lo;
+  const normLo = effectiveRange > 38 ? lo * 0.5 : 0;
+  const normHi = effectiveRange > 38 ? 255 - (255 - hi) * 0.5 : 255;
+  const normSpan = Math.max(40, normHi - normLo);
+
+  // Sanfter Neutral-Weißabgleich (22 % Blend, strikt auf [0.91, 1.10] begrenzt)
+  let gainR = 1;
+  let gainG = 1;
+  let gainB = 1;
+  if (midSamples > 24) {
+    const mR = sumR / midSamples;
+    const mG = sumG / midSamples;
+    const mB = sumB / midSamples;
+    const mGray = (mR + mG + mB) / 3;
+    if (mGray > 18) {
+      const clampGain = (raw) => Math.max(0.91, Math.min(1.1, 1 + (raw - 1) * 0.22));
+      gainR = clampGain(mGray / Math.max(1, mR));
+      gainG = clampGain(mGray / Math.max(1, mG));
+      gainB = clampGain(mGray / Math.max(1, mB));
+    }
+  }
+
+  // Sättigungs-Harmonisierung in Richtung SPRAYMAP-Editorial-Standard (Ziel ~0.31)
+  const avgSat = satSum / samples;
+  let satFactor = 1.02;
+  if (avgSat < 0.24) {
+    satFactor = Math.min(1.14, 1 + (0.26 - avgSat) * 0.7);
+  } else if (avgSat > 0.42) {
+    satFactor = Math.max(0.89, 1 - (avgSat - 0.40) * 0.45);
+  }
+
+  // Vorkalkulierte 256-Einträge Kanal-LUTs inkl. filmischer S-Kurve (schnell & präzise)
+  const buildChannelLut = (gain, shadowTint) => {
+    const lut = new Float32Array(256);
+    for (let v = 0; v < 256; v++) {
+      // 1. Dynamik-Normalisierung + Weißabgleich
+      let x = ((v - normLo) / normSpan) * gain;
+      x = Math.max(0, Math.min(1, x));
+      // 2. Einheitliche, dezente filmische S-Kurve (Klarheit in Mitteltönen, sanftes Highlight-Roll-off)
+      const sCurve = x * x * (3 - 2 * x);
+      x = x * 0.84 + sCurve * 0.16;
+      // 3. Minimaler neutral-architektonischer Schattenanker (hält Beton & Mauerwerk konsistent)
+      const shadowWeight = (1 - x) * (1 - x);
+      x = Math.max(0, Math.min(1, x + shadowTint * shadowWeight));
+      lut[v] = x * 255;
+    }
+    return lut;
+  };
+
+  const lutR = buildChannelLut(gainR, -0.004);
+  const lutG = buildChannelLut(gainG, 0.0);
+  const lutB = buildChannelLut(gainB, 0.006);
+
+  // Pass 2: Einheitliches sRGB-Grading + sanfte Vibrance/Sättigungs-Harmonisierung
+  for (let i = 0; i < d.length; i += 4) {
+    let r = lutR[d[i]];
+    let g = lutG[d[i + 1]];
+    let b = lutB[d[i + 2]];
+
+    if (Math.abs(satFactor - 1) > 0.005) {
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      // Vibrance-Schutz: bereits sehr bunte Graffiti-Töne nicht übersteuern
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const pxSat = maxC > 1 ? (maxC - minC) / maxC : 0;
+      const f = satFactor > 1 ? 1 + (satFactor - 1) * (1 - pxSat * 0.65) : satFactor;
+      r = y + (r - y) * f;
+      g = y + (g - y) * f;
+      b = y + (b - y) * f;
+    }
+
+    d[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+    d[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+    d[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function encodeSrgbCanvas(canvas, quality) {
+  // Canvas-Neuencodierung entfernt clientseitig alle EXIF-, Kamera-, GPS- & fremden ICC-Daten
   let out = canvas.toDataURL('image/webp', quality);
   if (!out.startsWith('data:image/webp')) {
     out = canvas.toDataURL('image/jpeg', quality);
   }
   return out;
+}
+
+function createGradedSrgbCanvas(source, maxDim) {
+  const srcW = source.width || source.naturalWidth || 1;
+  const srcH = source.height || source.naturalHeight || 1;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { colorSpace: 'srgb', willReadFrequently: true }) || canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, w, h);
+  applyUnifiedSrgbColorGrade(ctx, w, h);
+  return canvas;
+}
+
+function renderCanvasScaled(sourceCanvas, maxDim, quality) {
+  const srcW = sourceCanvas.width || 1;
+  const srcH = sourceCanvas.height || 1;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { colorSpace: 'srgb' }) || canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(sourceCanvas, 0, 0, w, h);
+  return encodeSrgbCanvas(canvas, quality);
+}
+
+async function decodeImageForSrgb(file) {
+  if (typeof window.createImageBitmap === 'function') {
+    try {
+      return await window.createImageBitmap(file, {
+        colorSpaceConversion: 'default',
+        imageOrientation: 'from-image'
+      });
+    } catch (_) {
+      // Fallback auf HTMLImageElement
+    }
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    return await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('Bild konnte nicht geladen werden.'));
+      i.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 async function handleFileSelected(file) {
@@ -9009,23 +9400,18 @@ async function handleFileSelected(file) {
   }
 
   try {
-    const objectUrl = URL.createObjectURL(file);
-    const img = await new Promise((resolve, reject) => {
-      const i = new Image();
-      i.onload = () => resolve(i);
-      i.onerror = () => reject(new Error('Bild konnte nicht geladen werden.'));
-      i.src = objectUrl;
-    });
-    URL.revokeObjectURL(objectUrl);
+    const decoded = await decodeImageForSrgb(file);
+    const gradedMainCanvas = createGradedSrgbCanvas(decoded, 1920);
+    if (typeof decoded.close === 'function') decoded.close();
 
-    const mainDataUrl = renderCanvasScaled(img, 1920, 0.84);
-    const thumbDataUrl = renderCanvasScaled(img, 380, 0.78);
+    const mainDataUrl = encodeSrgbCanvas(gradedMainCanvas, 0.85);
+    const thumbDataUrl = renderCanvasScaled(gradedMainCanvas, 380, 0.8);
     const approxKb = Math.round((mainDataUrl.length * 0.75) / 1024);
     const fmt = mainDataUrl.startsWith('data:image/webp') ? 'WebP' : 'JPEG';
 
     state.upload.imageDataUrl = mainDataUrl;
     state.upload.thumbnailDataUrl = thumbDataUrl;
-    state.upload.imageMetaText = `EXIF & GPS entfernt · optimiert auf ${approxKb} KB (${fmt})`;
+    state.upload.imageMetaText = `sRGB-Farbprofil & Grading angeglichen · EXIF & GPS entfernt · ${approxKb} KB (${fmt})`;
     setUploadPreview(mainDataUrl, state.upload.imageMetaText);
   } catch (err) {
     toast(err.message || 'Bildverarbeitung fehlgeschlagen.', true);

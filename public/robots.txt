@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /__gate/
+
+Sitemap: https://spray-map.netlify.app/sitemap.xml

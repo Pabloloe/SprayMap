@@ -3,9 +3,119 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>SPRAYMAP — Street-Art Karte & Archiv</title>
+  <title>SPRAYMAP — Street-Art Karte, Halls of Fame &amp; Graffiti-Archiv</title>
+  <meta
+    name="description"
+    content="Interaktive Street-Art &amp; Graffiti-Karte für Deutschland und Europa: legale Halls of Fame, lokale Graffiti-Shops, ÖPNV-Linien, Wand-Historie und Community-Archiv."
+  />
+  <meta
+    name="keywords"
+    content="Street Art Karte, Graffiti Karte Deutschland, legale Hall of Fame, Graffiti Shop lokal, Urban Art Archiv, Wand Historie, Street Art Berlin, Street Art Stuttgart, SPRAYMAP"
+  />
+  <meta name="author" content="SPRAYMAP Community" />
+  <meta name="application-name" content="SPRAYMAP" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta name="theme-color" content="#f4f4f2" />
+  <meta name="color-scheme" content="light" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <link rel="canonical" href="https://spray-map.netlify.app/" />
+  <link rel="alternate" hreflang="de" href="https://spray-map.netlify.app/" />
+  <link rel="alternate" hreflang="x-default" href="https://spray-map.netlify.app/" />
+
+  <!-- Icons & Web App Manifest -->
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/site.webmanifest" />
+
+  <!-- Open Graph (Social Sharing: WhatsApp, Discord, Signal, LinkedIn, Facebook) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="SPRAYMAP" />
+  <meta property="og:locale" content="de_DE" />
+  <meta property="og:url" content="https://spray-map.netlify.app/" />
+  <meta property="og:title" content="SPRAYMAP — Street-Art Karte, Halls of Fame &amp; Graffiti-Archiv" />
+  <meta
+    property="og:description"
+    content="Urbane Kunst entdecken, dokumentieren und teilen: Interaktive Karte mit 21+ legalen Halls of Fame, lokalen Graffiti-Shops, Wand-Historie und Leitfaden."
+  />
+  <meta property="og:image" content="https://spray-map.netlify.app/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="SPRAYMAP — Interaktive Street-Art Karte mit legalen Halls of Fame und lokalen Graffiti-Shops" />
+
+  <!-- Twitter / X Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="SPRAYMAP — Street-Art Karte, Halls of Fame &amp; Graffiti-Archiv" />
+  <meta
+    name="twitter:description"
+    content="Interaktive Street-Art &amp; Graffiti-Karte für Deutschland und Europa: legale Halls of Fame, lokale Shops, Wand-Historie und Community-Leitfaden."
+  />
+  <meta name="twitter:image" content="https://spray-map.netlify.app/og-image.png" />
+  <meta name="twitter:image:alt" content="SPRAYMAP — Interaktive Street-Art Karte &amp; Archiv" />
+
+  <!-- Structured Data (JSON-LD Schema.org) -->
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebSite",
+          "@id": "https://spray-map.netlify.app/#website",
+          "url": "https://spray-map.netlify.app/",
+          "name": "SPRAYMAP",
+          "alternateName": "SPRAYMAP Street-Art Karte & Archiv",
+          "inLanguage": "de-DE",
+          "description": "Interaktive Street-Art & Graffiti-Karte für Deutschland und Europa mit legalen Halls of Fame, lokalen Graffiti-Shops, Wand-Historie und Community-Archiv.",
+          "potentialAction": {
+            "@type": "SearchAction",
+            "target": {
+              "@type": "EntryPoint",
+              "urlTemplate": "https://spray-map.netlify.app/?q={search_term_string}"
+            },
+            "query-input": "required name=search_term_string"
+          }
+        },
+        {
+          "@type": "WebApplication",
+          "@id": "https://spray-map.netlify.app/#webapp",
+          "url": "https://spray-map.netlify.app/",
+          "name": "SPRAYMAP",
+          "applicationCategory": "ArtsAndEntertainmentApplication",
+          "operatingSystem": "Web",
+          "browserRequirements": "Requires JavaScript",
+          "isAccessibleForFree": true,
+          "inLanguage": "de-DE",
+          "image": "https://spray-map.netlify.app/og-image.png",
+          "featureList": [
+            "Interaktive Street-Art- und Graffiti-Karte für Deutschland und Europa",
+            "Verifizierte legale Halls of Fame mit Lage- und Regelinfos",
+            "Verzeichnis lokaler Graffiti- und Street-Art-Shops",
+            "Wand-Historie mit Vorher-Nachher-Vergleich",
+            "Datensparsame pseudonyme Community ohne E-Mail-Zwang und ohne Tracking",
+            "Leitfaden für urbane Kunst, Graffiti-Kultur und rechtliche Einordnung"
+          ]
+        },
+        {
+          "@type": "Organization",
+          "@id": "https://spray-map.netlify.app/#organization",
+          "name": "SPRAYMAP",
+          "url": "https://spray-map.netlify.app/",
+          "logo": {
+            "@type": "ImageObject",
+            "url": "https://spray-map.netlify.app/icon-512.png",
+            "width": 512,
+            "height": 512
+          }
+        }
+      ]
+    }
+  </script>
+
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=29" />
+  <link rel="stylesheet" href="/styles.css?v=30" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -17,8 +127,8 @@
           <span class="brand-title">SPRAYMAP</span>
         </button>
 
-        <div class="search-wrap" id="globalSearchWrap">
-          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <search class="search-wrap" id="globalSearchWrap" aria-label="SPRAYMAP durchsuchen">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
             <path d="M20 20l-3.5-3.5" />
           </svg>
@@ -26,11 +136,12 @@
             type="search"
             id="globalSearchInput"
             placeholder="Orte, Halls, Shops, Linien, @Nutzer…"
+            aria-label="Orte, Halls of Fame, Shops, ÖPNV-Linien oder Nutzer suchen"
             autocomplete="off"
           />
           <button type="button" class="icon-close mobile-search-close" id="mobileSearchCloseBtn" aria-label="Suche schließen">✕</button>
           <div class="search-dropdown hidden" id="searchDropdown"></div>
-        </div>
+        </search>
       </div>
 
       <!-- DESKTOP NAV -->
@@ -106,7 +217,8 @@
     <!-- MAIN CONTENT -->
     <main class="main-stage">
       <!-- ==================== VIEW 1: MAP ==================== -->
-      <section class="view active" id="view-map">
+      <section class="view active" id="view-map" aria-label="Interaktive Street-Art Karte">
+        <h1 class="sr-only">SPRAYMAP — Interaktive Street-Art Karte, legale Halls of Fame &amp; lokale Graffiti-Shops</h1>
         <div class="map-container-wrap">
           <div id="mapCanvas" class="map-canvas"></div>
           <div id="fallbackMap" class="fallback-map hidden"></div>
@@ -247,7 +359,7 @@
                     <span>Nur Wände mit Historie</span>
                   </label>
                   <div class="switcher-divider"></div>
-                  <button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="1" style="width:100%">+ Submit (Shop / Hall)</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="1" style="width:100%">+ Submit (Shop / Hall / Feature)</button>
                 </div>
               </div>
             </div>
@@ -808,7 +920,7 @@
 
   <!-- ==================== ALWAYS-VISIBLE LEGAL & SUBMIT BAR ==================== -->
   <footer class="legal-corner-bar" aria-label="Submit, Rechtliches und Meldestelle">
-    <button type="button" class="legal-submit-link" data-open-store-submit="1" title="Fehlenden lokalen Shop oder legale Hall of Fame einreichen">Submit</button>
+    <button type="button" class="legal-submit-link" data-open-store-submit="1" title="Fehlenden lokalen Shop, legale Hall of Fame oder Feature-Idee einreichen">Submit</button>
     <span aria-hidden="true">·</span>
     <button type="button" data-open-legal="privacy">Datenschutz</button>
     <span aria-hidden="true">·</span>
@@ -840,8 +952,16 @@
 
   <div id="toastStack" class="toast-stack"></div>
 
+  <noscript>
+    <div style="max-width:720px;margin:40px auto;padding:24px;background:#ffffff;border:1px solid #111317;font-family:system-ui,sans-serif;color:#0d0f12">
+      <h1>SPRAYMAP — Street-Art Karte, Halls of Fame &amp; Graffiti-Archiv</h1>
+      <p>SPRAYMAP dokumentiert urbane Kunst im öffentlichen Raum für Deutschland und Europa: interaktive Karte mit legalen Halls of Fame, lokalen Graffiti-Shops, Wand-Historie und Leitfaden.</p>
+      <p>Bitte aktiviere JavaScript in deinem Browser, um die interaktive Karte und das Community-Archiv zu nutzen.</p>
+    </div>
+  </noscript>
+
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/e2ee.js?v=28"></script>
-  <script src="/app.js?v=29"></script>
+  <script src="/e2ee.js?v=30"></script>
+  <script src="/app.js?v=30"></script>
 </body>
 </html>
