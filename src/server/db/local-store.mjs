@@ -316,35 +316,68 @@ export class LocalFileStore {
     return this.evaluateUserChatTrustSync(u);
   }
 
-  async createChatInvite(creatorId, { isStaff = false } = {}) {
+  pruneExpiredChatInvitesSync() {
+    const list = this.data.chat_invites || [];
+    const nowMs = Date.now();
+    const cleaned = list.filter((inv) => inv && !inv.used_by && Date.parse(inv.expires_at) > nowMs);
+    if (cleaned.length !== list.length) {
+      this.data.chat_invites = cleaned;
+      this.save();
+    }
+    return cleaned;
+  }
+
+  async listActiveChatInvites() {
+    const active = this.pruneExpiredChatInvitesSync();
+    return active.map((inv) => {
+      const creator = this.data.users.find((u) => u.id === inv.created_by);
+      return {
+        code: inv.code,
+        created_by: inv.created_by,
+        created_by_username: creator ? creator.username : 'Admin',
+        created_at: inv.created_at,
+        expires_at: inv.expires_at
+      };
+    });
+  }
+
+  async createChatInvite(creatorId, { ttlDays = CHAT_TRUST_CONFIG.INVITE_TTL_DAYS } = {}) {
     const creator = this.data.users.find((x) => x.id === creatorId);
-    if (!creator) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
-    const trust = this.evaluateUserChatTrustSync(creator);
-    if (!trust.trusted && !isStaff) {
-      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können Chat-Einladungen erstellen.'), { statusCode: 403 });
+    if (!creator || creator.role !== 'ADMIN') {
+      throw Object.assign(new Error('Nur Admins können Chat-Einladungscodes erstellen.'), { statusCode: 403 });
     }
-    if (!isStaff && trust.invites_remaining <= 0) {
-      throw Object.assign(
-        new Error(`Du hast dein Limit von ${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER} aktiven Einladungen erreicht.`),
-        { statusCode: 400 }
-      );
-    }
+    this.pruneExpiredChatInvitesSync();
     this.data.chat_invites = this.data.chat_invites || [];
     let code = generateInviteCode();
     while (this.data.chat_invites.some((i) => i.code === code)) code = generateInviteCode();
+    const safeTtl = Math.max(1, Math.min(90, Math.round(Number(ttlDays) || CHAT_TRUST_CONFIG.INVITE_TTL_DAYS)));
     const now = new Date();
-    const exp = new Date(now.getTime() + CHAT_TRUST_CONFIG.INVITE_TTL_DAYS * 86400000);
+    const exp = new Date(now.getTime() + safeTtl * 86400000);
     const invite = {
       code,
       created_by: creatorId,
-      used_by: null,
       created_at: now.toISOString(),
-      used_at: null,
       expires_at: exp.toISOString()
     };
     this.data.chat_invites.unshift(invite);
     this.save();
-    return invite;
+    return {
+      ...invite,
+      created_by_username: creator.username
+    };
+  }
+
+  async deleteChatInvite(rawCode) {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) throw Object.assign(new Error('Ungültiger Einladungscode.'), { statusCode: 400 });
+    this.data.chat_invites = this.data.chat_invites || [];
+    const idx = this.data.chat_invites.findIndex((i) => i.code === code);
+    if (idx < 0) {
+      throw Object.assign(new Error('Einladungscode nicht gefunden oder bereits gelöscht.'), { statusCode: 404 });
+    }
+    this.data.chat_invites.splice(idx, 1);
+    this.save();
+    return { deleted_code: code };
   }
 
   async redeemChatInvite(userId, rawCode) {
@@ -355,54 +388,24 @@ export class LocalFileStore {
     if (user.chat_revoked || user.is_suspended) {
       throw Object.assign(new Error('Dein Chat-Zugang wurde administrativ gesperrt und kann nicht per Code freigeschaltet werden.'), { statusCode: 403 });
     }
+    const currentTrust = this.evaluateUserChatTrustSync(user);
+    if (currentTrust.trusted) {
+      throw Object.assign(new Error('Dein E2EE-Chat ist bereits freigeschaltet — der Code wurde nicht verbraucht.'), { statusCode: 400 });
+    }
+    this.pruneExpiredChatInvitesSync();
     this.data.chat_invites = this.data.chat_invites || [];
-    const inv = this.data.chat_invites.find((i) => i.code === code);
-    if (!inv) throw Object.assign(new Error('Einladungscode nicht gefunden.'), { statusCode: 404 });
-    if (inv.used_by) throw Object.assign(new Error('Dieser Einladungscode wurde bereits eingelöst.'), { statusCode: 409 });
-    if (Date.parse(inv.expires_at) <= Date.now()) {
-      throw Object.assign(new Error('Dieser Einladungscode ist abgelaufen.'), { statusCode: 410 });
+    const idx = this.data.chat_invites.findIndex((i) => i.code === code);
+    if (idx < 0) {
+      throw Object.assign(new Error('Einladungscode ungültig, bereits eingelöst oder abgelaufen.'), { statusCode: 404 });
     }
-    if (inv.created_by === userId) {
-      throw Object.assign(new Error('Du kannst deinen eigenen Einladungscode nicht einlösen.'), { statusCode: 400 });
-    }
-    inv.used_by = userId;
-    inv.used_at = new Date().toISOString();
+    // Einmal-Verbrauch: Code sofort und endgültig entfernen
+    const [inv] = this.data.chat_invites.splice(idx, 1);
     user.chat_invited_by = inv.created_by;
     user.chat_verified_at = new Date().toISOString();
+    user.chat_revoked = false;
+    user.chat_revoked_reason = '';
     this.save();
-    return { invite: inv, trust: this.evaluateUserChatTrustSync(user) };
-  }
-
-  async vouchUserForChat(actorId, targetUserId, { isStaff = false } = {}) {
-    if (actorId === targetUserId) {
-      throw Object.assign(new Error('Du kannst dich nicht selbst einladen.'), { statusCode: 400 });
-    }
-    const actor = this.data.users.find((x) => x.id === actorId);
-    const target = this.data.users.find((x) => x.id === targetUserId);
-    if (!actor || !target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
-    const actorTrust = this.evaluateUserChatTrustSync(actor);
-    if (!actorTrust.trusted && !isStaff) {
-      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können andere für den E2EE-Chat einladen.'), { statusCode: 403 });
-    }
-    if (!isStaff && actorTrust.invites_remaining <= 0) {
-      throw Object.assign(
-        new Error(`Du hast dein Einladungslimit (${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER}) bereits ausgeschöpft.`),
-        { statusCode: 400 }
-      );
-    }
-    if (target.chat_revoked && !isStaff) {
-      throw Object.assign(new Error('Dieser Account wurde von der Moderation für den Chat gesperrt.'), { statusCode: 403 });
-    }
-    const targetTrust = this.evaluateUserChatTrustSync(target);
-    if (targetTrust.trusted && !target.chat_revoked) {
-      return { ok: true, already_trusted: true, trust: targetTrust };
-    }
-    target.chat_revoked = false;
-    target.chat_revoked_reason = '';
-    target.chat_invited_by = actorId;
-    target.chat_verified_at = new Date().toISOString();
-    this.save();
-    return { ok: true, already_trusted: false, trust: this.evaluateUserChatTrustSync(target) };
+    return { redeemed_code: inv.code, trust: this.evaluateUserChatTrustSync(user) };
   }
 
   async getBootstrapState(viewerId = null) {
@@ -486,17 +489,7 @@ export class LocalFileStore {
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
 
     const viewerIsMod = Boolean(currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN'));
-    const myChatInvites = currentUser
-      ? (this.data.chat_invites || [])
-          .filter((inv) => inv.created_by === currentUser.id)
-          .map((inv) => {
-            const usedUser = inv.used_by ? this.data.users.find((u) => u.id === inv.used_by) : null;
-            return {
-              ...inv,
-              used_by_username: usedUser ? usedUser.username : null
-            };
-          })
-      : [];
+    const myChatInvites = currentUser && currentUser.role === 'ADMIN' ? await this.listActiveChatInvites() : [];
     return {
       currentUser,
       users: this.data.users
@@ -1512,6 +1505,7 @@ export class LocalFileStore {
 
   async getAdminOverview() {
     const reports = await this.listModerationReports();
+    const activeChatInvites = await this.listActiveChatInvites();
     const storeSubs = (this.data.store_submissions || []).map((s) => {
       const u = s.submitted_by ? this.data.users.find((x) => x.id === s.submitted_by) : null;
       return {
@@ -1531,7 +1525,8 @@ export class LocalFileStore {
         total_reports: this.data.reports.length,
         pending_store_submissions: storeSubs.filter((s) => s.status === 'PENDING').length,
         total_stores: this.data.stores.length,
-        total_halls: (this.data.halls || []).length
+        total_halls: (this.data.halls || []).length,
+        active_chat_invites: activeChatInvites.length
       },
       users: this.data.users.map((u) => {
         const trust = this.evaluateUserChatTrustSync(u);
@@ -1590,7 +1585,8 @@ export class LocalFileStore {
         };
       }),
       reports,
-      store_submissions: storeSubs
+      store_submissions: storeSubs,
+      chat_invites: activeChatInvites
     };
   }
 

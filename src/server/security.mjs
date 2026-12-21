@@ -271,8 +271,9 @@ export function evaluateChatTrust(user, stats = {}) {
     reason = 'ESTABLISHED';
   }
 
-  const invitesMax = isStaff ? 999 : trusted ? cfg.MAX_INVITES_PER_USER : 0;
-  const invitesRemaining = isStaff ? 999 : Math.max(0, invitesMax - invitesUsed);
+  const isAdmin = user.role === 'ADMIN';
+  const invitesMax = isAdmin ? 999 : 0;
+  const invitesRemaining = isAdmin ? 999 : 0;
 
   return {
     trusted,

@@ -3178,15 +3178,22 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
     </div>
 
     <div class="social-bar">
-      <div style="display:flex;align-items:center">
-        <div class="star-group" id="drawerStars">
+      <div class="rating-control" data-rating-artwork="${esc(artwork.id)}">
+        <div class="star-group" id="drawerStars" role="radiogroup" aria-label="Werk bewerten">
           ${[1, 2, 3, 4, 5]
-            .map((n) => `<button class="star-btn${(myRating ? myRating.score : Math.round(artwork.rating_avg)) >= n ? ' filled' : ''}" data-rate="${n}" aria-label="${n} Sterne">★</button>`)
+            .map((n) => {
+              const activeVal = myRating ? myRating.score : Math.round(artwork.rating_avg);
+              const isFilled = activeVal >= n;
+              const isMine = Boolean(myRating && myRating.score >= n);
+              const checked = Boolean(myRating && myRating.score === n);
+              return `<button type="button" class="star-btn${isFilled ? ' filled' : ''}${isMine ? ' mine' : ''}" data-rate="${n}" style="--star-i:${n}" role="radio" aria-checked="${checked ? 'true' : 'false'}" aria-label="${n} von 5 Sternen"><span class="star-glyph" aria-hidden="true">★</span></button>`;
+            })
             .join('')}
         </div>
-        <div class="rating-summary">
+        <div class="rating-summary" id="drawerRatingSummary">
           <strong>${artwork.rating_avg > 0 ? artwork.rating_avg.toFixed(1) : '–'}</strong>
           <span>(${artwork.rating_count})</span>
+          ${myRating ? `<span class="rating-mine-tag">Du: ${myRating.score}★</span>` : ''}
         </div>
       </div>
       <div class="social-actions">
@@ -3260,7 +3267,7 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
   });
 
   container.querySelectorAll('[data-resolve-req]').forEach((btn) => btn.addEventListener('click', () => resolveStatusRequest(btn.dataset.resolveReq, btn.dataset.resolveAct)));
-  container.querySelectorAll('[data-rate]').forEach((btn) => btn.addEventListener('click', () => rateArtwork(artwork.id, Number(btn.dataset.rate))));
+  wireRatingStars(container, artwork);
 
   byId('saveArtworkBtn')?.addEventListener('click', () => openSaveListModal(artwork.id));
   byId('shareArtworkBtn')?.addEventListener('click', () => openShareModal(artwork.id));
@@ -3709,15 +3716,214 @@ function renderCommentThread(comment, allComments) {
   `;
 }
 
+const RATING_LABELS = { 1: '1/5', 2: '2/5', 3: '3/5', 4: '4/5', 5: '5/5' };
+const ratingRequestSeq = new Map();
+
+function syncRatingWidgetDom(artworkId, { animateUpTo = 0, saving = false } = {}) {
+  const aw = getArtwork(artworkId);
+  if (!aw) return;
+  const myRating = state.activeUserId
+    ? state.ratings.find((r) => r.artwork_id === artworkId && r.user_id === state.activeUserId)
+    : null;
+  const control = document.querySelector(`.rating-control[data-rating-artwork="${CSS.escape(artworkId)}"]`);
+  if (control) {
+    const activeVal = myRating ? myRating.score : Math.round(aw.rating_avg || 0);
+    const stars = control.querySelectorAll('.star-btn[data-rate]');
+    stars.forEach((btn) => {
+      const n = Number(btn.dataset.rate);
+      btn.classList.remove('preview', 'preview-tip', 'preview-dim', 'pop');
+      btn.classList.toggle('filled', activeVal >= n);
+      btn.classList.toggle('mine', Boolean(myRating && myRating.score >= n));
+      btn.setAttribute('aria-checked', myRating && myRating.score === n ? 'true' : 'false');
+      if (animateUpTo > 0 && n <= animateUpTo) {
+        // Trigger clean staggered pop without layout thrash
+        void btn.offsetWidth;
+        btn.classList.add('pop');
+      }
+    });
+    const summary = control.querySelector('.rating-summary');
+    if (summary) {
+      summary.classList.remove('is-preview');
+      summary.classList.toggle('saving', saving);
+      summary.innerHTML = `
+        <strong>${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}</strong>
+        <span>(${aw.rating_count})</span>
+        ${myRating ? `<span class="rating-mine-tag">Du: ${myRating.score}★</span>` : ''}
+      `;
+    }
+  }
+  document.querySelectorAll(`[data-card-rating="${CSS.escape(artworkId)}"]`).forEach((el) => {
+    el.textContent = `★ ${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}`;
+  });
+}
+
+function wireRatingStars(container, artwork) {
+  const group = container.querySelector('#drawerStars');
+  const summary = container.querySelector('#drawerRatingSummary');
+  if (!group) return;
+  const buttons = [...group.querySelectorAll('.star-btn[data-rate]')];
+  let previewVal = 0;
+  let draggingTouch = false;
+  let suppressClickUntil = 0;
+
+  const setPreview = (val) => {
+    if (previewVal === val) return;
+    previewVal = val;
+    buttons.forEach((btn) => {
+      const n = Number(btn.dataset.rate);
+      if (val > 0) {
+        btn.classList.toggle('preview', n <= val);
+        btn.classList.toggle('preview-tip', n === val);
+        btn.classList.toggle('preview-dim', n > val);
+      } else {
+        btn.classList.remove('preview', 'preview-tip', 'preview-dim');
+      }
+    });
+    if (summary) {
+      if (val > 0) {
+        summary.classList.add('is-preview');
+        summary.innerHTML = `<strong>${RATING_LABELS[val] || `${val}/5`}</strong><span>tippen</span>`;
+      } else {
+        syncRatingWidgetDom(artwork.id);
+      }
+    }
+  };
+
+  const starAtPoint = (clientX, clientY) => {
+    const el = document.elementFromPoint(clientX, clientY);
+    const btn = el && el.closest ? el.closest('.star-btn[data-rate]') : null;
+    return btn && group.contains(btn) ? Number(btn.dataset.rate) : 0;
+  };
+
+  buttons.forEach((btn) => {
+    const n = Number(btn.dataset.rate);
+    btn.addEventListener('pointerenter', (e) => {
+      if (e.pointerType !== 'touch') setPreview(n);
+    });
+    btn.addEventListener('click', () => {
+      if (Date.now() < suppressClickUntil) return;
+      previewVal = 0;
+      rateArtwork(artwork.id, n);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const next = Math.min(5, n + 1);
+        buttons[next - 1]?.focus();
+        rateArtwork(artwork.id, next);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const prev = Math.max(1, n - 1);
+        buttons[prev - 1]?.focus();
+        rateArtwork(artwork.id, prev);
+      }
+    });
+  });
+
+  group.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'touch') setPreview(0);
+  });
+
+  // Smooth thumb-slide rating on touch devices
+  group.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    draggingTouch = true;
+    try { group.setPointerCapture(e.pointerId); } catch (_) {}
+    const hit = starAtPoint(e.clientX, e.clientY);
+    if (hit) setPreview(hit);
+  });
+  group.addEventListener('pointermove', (e) => {
+    if (!draggingTouch || e.pointerType !== 'touch') return;
+    const hit = starAtPoint(e.clientX, e.clientY);
+    if (hit) setPreview(hit);
+  });
+  const finishTouch = (e) => {
+    if (!draggingTouch) return;
+    draggingTouch = false;
+    try { group.releasePointerCapture(e.pointerId); } catch (_) {}
+    const chosen = starAtPoint(e.clientX, e.clientY) || previewVal;
+    previewVal = 0;
+    if (chosen >= 1 && chosen <= 5) {
+      suppressClickUntil = Date.now() + 350;
+      rateArtwork(artwork.id, chosen);
+    } else {
+      syncRatingWidgetDom(artwork.id);
+    }
+  };
+  group.addEventListener('pointerup', finishTouch);
+  group.addEventListener('pointercancel', () => {
+    draggingTouch = false;
+    setPreview(0);
+  });
+}
+
 async function rateArtwork(artworkId, score) {
-  if (!requireSignedIn('Melde dich an, um Bilder zu bewerten.')) return;
+  if (!requireSignedIn('Melde dich an, um Bilder zu bewerten.')) {
+    syncRatingWidgetDom(artworkId);
+    return;
+  }
+  const aw = getArtwork(artworkId);
+  if (!aw) return;
+
+  // Snapshot for clean rollback on error
+  const prevAvg = Number(aw.rating_avg || 0);
+  const prevCount = Number(aw.rating_count || 0);
+  const existingIdx = state.ratings.findIndex((r) => r.artwork_id === artworkId && r.user_id === state.activeUserId);
+  const prevRatingObj = existingIdx >= 0 ? { ...state.ratings[existingIdx] } : null;
+
+  // Instant optimistic local state update
+  if (existingIdx >= 0) {
+    const oldScore = Number(state.ratings[existingIdx].score || 0);
+    state.ratings[existingIdx].score = score;
+    const nextAvg = prevCount > 0 ? Math.round(((prevAvg * prevCount - oldScore + score) / prevCount) * 10) / 10 : score;
+    aw.rating_avg = Math.max(1, Math.min(5, nextAvg));
+  } else {
+    state.ratings.push({ user_id: state.activeUserId, artwork_id: artworkId, score, created_at: new Date().toISOString().slice(0, 10) });
+    const nextCount = prevCount + 1;
+    aw.rating_count = nextCount;
+    aw.rating_avg = Math.round(((prevAvg * prevCount + score) / nextCount) * 10) / 10;
+  }
+
+  // Zero-flicker in-place DOM update with staggered star pop
+  syncRatingWidgetDom(artworkId, { animateUpTo: score, saving: true });
+
+  const seq = (ratingRequestSeq.get(artworkId) || 0) + 1;
+  ratingRequestSeq.set(artworkId, seq);
+
   try {
     const res = await api(`/api/artworks/${encodeURIComponent(artworkId)}/rate`, {
       method: 'POST',
       body: JSON.stringify({ score })
     });
-    applyBootstrap(res.state);
-  } catch (err) { toast(err.message, true); }
+    if (ratingRequestSeq.get(artworkId) !== seq) return; // Newer tap won
+    if (res.artwork) {
+      aw.rating_avg = Number(res.artwork.rating_avg || 0);
+      aw.rating_count = Number(res.artwork.rating_count || 0);
+    }
+    if (res.chat_trust && state.currentUser) {
+      const wasTrusted = Boolean(state.currentUser.chat_trust?.trusted);
+      state.currentUser.chat_trust = res.chat_trust;
+      if (!wasTrusted && res.chat_trust.trusted) {
+        renderTopbar();
+        toast('Bewertung gespeichert — dein E2EE-Chat wurde jetzt automatisch freigeschaltet!');
+      }
+    }
+    syncRatingWidgetDom(artworkId, { animateUpTo: 0, saving: false });
+  } catch (err) {
+    if (ratingRequestSeq.get(artworkId) !== seq) return;
+    // Rollback on failure
+    aw.rating_avg = prevAvg;
+    aw.rating_count = prevCount;
+    const curIdx = state.ratings.findIndex((r) => r.artwork_id === artworkId && r.user_id === state.activeUserId);
+    if (prevRatingObj) {
+      if (curIdx >= 0) state.ratings[curIdx] = prevRatingObj;
+      else state.ratings.push(prevRatingObj);
+    } else if (curIdx >= 0) {
+      state.ratings.splice(curIdx, 1);
+    }
+    syncRatingWidgetDom(artworkId, { animateUpTo: 0, saving: false });
+    toast(err.message, true);
+  }
 }
 
 // ==================== SAFETY API CALLS ====================
@@ -3941,7 +4147,7 @@ function renderArtworkCard(aw) {
               ? `<button type="button" class="card-user-link" data-open-profile="${esc(uploader.id)}">@${esc(uploader.username)}</button>`
               : `<span>${esc(artist ? artist.name : aw.style)}</span>`
           }
-          <span>★ ${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}</span>
+          <span data-card-rating="${esc(aw.id)}">★ ${aw.rating_avg > 0 ? aw.rating_avg.toFixed(1) : '–'}</span>
         </div>
       </div>
     </article>
@@ -3990,7 +4196,7 @@ function renderChatTrustCompactHtml(contextLabel = 'Um den E2EE-Chat zu nutzen')
           <div class="trust-compact-row"><span>1. Konto anlegen & mind. 14 Tage Mitglied sein</span><span class="stat">14 Tage</span></div>
           <div class="trust-compact-row"><span>2. 1 öffentlicher Upload ODER 3 Kommentare</span><span class="stat">Aktivität</span></div>
           <div class="trust-compact-row"><span>3. Mind. 5 Community-Punkte sammeln</span><span class="stat">5 Punkte</span></div>
-          <div class="trust-compact-row"><span>Oder sofort: Einladungscode eines Mitglieds</span><span class="stat">Sofort</span></div>
+          <div class="trust-compact-row"><span>Oder sofort: Einmal-Code eines Admins</span><span class="stat">Sofort</span></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
           <button type="button" class="btn btn-sm btn-primary" data-trust-action="register">Konto erstellen</button>
@@ -4274,20 +4480,14 @@ function renderMessages() {
                 </div>
 
                 <div class="trust-path-col">
-                  <span class="trust-path-eyebrow">WEG B // SOFORT PER EINLADUNG</span>
+                  <span class="trust-path-eyebrow">WEG B // SOFORT PER ADMIN-CODE</span>
                   <div class="trust-invite-box">
-                    <strong style="font-size:13px">Einladungscode einlösen</strong>
-                    <p class="muted" style="font-size:12px">Einmal-Code eines freigeschalteten Mitglieds eingeben:</p>
+                    <strong style="font-size:13px">Einmal-Einladungscode einlösen</strong>
+                    <p class="muted" style="font-size:12px">Gib einen Einmal-Code eines Admins ein — nach der Nutzung wird der Code automatisch gelöscht:</p>
                     <form id="dmRedeemInviteForm" class="trust-invite-form">
                       <input type="text" id="dmRedeemInviteInput" class="input-dark" placeholder="SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
                       <button type="submit" class="btn btn-primary" id="dmRedeemInviteBtn" style="width:100%">Jetzt freischalten</button>
                     </form>
-                  </div>
-
-                  <div class="info-box">
-                    <strong style="font-size:13px">Direkt auf deinem Profil einladen lassen</strong>
-                    <p class="muted" style="font-size:12px">Teile deinen Profil-Link mit einem freigeschalteten Mitglied für eine 1-Klick-Freischaltung.</p>
-                    <div><button type="button" class="btn btn-sm btn-ghost" id="dmCopyMyProfileBtn">Profil-Link kopieren</button></div>
                   </div>
 
                   <div style="margin-top:auto;padding-top:4px">
@@ -4309,14 +4509,6 @@ function renderMessages() {
     `;
     byId('dmTrustUploadBtn')?.addEventListener('click', () => openUploadModal());
     byId('dmTrustExploreBtn')?.addEventListener('click', () => switchView('explore'));
-    byId('dmCopyMyProfileBtn')?.addEventListener('click', () => {
-      const link = `${window.location.origin}/?profile=${encodeURIComponent(state.currentUser.username)}`;
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(link).then(() => toast('Dein Profil-Link wurde kopiert!')).catch(() => toast(link));
-      } else {
-        toast(link);
-      }
-    });
     byId('dmRedeemInviteForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const code = byId('dmRedeemInviteInput').value.trim();
@@ -5124,7 +5316,6 @@ function renderProfile() {
               ? `<button class="btn btn-primary btn-sm" id="profileUploadBtn">Beitrag erstellen</button>`
               : `
                 ${followButtonHtml(user.id)}
-                ${!blockedAny && isMyChatTrusted() && !user.chat_trusted ? `<button class="btn btn-primary btn-sm" id="vouchProfileUserBtn" title="Dieses Mitglied direkt für den E2EE-Chat einladen">Für E2EE-Chat einladen</button>` : ''}
                 ${
                   !blockedAny && user.allow_dms !== 'NONE' && isMyChatTrusted() && user.chat_trusted
                     ? `<button class="btn btn-ghost btn-sm" id="messageProfileUserBtn">Nachricht</button>`
@@ -5207,13 +5398,6 @@ function renderProfile() {
 
   byId('messageProfileUserBtn')?.addEventListener('click', () => startOrOpenChatWith(user.id));
   byId('lockedMessageProfileBtn')?.addEventListener('click', () => openChatLockedModal(`Um @${user.username} im E2EE-Chat zu schreiben`));
-  byId('vouchProfileUserBtn')?.addEventListener('click', async () => {
-    try {
-      const res = await api(`/api/users/${encodeURIComponent(user.id)}/vouch-chat`, { method: 'POST', body: '{}' });
-      applyBootstrap(res.state);
-      toast(`@${user.username} wurde für den E2EE-Chat eingeladen und freigeschaltet.`);
-    } catch (err) { toast(err.message, true); }
-  });
   byId('profileBackBtn')?.addEventListener('click', () => {
     const dest = state.profileReturnView || 'map';
     state.profileReturnView = null;
@@ -5294,26 +5478,10 @@ function renderProfile() {
   byId('settingsE2eeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
   byId('settingsE2eeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
   byId('settingsE2eeRewrapBtn')?.addEventListener('click', () => openE2eeSeparatePassphraseModal());
-  byId('settingsCreateInviteBtn')?.addEventListener('click', async () => {
-    try {
-      const res = await api('/api/chat-invites', { method: 'POST', body: '{}' });
-      applyBootstrap(res.state);
-      if (res.invite?.code && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(res.invite.code).catch(() => {});
-      }
-      toast(`Einladungscode ${res.invite?.code || ''} erstellt & kopiert!`);
-    } catch (err) { toast(err.message, true); }
+  byId('settingsOpenAdminInvitesBtn')?.addEventListener('click', () => {
+    state.admin.tab = 'invites';
+    switchView('admin');
   });
-  container.querySelectorAll('[data-copy-invite]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const code = btn.dataset.copyInvite;
-      if (code && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(code).then(() => toast(`Code ${code} kopiert.`)).catch(() => toast(code));
-      } else if (code) {
-        toast(`Code: ${code}`);
-      }
-    })
-  );
   byId('settingsRedeemInviteForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const code = byId('settingsRedeemInviteInput')?.value.trim();
@@ -5446,39 +5614,19 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
       </div>
 
       <div class="safety-card">
-        <h3>E2EE-Chat-Vertrauen & Einladungen</h3>
+        <h3>E2EE-Chat-Zugang</h3>
         ${
           user.chat_trust?.trusted
             ? `
               <p class="muted" style="font-size:12px">
-                Dein Account ist für den verschlüsselten Chat freigeschaltet. Du kannst vertrauenswürdige Freunde direkt auf deren Profil einladen oder einen Einmal-Code erstellen.
+                Status: <strong style="color:var(--green)">Freigeschaltet</strong> — dein Account kann den Ende-zu-Ende-verschlüsselten Chat voll nutzen.
               </p>
-              <div class="subtle-meta">
-                Verbleibende Einladungen: <strong>${user.chat_trust.reason === 'STAFF' ? 'Unbegrenzt (Team)' : `${user.chat_trust.invites_remaining} / ${user.chat_trust.invites_max}`}</strong>
-              </div>
-              <div>
-                <button type="button" class="btn btn-sm btn-primary" id="settingsCreateInviteBtn"${user.chat_trust.reason !== 'STAFF' && user.chat_trust.invites_remaining <= 0 ? ' disabled' : ''}>+ Einladungscode erstellen</button>
-              </div>
               ${
-                (state.myChatInvites || []).length > 0
-                  ? `<div class="invite-code-list">
-                      ${state.myChatInvites
-                        .slice(0, 8)
-                        .map(
-                          (inv) => `
-                        <div class="invite-code-row">
-                          <span class="${inv.used_by ? 'invite-code-used' : 'invite-code-val'}">${esc(inv.code)}</span>
-                          ${
-                            inv.used_by
-                              ? `<span class="subtle-meta">eingelöst von @${esc(inv.used_by_username || 'nutzer')}</span>`
-                              : `<button type="button" class="btn btn-sm btn-ghost" data-copy-invite="${esc(inv.code)}">Kopieren</button>`
-                          }
-                        </div>
-                      `
-                        )
-                        .join('')}
-                    </div>`
-                  : ''
+                user.role === 'ADMIN'
+                  ? `<div style="margin-top:4px">
+                       <button type="button" class="btn btn-sm btn-primary" id="settingsOpenAdminInvitesBtn">Einmal-Codes im Admin-Center verwalten →</button>
+                     </div>`
+                  : `<p class="subtle-meta">Einmal-Einladungscodes für neue Konten werden ausschließlich von Admins vergeben.</p>`
               }
             `
             : `
@@ -5492,7 +5640,7 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
               ${
                 !user.chat_trust?.revoked
                   ? `<form id="settingsRedeemInviteForm" class="trust-invite-form">
-                       <input type="text" id="settingsRedeemInviteInput" class="input-dark" placeholder="SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
+                       <input type="text" id="settingsRedeemInviteInput" class="input-dark" placeholder="Admin-Code: SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
                        <button type="submit" class="btn btn-sm btn-primary">Einlösen</button>
                      </form>`
                   : ''
@@ -6861,7 +7009,7 @@ function renderGuideView() {
             Echte Ende-zu-Ende-Verschlüsselung schützt die Privatsphäre der Kunst-Community — bedeutet aber auch, dass der Betreiber Inhalte nicht mitlesen kann.
           </p>
           <p>
-            Damit der E2EE-Chat nicht für sachfremde oder illegale Zwecke missbraucht wird, ist er für neue und rein anonyme Accounts zunächst gesperrt und öffnet sich erst nach <strong>14 Tagen Mitgliedschaft + aktiver positiver Beteiligung</strong> oder durch <strong>persönliche Einladung</strong> eines vertrauenswürdigen Mitglieds.
+            Damit der E2EE-Chat nicht für sachfremde oder illegale Zwecke missbraucht wird, ist er für neue und rein anonyme Accounts zunächst gesperrt und öffnet sich erst nach <strong>14 Tagen Mitgliedschaft + aktiver positiver Beteiligung</strong> oder durch einen <strong>persönlichen Einmal-Einladungscode</strong> eines Admins (wird nach Nutzung sofort gelöscht).
           </p>
         </article>
       </div>
@@ -6970,6 +7118,67 @@ function renderGuideView() {
             <li><strong>Newcomer auf Augenhöhe mitnehmen:</strong> Jede*r stand mal mit der ersten Dose und wackeliger Linie vor der Wand. Ehrliche Tipps teilen statt von oben herab urteilen bringt alle weiter.</li>
           </ul>
         </article>
+      </div>
+    `;
+  } else if (state.admin.tab === 'invites') {
+    const allInvites = data?.chat_invites || [];
+    const filtered = allInvites.filter((inv) => {
+      if (!q) return true;
+      return (
+        String(inv.code || '').toLowerCase().includes(q) ||
+        String(inv.created_by_username || '').toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} aktive Einmal-Codes · Jeder Code ist 1× gültig und wird beim Einlösen sofort gelöscht.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${
+            isAdmin
+              ? `
+                <select id="adminInviteTtlSelect" class="input-dark admin-inline-select" aria-label="Gültigkeitsdauer">
+                  <option value="7">7 Tage gültig</option>
+                  <option value="14">14 Tage gültig</option>
+                  <option value="30" selected>30 Tage gültig</option>
+                  <option value="90">90 Tage gültig</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-primary" id="adminCreateInviteBtn">+ Einmal-Code erstellen</button>
+              `
+              : `<span class="subtle-meta">Nur Admins können Codes erstellen</span>`
+          }
+          <input type="search" id="adminSearchInput" class="input-dark" placeholder="Code oder @Admin suchen…" value="${esc(state.admin.query)}" />
+        </div>
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine aktiven Einladungscodes vorhanden. Erstelle oben einen neuen Einmal-Code.</div>`
+            : filtered
+                .map((inv) => {
+                  const expMs = inv.expires_at ? Date.parse(inv.expires_at) : 0;
+                  const daysLeft = expMs ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
+                  return `
+                    <div class="admin-row">
+                      <div class="admin-row-main">
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <code class="invite-code-val" style="font-size:14px">${esc(inv.code)}</code>
+                            <span class="status-pill-active">EINMAL-CODE</span>
+                          </div>
+                          <div class="subtle-meta">
+                            Erstellt von <strong>@${esc(inv.created_by_username || 'Admin')}</strong> · am ${formatDateDE(inv.created_at)} · Gültig bis ${formatDateDE(inv.expires_at)} (noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'})
+                          </div>
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        <button type="button" class="btn btn-sm btn-ghost" data-adm-inv-copy="${esc(inv.code)}">Kopieren</button>
+                        ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-adm-inv-del="${esc(inv.code)}">Löschen</button>` : ''}
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
       </div>
     `;
   } else {
@@ -7603,6 +7812,67 @@ function renderAdminView() {
         }
       </div>
     `;
+  } else if (state.admin.tab === 'invites') {
+    const allInvites = data?.chat_invites || [];
+    const filtered = allInvites.filter((inv) => {
+      if (!q) return true;
+      return (
+        String(inv.code || '').toLowerCase().includes(q) ||
+        String(inv.created_by_username || '').toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} aktive Einmal-Codes · Jeder Code ist 1× gültig und wird beim Einlösen sofort gelöscht.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${
+            isAdmin
+              ? `
+                <select id="adminInviteTtlSelect" class="input-dark admin-inline-select" aria-label="Gültigkeitsdauer">
+                  <option value="7">7 Tage gültig</option>
+                  <option value="14">14 Tage gültig</option>
+                  <option value="30" selected>30 Tage gültig</option>
+                  <option value="90">90 Tage gültig</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-primary" id="adminCreateInviteBtn">+ Einmal-Code erstellen</button>
+              `
+              : `<span class="subtle-meta">Nur Admins können Codes erstellen</span>`
+          }
+          <input type="search" id="adminSearchInput" class="input-dark" placeholder="Code oder @Admin suchen…" value="${esc(state.admin.query)}" />
+        </div>
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Keine aktiven Einladungscodes vorhanden. Erstelle oben einen neuen Einmal-Code.</div>`
+            : filtered
+                .map((inv) => {
+                  const expMs = inv.expires_at ? Date.parse(inv.expires_at) : 0;
+                  const daysLeft = expMs ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
+                  return `
+                    <div class="admin-row">
+                      <div class="admin-row-main">
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <code class="invite-code-val" style="font-size:14px">${esc(inv.code)}</code>
+                            <span class="status-pill-active">EINMAL-CODE</span>
+                          </div>
+                          <div class="subtle-meta">
+                            Erstellt von <strong>@${esc(inv.created_by_username || 'Admin')}</strong> · am ${formatDateDE(inv.created_at)} · Gültig bis ${formatDateDE(inv.expires_at)} (noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'})
+                          </div>
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        <button type="button" class="btn btn-sm btn-ghost" data-adm-inv-copy="${esc(inv.code)}">Kopieren</button>
+                        ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-adm-inv-del="${esc(inv.code)}">Löschen</button>` : ''}
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
   } else {
     tabBodyHtml = `
       <div class="safety-grid">
@@ -7674,6 +7944,7 @@ function renderAdminView() {
       <button type="button" class="btn-chip${state.admin.tab === 'stores' ? ' active' : ''}" data-admin-tab="stores">Submit (${stats.pending_store_submissions || 0})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'artworks' ? ' active' : ''}" data-admin-tab="artworks">Uploads (${stats.total_artworks})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'users' ? ' active' : ''}" data-admin-tab="users">Nutzer (${stats.total_users})</button>
+      ${isAdmin ? `<button type="button" class="btn-chip${state.admin.tab === 'invites' ? ' active' : ''}" data-admin-tab="invites">Chat-Codes (${stats.active_chat_invites || 0})</button>` : ''}
       <button type="button" class="btn-chip${state.admin.tab === 'comments' ? ' active' : ''}" data-admin-tab="comments">Kommentare (${stats.total_comments})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'system' ? ' active' : ''}" data-admin-tab="system">Testmodus & Sicherheit</button>
     </div>
@@ -7855,6 +8126,54 @@ function renderAdminView() {
             : 'Vorschlag abgelehnt.'
         );
       } catch (err) { toast(err.message, true); }
+    })
+  );
+
+  // Admin Chat-Codes (Einmal-Einladungen)
+  byId('adminCreateInviteBtn')?.addEventListener('click', async () => {
+    const btn = byId('adminCreateInviteBtn');
+    const ttlDays = Number(byId('adminInviteTtlSelect')?.value || 30);
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/admin/chat-invites', {
+        method: 'POST',
+        body: JSON.stringify({ ttl_days: ttlDays })
+      });
+      applyBootstrap(res.state);
+      await loadAdminOverview(true);
+      if (res.invite?.code && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(res.invite.code).catch(() => {});
+      }
+      toast(`Einmal-Code ${res.invite?.code || ''} erstellt & kopiert!`);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  container.querySelectorAll('[data-adm-inv-copy]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.admInvCopy;
+      if (code && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(code).then(() => toast(`Code ${code} kopiert.`)).catch(() => toast(code));
+      } else if (code) {
+        toast(`Code: ${code}`);
+      }
+    })
+  );
+  container.querySelectorAll('[data-adm-inv-del]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const code = btn.dataset.admInvDel;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/admin/chat-invites/${encodeURIComponent(code)}`, { method: 'DELETE' });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast(`Einmal-Code ${code} gelöscht.`);
+      } catch (err) {
+        toast(err.message, true);
+        btn.disabled = false;
+      }
     })
   );
 

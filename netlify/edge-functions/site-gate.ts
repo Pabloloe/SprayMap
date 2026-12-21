@@ -102,114 +102,284 @@ function renderGatePage(nextPath: string, errorMessage = ""): Response {
   <meta name="robots" content="noindex, nofollow" />
   <title>SPRAYMAP — Geschützter Testzugang</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      color-scheme: light;
+      --bg: #f4f4f2;
+      --surface: #ffffff;
+      --border: rgba(17, 19, 23, 0.14);
+      --border-strong: rgba(17, 19, 23, 0.28);
+      --grid-line: rgba(17, 19, 23, 0.06);
+      --text: #0d0f12;
+      --text-muted: #4b5058;
+      --text-dim: #6c727d;
+      --accent: #111317;
+      --accent-hover: #2b303a;
+      --signal: #d9480f;
+      --red: #c92a2a;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", "Segoe UI", Roboto, Arial, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+      --ease-tech: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    ::selection { background: #111317; color: #ffffff; }
     body {
       min-height: 100vh;
       min-height: 100dvh;
       display: grid;
       place-items: center;
       padding: 20px;
-      background:
-        radial-gradient(circle at 20% 20%, rgba(212, 255, 51, 0.08), transparent 42%),
-        radial-gradient(circle at 80% 80%, rgba(56, 189, 248, 0.08), transparent 45%),
-        #0e1014;
-      color: #f3f4f6;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 28px 28px;
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      position: relative;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: var(--accent);
+      pointer-events: none;
     }
     .card {
+      position: relative;
       width: 100%;
-      max-width: 410px;
-      padding: 30px 26px;
-      border-radius: 16px;
-      background: #15181f;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.6);
+      max-width: 430px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-top: 3px solid var(--accent);
+      border-radius: 0;
+      box-shadow: 6px 6px 0 rgba(17, 19, 23, 0.12), 0 22px 48px rgba(17, 19, 23, 0.10);
       display: flex;
       flex-direction: column;
-      gap: 14px;
+    }
+    /* Technische Fluchtlinien-Ecken */
+    .card::before,
+    .card::after {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      pointer-events: none;
+    }
+    .card::before {
+      bottom: -5px;
+      left: -5px;
+      border-left: 1.5px solid var(--accent);
+      border-bottom: 1.5px solid var(--accent);
+    }
+    .card::after {
+      bottom: -5px;
+      right: -5px;
+      border-right: 1.5px solid var(--accent);
+      border-bottom: 1.5px solid var(--accent);
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: #fafaf8;
     }
     .brand {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      font-size: 13.5px;
+      color: var(--text);
+    }
+    .brand-mark {
+      position: relative;
+      width: 15px;
+      height: 15px;
+      border: 1.5px solid var(--text);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+    .brand-mark::before {
+      content: "";
+      position: absolute;
+      inset: 3px;
+      background: var(--signal);
+    }
+    .brand-mark::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      left: -4px;
+      right: -4px;
+      height: 1px;
+      background: var(--text);
+      opacity: 0.35;
+      transform: translateY(-50%);
+    }
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 10px;
       font-weight: 700;
-      letter-spacing: 0.04em;
-      font-size: 13px;
-      color: #f3f4f6;
-    }
-    .mark {
-      width: 10px;
-      height: 10px;
-      border-radius: 2.5px;
-      background: #d4ff33;
-    }
-    .pill {
-      align-self: flex-start;
-      font-size: 11px;
-      font-weight: 600;
+      letter-spacing: 0.08em;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
-      padding: 3px 9px;
-      border-radius: 999px;
-      background: rgba(245, 165, 36, 0.15);
-      color: #f5a524;
+      color: var(--text);
     }
-    h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
-    p { font-size: 13.5px; color: #98a0ae; line-height: 1.5; }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      background: var(--signal);
+      display: inline-block;
+    }
+    .card-body {
+      padding: 24px 22px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--text-dim);
+    }
+    h1 {
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+      color: var(--text);
+    }
+    p {
+      font-size: 13.5px;
+      color: var(--text-muted);
+      line-height: 1.52;
+    }
     .err {
       padding: 10px 12px;
-      border-radius: 10px;
-      background: rgba(229, 72, 77, 0.14);
-      border: 1px solid rgba(229, 72, 77, 0.35);
-      color: #fca5a5;
+      border: 1px solid rgba(201, 42, 42, 0.35);
+      border-left: 3px solid var(--red);
+      background: #fef2f2;
+      color: #991b1b;
       font-size: 13px;
+      font-weight: 500;
     }
-    form { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
-    label { font-size: 12px; color: #98a0ae; display: block; margin-bottom: 5px; }
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 2px;
+    }
+    label {
+      display: block;
+      margin-bottom: 6px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
     input[type="password"] {
       width: 100%;
       padding: 11px 13px;
-      border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      background: #1c202a;
-      color: #f3f4f6;
-      font-size: 14px;
+      border-radius: 0;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16px;
       outline: none;
+      transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
     }
+    input[type="password"]::placeholder { color: var(--text-dim); }
     input[type="password"]:focus {
-      border-color: #d4ff33;
-      box-shadow: 0 0 0 2px rgba(212, 255, 51, 0.18);
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 3px 3px 0 rgba(17, 19, 23, 0.15);
     }
     button {
-      padding: 11px 16px;
-      border-radius: 10px;
-      border: none;
-      background: #d4ff33;
-      color: #101215;
-      font-size: 14px;
-      font-weight: 600;
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 0;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
       cursor: pointer;
+      transition: background-color 0.14s ease, box-shadow 0.16s var(--ease-tech);
     }
-    button:hover { background: #e0ff66; }
-    .note { font-size: 11.5px; color: #68707e; line-height: 1.45; }
+    button:hover {
+      background: var(--accent-hover);
+      box-shadow: 3px 3px 0 rgba(17, 19, 23, 0.25);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      button { transition: transform 0.16s var(--ease-tech), background-color 0.14s ease, box-shadow 0.16s var(--ease-tech); }
+      button:hover { transform: translate(-1px, -1px); }
+      button:active { transform: translate(0, 0); }
+    }
+    .card-foot {
+      padding: 12px 22px;
+      border-top: 1px solid var(--border);
+      background: #fafaf8;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-dim);
+      line-height: 1.5;
+    }
+    @media (max-width: 480px) {
+      body { padding: 14px; }
+      .card-head, .card-body, .card-foot { padding-left: 16px; padding-right: 16px; }
+      .card::before, .card::after { display: none; }
+    }
   </style>
 </head>
 <body>
   <main class="card">
-    <div class="brand"><span class="mark"></span><span>SPRAYMAP</span></div>
-    <span class="pill">Geschützter Testmodus</span>
-    <h1>Zugangspasswort eingeben</h1>
-    <p>Diese Testversion ist passwortgeschützt. Aus Sicherheitsgründen wird das Passwort bei jeder neuen Browser-Sitzung erneut abgefragt.</p>
-    ${errorMessage ? `<div class="err" role="alert">${escapeHtml(errorMessage)}</div>` : ""}
-    <form method="POST" action="/__gate/unlock" autocomplete="off">
-      <input type="hidden" name="next" value="${escapeHtml(nextPath)}" />
-      <div>
-        <label for="gatePw">Test-Passwort</label>
-        <input id="gatePw" name="password" type="password" placeholder="Passwort eingeben…" required autofocus autocomplete="off" />
+    <header class="card-head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>SPRAYMAP</span>
       </div>
-      <button type="submit">Website freischalten</button>
-    </form>
-    <p class="note">Es wird ausschließlich ein temporäres Sitzungs-Cookie gesetzt (ohne dauerhafte Speicherung, ohne Tracking).</p>
+      <span class="status-chip"><span class="status-dot" aria-hidden="true"></span>Testmodus</span>
+    </header>
+    <div class="card-body">
+      <div class="eyebrow">00 // Geschützter Zugang</div>
+      <h1>Zugangspasswort eingeben</h1>
+      <p>Diese Vorschau ist passwortgeschützt. Aus Sicherheitsgründen wird das Zugangspasswort bei jeder neuen Browser-Sitzung erneut abgefragt.</p>
+      ${errorMessage ? `<div class="err" role="alert">${escapeHtml(errorMessage)}</div>` : ""}
+      <form method="POST" action="/__gate/unlock" autocomplete="off">
+        <input type="hidden" name="next" value="${escapeHtml(nextPath)}" />
+        <div>
+          <label for="gatePw">Test-Passwort</label>
+          <input id="gatePw" name="password" type="password" placeholder="Passwort eingeben…" required autofocus autocomplete="off" />
+        </div>
+        <button type="submit">Website freischalten →</button>
+      </form>
+    </div>
+    <footer class="card-foot">
+      Technisches Sitzungs-Cookie (HttpOnly) · keine dauerhafte Speicherung · kein Tracking.
+    </footer>
   </main>
 </body>
 </html>`;

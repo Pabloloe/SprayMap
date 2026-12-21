@@ -625,8 +625,13 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Bewertung muss zwischen 1 und 5 liegen.' }, 400);
       }
       const artwork = await store.rateArtwork(me.id, rateMatch[1], score);
-      const state = await store.getBootstrapState(me.id);
-      return jsonResponse({ artwork, state });
+      const chatTrust = typeof store.getUserChatTrust === 'function' ? await store.getUserChatTrust(me.id) : null;
+      return jsonResponse({
+        ok: true,
+        artwork,
+        my_rating: { user_id: me.id, artwork_id: rateMatch[1], score },
+        chat_trust: chatTrust
+      });
     }
 
     // ==================== COMMENTS ====================
@@ -674,14 +679,26 @@ export async function handleApiRequest(req, context = null) {
     }
 
     // ==================== E2EE CHAT TRUST & INVITES ====================
-    if (method === 'POST' && pathname === '/api/chat-invites') {
-      const me = await requireChatTrust(store, authUser);
-      if (!(await enforceRateLimit(store, `inv-create:${me.id}`, 10, 15 * 60 * 1000))) {
-        return jsonResponse({ error: 'Zu viele Einladungen in kurzer Zeit.' }, 429);
+    // Nur Admins dürfen Einmal-Einladungscodes erstellen (wird nach 1× Einlösen automatisch gelöscht)
+    if (method === 'POST' && (pathname === '/api/chat-invites' || pathname === '/api/admin/chat-invites')) {
+      const admin = requireAdmin(authUser);
+      if (!(await enforceRateLimit(store, `inv-create:${admin.id}`, 30, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Einladungscodes in kurzer Zeit.' }, 429);
       }
-      const invite = await store.createChatInvite(me.id, { isStaff: isModerator(me) });
-      const state = await store.getBootstrapState(me.id);
+      const body = await readJson(req).catch(() => ({}));
+      const rawTtl = Number(body.ttl_days);
+      const ttlDays = Number.isFinite(rawTtl) ? Math.max(1, Math.min(90, Math.round(rawTtl))) : 30;
+      const invite = await store.createChatInvite(admin.id, { ttlDays });
+      const state = await store.getBootstrapState(admin.id);
       return jsonResponse({ ok: true, invite, state }, 201);
+    }
+
+    const adminDelInviteMatch = pathname.match(/^\/api\/admin\/chat-invites\/([^/]+)$/);
+    if (method === 'DELETE' && adminDelInviteMatch) {
+      const admin = requireAdmin(authUser);
+      const deleted = await store.deleteChatInvite(decodeURIComponent(adminDelInviteMatch[1]));
+      const state = await store.getBootstrapState(admin.id);
+      return jsonResponse({ ok: true, ...deleted, state }, 200);
     }
 
     if (method === 'POST' && pathname === '/api/chat-invites/redeem') {
@@ -693,17 +710,6 @@ export async function handleApiRequest(req, context = null) {
       const res = await store.redeemChatInvite(me.id, body.code);
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, ...res, state }, 200);
-    }
-
-    const vouchMatch = pathname.match(/^\/api\/users\/([^/]+)\/vouch-chat$/);
-    if (method === 'POST' && vouchMatch) {
-      const me = await requireChatTrust(store, authUser);
-      if (!(await enforceRateLimit(store, `inv-vouch:${me.id}`, 15, 15 * 60 * 1000))) {
-        return jsonResponse({ error: 'Zu viele Einladungen in kurzer Zeit.' }, 429);
-      }
-      const res = await store.vouchUserForChat(me.id, vouchMatch[1], { isStaff: isModerator(me) });
-      const state = await store.getBootstrapState(me.id);
-      return jsonResponse({ ...res, state }, 200);
     }
 
     // ==================== DIRECT MESSAGES & GROUP CHATS (E2EE) ====================
@@ -1101,8 +1107,12 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== FULL ADMIN MANAGEMENT CONSOLE (/api/admin/*) ====================
     if (method === 'GET' && pathname === '/api/admin/overview') {
-      requireModerator(authUser);
+      const mod = requireModerator(authUser);
       const overview = await store.getAdminOverview();
+      if (!isAdmin(mod)) {
+        overview.chat_invites = [];
+        if (overview.stats) overview.stats.active_chat_invites = 0;
+      }
       return jsonResponse(overview);
     }
 

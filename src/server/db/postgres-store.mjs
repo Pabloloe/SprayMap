@@ -192,21 +192,55 @@ export class PostgresStore {
     });
   }
 
-  async createChatInvite(creatorId, { isStaff = false } = {}) {
-    const trust = await this.getUserChatTrust(creatorId);
-    if (!trust.trusted && !isStaff) {
-      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können Chat-Einladungen erstellen.'), { statusCode: 403 });
+  async listActiveChatInvites() {
+    await this.q(`DELETE FROM chat_invites WHERE used_by IS NOT NULL OR expires_at <= NOW()`).catch(() => []);
+    const rows = await this.q(
+      `SELECT ci.code, ci.created_by, u.username AS created_by_username, ci.created_at, ci.expires_at
+       FROM chat_invites ci
+       LEFT JOIN users u ON u.id = ci.created_by
+       WHERE ci.used_by IS NULL AND ci.expires_at > NOW()
+       ORDER BY ci.created_at DESC
+       LIMIT 200`
+    ).catch(() => []);
+    return rows.map((inv) => ({
+      code: inv.code,
+      created_by: inv.created_by,
+      created_by_username: inv.created_by_username || 'Admin',
+      created_at: toIsoTs(inv.created_at),
+      expires_at: toIsoTs(inv.expires_at)
+    }));
+  }
+
+  async createChatInvite(creatorId, { ttlDays = CHAT_TRUST_CONFIG.INVITE_TTL_DAYS } = {}) {
+    const creator = await this.getUserById(creatorId);
+    if (!creator || creator.role !== 'ADMIN') {
+      throw Object.assign(new Error('Nur Admins können Chat-Einladungscodes erstellen.'), { statusCode: 403 });
     }
-    if (!isStaff && trust.invites_remaining <= 0) {
-      throw Object.assign(new Error(`Limit von ${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER} aktiven Einladungen erreicht.`), { statusCode: 400 });
-    }
+    await this.q(`DELETE FROM chat_invites WHERE used_by IS NOT NULL OR expires_at <= NOW()`).catch(() => []);
+    const safeTtl = Math.max(1, Math.min(90, Math.round(Number(ttlDays) || CHAT_TRUST_CONFIG.INVITE_TTL_DAYS)));
     const code = generateInviteCode();
-    const expiresAt = new Date(Date.now() + CHAT_TRUST_CONFIG.INVITE_TTL_DAYS * 86400000).toISOString();
+    const expiresAt = new Date(Date.now() + safeTtl * 86400000).toISOString();
     const [row] = await this.q(
-      `INSERT INTO chat_invites (code, created_by, expires_at) VALUES ($1, $2, $3::timestamptz) RETURNING code, created_by, used_by, created_at, used_at, expires_at`,
+      `INSERT INTO chat_invites (code, created_by, expires_at) VALUES ($1, $2, $3::timestamptz) RETURNING code, created_by, created_at, expires_at`,
       [code, creatorId, expiresAt]
     );
-    return { ...row, created_at: toIsoTs(row.created_at), used_at: toIsoTs(row.used_at), expires_at: toIsoTs(row.expires_at) };
+    return {
+      code: row.code,
+      created_by: row.created_by,
+      created_by_username: creator.username,
+      created_at: toIsoTs(row.created_at),
+      expires_at: toIsoTs(row.expires_at)
+    };
+  }
+
+  async deleteChatInvite(rawCode) {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) throw Object.assign(new Error('Ungültiger Einladungscode.'), { statusCode: 400 });
+    const rows = await this.q(`DELETE FROM chat_invites WHERE code = $1 RETURNING code`, [code]);
+    if (rows.length === 0) {
+      throw Object.assign(new Error('Einladungscode nicht gefunden oder bereits gelöscht.'), { statusCode: 404 });
+    }
+    return { deleted_code: rows[0].code };
   }
 
   async redeemChatInvite(userId, rawCode) {
@@ -217,36 +251,26 @@ export class PostgresStore {
     if (user.chat_revoked || user.is_suspended) {
       throw Object.assign(new Error('Dein Chat-Zugang wurde administrativ gesperrt.'), { statusCode: 403 });
     }
-    const rows = await this.q(`SELECT code, created_by, used_by, expires_at FROM chat_invites WHERE code = $1 LIMIT 1`, [code]);
-    const inv = rows[0];
-    if (!inv) throw Object.assign(new Error('Einladungscode nicht gefunden.'), { statusCode: 404 });
-    if (inv.used_by) throw Object.assign(new Error('Dieser Einladungscode wurde bereits eingelöst.'), { statusCode: 409 });
-    if (new Date(inv.expires_at).getTime() <= Date.now()) throw Object.assign(new Error('Dieser Einladungscode ist abgelaufen.'), { statusCode: 410 });
-    if (inv.created_by === userId) throw Object.assign(new Error('Du kannst deinen eigenen Einladungscode nicht einlösen.'), { statusCode: 400 });
-    await this.q(`UPDATE chat_invites SET used_by = $2, used_at = NOW() WHERE code = $1 AND used_by IS NULL`, [code, userId]);
-    await this.q(`UPDATE users SET chat_invited_by = $2, chat_verified_at = NOW() WHERE id = $1`, [userId, inv.created_by]);
-    return { invite: inv, trust: await this.getUserChatTrust(userId) };
-  }
-
-  async vouchUserForChat(actorId, targetUserId, { isStaff = false } = {}) {
-    if (actorId === targetUserId) throw Object.assign(new Error('Du kannst dich nicht selbst einladen.'), { statusCode: 400 });
-    const actorTrust = await this.getUserChatTrust(actorId);
-    if (!actorTrust.trusted && !isStaff) {
-      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können andere für den E2EE-Chat einladen.'), { statusCode: 403 });
+    const currentTrust = await this.getUserChatTrust(userId);
+    if (currentTrust.trusted) {
+      throw Object.assign(new Error('Dein E2EE-Chat ist bereits freigeschaltet — der Code wurde nicht verbraucht.'), { statusCode: 400 });
     }
-    if (!isStaff && actorTrust.invites_remaining <= 0) {
-      throw Object.assign(new Error(`Einladungslimit (${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER}) ausgeschöpft.`), { statusCode: 400 });
-    }
-    const target = await this.getUserById(targetUserId);
-    if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
-    if (target.chat_revoked && !isStaff) {
-      throw Object.assign(new Error('Dieser Account wurde von der Moderation für den Chat gesperrt.'), { statusCode: 403 });
+    // Abgelaufene / bereits verbrauchte Codes aufräumen
+    await this.q(`DELETE FROM chat_invites WHERE used_by IS NOT NULL OR expires_at <= NOW()`).catch(() => []);
+    // Atomarer Einmal-Verbrauch: Code wird beim Einlösen sofort und endgültig gelöscht
+    const deletedRows = await this.q(
+      `DELETE FROM chat_invites WHERE code = $1 AND used_by IS NULL AND expires_at > NOW() RETURNING code, created_by, created_at, expires_at`,
+      [code]
+    );
+    const inv = deletedRows[0];
+    if (!inv) {
+      throw Object.assign(new Error('Einladungscode ungültig, bereits eingelöst oder abgelaufen.'), { statusCode: 404 });
     }
     await this.q(
-      `UPDATE users SET chat_revoked = FALSE, chat_revoked_reason = '', chat_invited_by = COALESCE(chat_invited_by, $2), chat_verified_at = COALESCE(chat_verified_at, NOW()) WHERE id = $1`,
-      [targetUserId, actorId]
+      `UPDATE users SET chat_invited_by = $2, chat_verified_at = NOW(), chat_revoked = FALSE, chat_revoked_reason = '' WHERE id = $1`,
+      [userId, inv.created_by]
     );
-    return { ok: true, already_trusted: false, trust: await this.getUserChatTrust(targetUserId) };
+    return { redeemed_code: inv.code, trust: await this.getUserChatTrust(userId) };
   }
 
   async createUser({
@@ -454,27 +478,11 @@ export class PostgresStore {
               `SELECT ((SELECT COUNT(*)::int FROM reports WHERE status = 'OPEN') + COALESCE((SELECT COUNT(*)::int FROM store_submissions WHERE status = 'PENDING'), 0)) AS cnt`
             ).catch(() => this.q(`SELECT COUNT(*)::int AS cnt FROM reports WHERE status = 'OPEN'`))
           : Promise.resolve([{ cnt: 0 }]),
-        this.q(
-          `SELECT ci.code, ci.created_by, ci.used_by, ci.created_at, ci.used_at, ci.expires_at, u.username AS used_by_username
-           FROM chat_invites ci
-           LEFT JOIN users u ON u.id = ci.used_by
-           WHERE ci.created_by = $1
-           ORDER BY ci.created_at DESC
-           LIMIT 30`,
-          [currentUser.id]
-        ).catch(() => [])
+        currentUser.role === 'ADMIN' ? this.listActiveChatInvites() : Promise.resolve([])
       ]);
 
       moderationOpenCount = Number(modOpenRows[0]?.cnt || 0);
-      myChatInvites = myInvitesRows.map((inv) => ({
-        code: inv.code,
-        created_by: inv.created_by,
-        used_by: inv.used_by || null,
-        used_by_username: inv.used_by_username || null,
-        created_at: toIsoTs(inv.created_at),
-        used_at: toIsoTs(inv.used_at),
-        expires_at: toIsoTs(inv.expires_at)
-      }));
+      myChatInvites = myInvitesRows;
 
       safety = {
         blocked_ids: blocksOutRows.map((r) => r.blocked_id),
@@ -1791,7 +1799,7 @@ export class PostgresStore {
   }
 
   async getAdminOverview() {
-    const [statsRows, usersRows, artworksRows, commentsRows, reports, storeSubsRows, extraHallsRows] = await Promise.all([
+    const [statsRows, usersRows, artworksRows, commentsRows, reports, storeSubsRows, extraHallsRows, activeChatInvites] = await Promise.all([
       this.q(`
         SELECT
           (SELECT COUNT(*)::int FROM users) AS total_users,
@@ -1858,7 +1866,8 @@ export class PostgresStore {
          ORDER BY CASE WHEN ss.status = 'PENDING' THEN 0 ELSE 1 END, ss.created_at DESC
          LIMIT 200`
       ).catch(() => []),
-      this.q(`SELECT id FROM halls`).catch(() => [])
+      this.q(`SELECT id FROM halls`).catch(() => []),
+      this.listActiveChatInvites()
     ]);
 
     const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
@@ -1889,7 +1898,8 @@ export class PostgresStore {
       stats: {
         ...baseStats,
         pending_store_submissions: storeSubs.filter((s) => s.status === 'PENDING').length,
-        total_halls: totalHalls
+        total_halls: totalHalls,
+        active_chat_invites: activeChatInvites.length
       },
       users: usersRows.map((u) => {
         const trust = evaluateChatTrust(u, {
@@ -1962,7 +1972,8 @@ export class PostgresStore {
         created_at: toIsoTs(c.created_at)
       })),
       reports,
-      store_submissions: storeSubs
+      store_submissions: storeSubs,
+      chat_invites: activeChatInvites
     };
   }
 
