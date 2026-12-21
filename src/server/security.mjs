@@ -2,7 +2,11 @@
  * SPRAYMAP — Cryptography, Sessions, Rate Limiting & Security Helpers
  */
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { getEnv, isNetlifyRuntime, isProductionContext } from './env.mjs';
+
+const scryptAsync = promisify(crypto.scrypt);
+const DUMMY_SALT = '00112233445566778899aabbccddeeff';
 
 export const SESSION_COOKIE_NAME = 'spraymap_sid';
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 Tage
@@ -18,22 +22,45 @@ export const AVATAR_PALETTE = [
   { bg: '#ec4899', text: '#ffffff' }
 ];
 
-// Scrypt password hashing (native Node.js crypto, zero native add-on risk)
-export function hashPassword(password) {
+// Async Scrypt password hashing (blockiert nicht den Node.js Event Loop)
+export async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  const derived = (await scryptAsync(String(password), salt, 64, { N: 16384, r: 8, p: 1 })).toString('hex');
   return `scrypt$${salt}$${derived}`;
 }
 
-export function verifyPassword(password, storedHash) {
-  if (!storedHash || typeof storedHash !== 'string') return false;
+export async function verifyPassword(password, storedHash) {
+  if (!storedHash || typeof storedHash !== 'string') {
+    await scryptAsync(String(password || ''), DUMMY_SALT, 64, { N: 16384, r: 8, p: 1 }).catch(() => {});
+    return false;
+  }
   const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    await scryptAsync(String(password || ''), DUMMY_SALT, 64, { N: 16384, r: 8, p: 1 }).catch(() => {});
+    return false;
+  }
   const [, salt, expectedHex] = parts;
-  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384, r: 8, p: 1 });
+  const derived = await scryptAsync(String(password), salt, 64, { N: 16384, r: 8, p: 1 });
   const expected = Buffer.from(expectedHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+// Pseudonymisierter IP-Hash für Rate-Limits (keine Klartext-IPs in PostgreSQL!)
+export function hashRateLimitIp(ip) {
+  const daySalt = new Date().toISOString().slice(0, 10);
+  const raw = String(ip || 'unknown').trim();
+  const pepper = getEnv('SESSION_SECRET', '') || 'spraymap-local-rl-pepper';
+  return crypto.createHmac('sha256', `${pepper}:rl:${daySalt}`).update(raw).digest('hex').slice(0, 24);
+}
+
+// Streng geprüfte Kalenderdaten (verhindert z. B. 2026-02-31 -> Postgres 22008)
+export function isValidIsoDate(str) {
+  if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 export function generateSessionToken() {
@@ -457,6 +484,8 @@ export function jsonResponse(data, status = 200, extraHeaders = {}) {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'",
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',

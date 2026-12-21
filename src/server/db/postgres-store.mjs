@@ -113,6 +113,10 @@ export class PostgresStore {
       `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
       [tokenHash, userId, expiresAtIso]
     );
+    // Gelegentlich abgelaufene Sessions bereinigen (ca. 5% der Logins)
+    if (Math.random() < 0.05) {
+      this.q(`DELETE FROM sessions WHERE expires_at <= NOW()`).catch(() => {});
+    }
   }
 
   async deleteSession(tokenHash) {
@@ -173,22 +177,35 @@ export class PostgresStore {
   }
 
   async getUserChatTrust(userId) {
-    const user = await this.getUserById(userId);
-    if (!user) return evaluateChatTrust(null);
-    const [pubAwRows, cmtRows, ratRows, folRows, invRows, directRows] = await Promise.all([
-      this.q(`SELECT COUNT(*)::int AS cnt FROM artworks WHERE uploader_id = $1 AND COALESCE(anonymous_upload, FALSE) = FALSE`, [userId]),
-      this.q(`SELECT COUNT(*)::int AS cnt FROM comments WHERE user_id = $1`, [userId]),
-      this.q(`SELECT COUNT(*)::int AS cnt FROM ratings WHERE user_id = $1`, [userId]),
-      this.q(`SELECT COUNT(*)::int AS cnt FROM user_follows WHERE following_id = $1`, [userId]),
-      this.q(`SELECT COUNT(*)::int AS cnt FROM chat_invites WHERE created_by = $1 AND (used_by IS NOT NULL OR expires_at > NOW())`, [userId]).catch(() => [{ cnt: 0 }]),
-      this.q(`SELECT COUNT(*)::int AS cnt FROM users u WHERE u.chat_invited_by = $1 AND NOT EXISTS (SELECT 1 FROM chat_invites ci WHERE ci.used_by = u.id)`, [userId]).catch(() => [{ cnt: 0 }])
-    ]);
-    return evaluateChatTrust(user, {
-      public_uploads: Number(pubAwRows[0]?.cnt || 0),
-      comments: Number(cmtRows[0]?.cnt || 0),
-      ratings: Number(ratRows[0]?.cnt || 0),
-      followers: Number(folRows[0]?.cnt || 0),
-      invites_used: Number(invRows[0]?.cnt || 0) + Number(directRows[0]?.cnt || 0)
+    const rows = await this.q(
+      `SELECT u.id, u.username, u.role, u.is_suspended,
+              u.chat_invited_by, u.chat_verified_at,
+              COALESCE(u.chat_revoked, FALSE) AS chat_revoked,
+              COALESCE(u.chat_revoked_reason, '') AS chat_revoked_reason,
+              u.created_at,
+              (SELECT COUNT(*)::int FROM artworks a WHERE a.uploader_id = u.id AND COALESCE(a.anonymous_upload, FALSE) = FALSE) AS public_uploads,
+              (SELECT COUNT(*)::int FROM comments c WHERE c.user_id = u.id) AS comments,
+              (SELECT COUNT(*)::int FROM ratings r WHERE r.user_id = u.id) AS ratings,
+              (SELECT COUNT(*)::int FROM user_follows f WHERE f.following_id = u.id) AS followers,
+              (SELECT COUNT(*)::int FROM chat_invites ci WHERE ci.created_by = u.id AND (ci.used_by IS NOT NULL OR ci.expires_at > NOW())) AS active_invites,
+              (SELECT COUNT(*)::int FROM users u2 WHERE u2.chat_invited_by = u.id AND NOT EXISTS (SELECT 1 FROM chat_invites ci2 WHERE ci2.used_by = u2.id)) AS direct_vouches
+       FROM users u
+       WHERE u.id = $1
+       LIMIT 1`,
+      [userId]
+    ).catch(async () => {
+      const fallbackUser = await this.getUserById(userId);
+      if (!fallbackUser) return [];
+      return [{ ...fallbackUser, public_uploads: 0, comments: 0, ratings: 0, followers: 0, active_invites: 0, direct_vouches: 0 }];
+    });
+    const row = rows[0];
+    if (!row) return evaluateChatTrust(null);
+    return evaluateChatTrust(row, {
+      public_uploads: Number(row.public_uploads || 0),
+      comments: Number(row.comments || 0),
+      ratings: Number(row.ratings || 0),
+      followers: Number(row.followers || 0),
+      invites_used: Number(row.active_invites || 0) + Number(row.direct_vouches || 0)
     });
   }
 
@@ -301,37 +318,50 @@ export class PostgresStore {
   }
 
   async updateUserProfile(userId, { bio, avatarColor, avatarText, allowDms, passwordHash, publicKey, encryptedPrivateKey }) {
-    const current = await this.getUserById(userId);
-    if (!current) return null;
-    const [row] = await this.q(
+    const sets = [];
+    const params = [userId];
+    const push = (col, val, cast = '') => {
+      params.push(val);
+      sets.push(`${col} = $${params.length}${cast}`);
+    };
+    if (bio !== undefined) push('bio', bio);
+    if (avatarColor !== undefined) push('avatar_color', avatarColor);
+    if (avatarText !== undefined) push('avatar_text', avatarText);
+    if (allowDms !== undefined) push('allow_dms', allowDms);
+    if (passwordHash !== undefined) push('password_hash', passwordHash);
+    let e2eeTouched = false;
+    if (publicKey !== undefined) {
+      push('public_key', publicKey, '::text');
+      e2eeTouched = true;
+    }
+    if (encryptedPrivateKey !== undefined) {
+      push('encrypted_private_key', encryptedPrivateKey, '::text');
+      e2eeTouched = true;
+    }
+    if (e2eeTouched) {
+      sets.push('e2ee_updated_at = NOW()');
+    }
+    if (sets.length === 0) {
+      const current = await this.getUserById(userId);
+      return current || null;
+    }
+    const rows = await this.q(
       `UPDATE users
-       SET bio = $2,
-           avatar_color = $3,
-           avatar_text = $4,
-           allow_dms = $5,
-           password_hash = $6,
-           public_key = $7::text,
-           encrypted_private_key = $8::text,
-           e2ee_updated_at = CASE WHEN $7::text IS DISTINCT FROM public_key OR $8::text IS DISTINCT FROM encrypted_private_key THEN NOW() ELSE e2ee_updated_at END
+       SET ${sets.join(', ')}
        WHERE id = $1
        RETURNING id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms,
                  public_key, encrypted_private_key, created_at`,
-      [
-        userId,
-        bio !== undefined ? bio : current.bio,
-        avatarColor !== undefined ? avatarColor : current.avatar_color,
-        avatarText !== undefined ? avatarText : current.avatar_text,
-        allowDms !== undefined ? allowDms : current.allow_dms,
-        passwordHash !== undefined ? passwordHash : current.password_hash,
-        publicKey !== undefined ? publicKey : current.public_key,
-        encryptedPrivateKey !== undefined ? encryptedPrivateKey : current.encrypted_private_key
-      ]
+      params
     );
-    return row;
+    return rows[0] || null;
   }
 
   async deleteUserAccount(userId, { deleteUploads = true } = {}) {
     const deletedMediaUrls = [];
+    // Betroffene bewertete Werke vorher sammeln, um rating_count / rating_avg nach Löschung sauber neu zu berechnen
+    const ratedRows = await this.q(`SELECT DISTINCT artwork_id FROM ratings WHERE user_id = $1`, [userId]);
+    const ratedArtworkIds = ratedRows.map((r) => r.artwork_id);
+
     if (deleteUploads) {
       const ownArtworks = await this.q(
         `SELECT id, spot_id, image_url, thumbnail_url FROM artworks WHERE uploader_id = $1`,
@@ -345,22 +375,104 @@ export class PostgresStore {
       }
       if (ownArtworks.length > 0) {
         await this.q(`DELETE FROM artworks WHERE uploader_id = $1`, [userId]);
-        for (const spotId of affectedSpotIds) {
-          const rem = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [spotId]);
-          if (rem.length === 0) {
-            await this.q(`DELETE FROM spots WHERE id = $1`, [spotId]);
-          }
+        const spotList = Array.from(affectedSpotIds);
+        if (spotList.length > 0) {
+          await this.q(
+            `DELETE FROM spots WHERE id = ANY($1::text[]) AND NOT EXISTS (SELECT 1 FROM artworks a WHERE a.spot_id = spots.id)`,
+            [spotList]
+          );
+        }
+      }
+    } else {
+      await this.q(
+        `UPDATE artworks SET uploader_id = NULL, anonymous_upload = TRUE WHERE uploader_id = $1`,
+        [userId]
+      );
+    }
+
+    // Konversationen sauber bereinigen: 1:1-Chats hart löschen; aus Gruppen sauber austreten & ggf. Nachfolge-Admin bestimmen
+    const convRows = await this.q(
+      `SELECT cp.conversation_id, COALESCE(c.is_group, FALSE) AS is_group
+       FROM conversation_participants cp
+       JOIN conversations c ON c.id = cp.conversation_id
+       WHERE cp.user_id = $1`,
+      [userId]
+    );
+    for (const c of convRows) {
+      if (!c.is_group) {
+        await this.q(`DELETE FROM conversations WHERE id = $1`, [c.conversation_id]);
+      } else {
+        await this.q(`DELETE FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2`, [c.conversation_id, userId]);
+        await this.q(`DELETE FROM conversation_key_envelopes WHERE conversation_id = $1 AND user_id = $2`, [c.conversation_id, userId]);
+        const rem = await this.q(
+          `SELECT user_id, role FROM conversation_participants WHERE conversation_id = $1 ORDER BY joined_at ASC`,
+          [c.conversation_id]
+        );
+        if (rem.length === 0) {
+          await this.q(`DELETE FROM conversations WHERE id = $1`, [c.conversation_id]);
+        } else if (!rem.some((r) => r.role === 'ADMIN')) {
+          const nextAdmin = rem[0].user_id;
+          await this.q(`UPDATE conversation_participants SET role = 'ADMIN' WHERE conversation_id = $1 AND user_id = $2`, [c.conversation_id, nextAdmin]);
+          await this.q(`UPDATE conversations SET created_by = $2 WHERE id = $1`, [c.conversation_id, nextAdmin]);
         }
       }
     }
+
+    // DSGVO Art. 17: Personenbezogene Kontaktdaten in Einreichungen & Meldungen anonymisieren
+    await this.q(`UPDATE store_submissions SET contact_info = '', submitted_by = NULL WHERE submitted_by = $1`, [userId]).catch(() => {});
+    await this.q(`UPDATE reports SET reporter_id = NULL, reporter_contact = '' WHERE reporter_id = $1`, [userId]).catch(() => {});
+
     await this.q(`DELETE FROM users WHERE id = $1`, [userId]);
+
+    // Bewertungs-Aggregate für verbleibende Werke aktualisieren
+    if (ratedArtworkIds.length > 0) {
+      await this.q(
+        `UPDATE artworks a
+         SET rating_count = COALESCE(agg.cnt, 0),
+             rating_avg = COALESCE(agg.avg, 0)
+         FROM (
+           SELECT id AS artwork_id,
+                  (SELECT COUNT(*)::int FROM ratings r WHERE r.artwork_id = artworks.id) AS cnt,
+                  (SELECT COALESCE(ROUND(AVG(score)::numeric, 1)::float, 0) FROM ratings r WHERE r.artwork_id = artworks.id) AS avg
+           FROM artworks
+           WHERE id = ANY($1::text[])
+         ) agg
+         WHERE a.id = agg.artwork_id`,
+        [ratedArtworkIds]
+      ).catch(() => {});
+    }
+
     return { ok: true, deletedMediaUrls };
   }
 
   async exportUserData(userId) {
-    const [userRows, artworksRows, commentsRows, ratingsRows, savedRows, reportsRows, msgRows, followingRows, followerRows] = await Promise.all([
+    const [
+      userRows,
+      artworksRows,
+      commentsRows,
+      ratingsRows,
+      savedRows,
+      reportsRows,
+      msgRows,
+      followingRows,
+      followerRows,
+      storeSubsRows,
+      convRows,
+      keyEnvRows,
+      statusReqRows,
+      blockedRows,
+      mutedRows,
+      artistRows,
+      spotRows,
+      sessionRows
+    ] = await Promise.all([
       this.q(
-        `SELECT id, username, bio, avatar_color, role, allow_dms, terms_accepted_at, terms_version, created_at
+        `SELECT id, username, bio, avatar_color, role, allow_dms,
+                public_key, encrypted_private_key, e2ee_updated_at,
+                COALESCE(is_suspended, FALSE) AS is_suspended, COALESCE(suspension_reason, '') AS suspension_reason, suspended_at,
+                chat_invited_by, chat_verified_at, COALESCE(chat_revoked, FALSE) AS chat_revoked,
+                COALESCE(chat_revoked_reason, '') AS chat_revoked_reason,
+                terms_accepted_at, terms_version, created_at
          FROM users WHERE id = $1 LIMIT 1`,
         [userId]
       ),
@@ -368,42 +480,112 @@ export class PostgresStore {
       this.q(`SELECT id, artwork_id, parent_comment_id, content, created_at FROM comments WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
       this.q(`SELECT artwork_id, score, created_at FROM ratings WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
       this.q(`SELECT artwork_id, list_name, created_at FROM saved_artworks WHERE user_id = $1 ORDER BY created_at DESC`, [userId]),
-      this.q(`SELECT id, target_type, artwork_id, comment_id, reported_user_id, reason, details, status, created_at FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC`, [userId]),
-      this.q(`SELECT id, conversation_id, body, shared_artwork_id, created_at FROM messages WHERE sender_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(
+        `SELECT id, target_type, artwork_id, comment_id, reported_user_id, target_url, reporter_contact,
+                good_faith_confirmed, reason, details, status, resolution_note, resolved_at, created_at
+         FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC`,
+        [userId]
+      ),
+      this.q(
+        `SELECT id, conversation_id, body, shared_artwork_id, COALESCE(is_encrypted, FALSE) AS is_encrypted,
+                COALESCE(key_version, 0) AS key_version, read_at, created_at
+         FROM messages WHERE sender_id = $1 ORDER BY created_at DESC`,
+        [userId]
+      ),
       this.q(`SELECT following_id, created_at FROM user_follows WHERE follower_id = $1 ORDER BY created_at DESC`, [userId]),
-      this.q(`SELECT follower_id, created_at FROM user_follows WHERE following_id = $1 ORDER BY created_at DESC`, [userId])
+      this.q(`SELECT follower_id, created_at FROM user_follows WHERE following_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(
+        `SELECT id, kind, name, city, address, lat, lng, hours, brands, description, contact_info, status, review_note, created_at, reviewed_at
+         FROM store_submissions WHERE submitted_by = $1 ORDER BY created_at DESC`,
+        [userId]
+      ).catch(() => []),
+      this.q(
+        `SELECT cp.conversation_id, COALESCE(c.is_group, FALSE) AS is_group, c.title, cp.role,
+                cp.is_muted, cp.last_read_at, cp.joined_at, c.current_key_version, c.created_at
+         FROM conversation_participants cp
+         JOIN conversations c ON c.id = cp.conversation_id
+         WHERE cp.user_id = $1
+         ORDER BY c.created_at DESC`,
+        [userId]
+      ),
+      this.q(
+        `SELECT conversation_id, key_version, wrapped_key, created_at
+         FROM conversation_key_envelopes
+         WHERE user_id = $1
+         ORDER BY created_at DESC`,
+        [userId]
+      ),
+      this.q(
+        `SELECT id, artwork_id, proposed_status, reason, state, created_at
+         FROM status_requests WHERE requester_id = $1 ORDER BY created_at DESC`,
+        [userId]
+      ),
+      this.q(`SELECT blocked_id, created_at FROM user_blocks WHERE blocker_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT muted_id, created_at FROM user_mutes WHERE muter_id = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT id, name, crew, bio FROM artists WHERE linked_user_id = $1 LIMIT 1`, [userId]),
+      this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots WHERE created_by = $1 ORDER BY created_at DESC`, [userId]),
+      this.q(`SELECT created_at, expires_at FROM sessions WHERE user_id = $1 ORDER BY created_at DESC`, [userId])
     ]);
+    const account = userRows[0] || null;
+    const activeChatInvites = account?.role === 'ADMIN' ? await this.listActiveChatInvites() : [];
     return {
       exported_at: new Date().toISOString(),
       legal_basis: 'Art. 15 & Art. 20 DSGVO (Selbstauskunft & Datenübertragbarkeit)',
-      account: userRows[0] || null,
+      account,
+      linked_artist: artistRows[0] || null,
       artworks: artworksRows.map((a) => formatArtworkRow(a, userId)),
+      created_spots: spotRows,
       comments: commentsRows,
       ratings: ratingsRows,
       saved_artworks: savedRows,
+      status_requests: statusReqRows,
       following: followingRows,
       followers: followerRows,
+      blocked_users: blockedRows,
+      muted_users: mutedRows,
+      store_submissions: storeSubsRows,
       reports: reportsRows,
-      sent_messages: msgRows
+      conversations: convRows,
+      conversation_key_envelopes: keyEnvRows,
+      sent_messages: msgRows,
+      sessions: sessionRows,
+      ...(account?.role === 'ADMIN' ? { active_chat_invites: activeChatInvites } : {})
     };
   }
 
   async getBootstrapState(viewerId = null) {
-    const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows, followsRows, currentUserRow] =
-      await Promise.all([
-        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, public_key, chat_invited_by, chat_verified_at, COALESCE(chat_revoked, FALSE) AS chat_revoked, COALESCE(chat_revoked_reason, '') AS chat_revoked_reason, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
-        this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
-        this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
-        this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
-        this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`),
-        this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks ORDER BY created_at DESC LIMIT 1000`),
-        this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings`),
-        this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`),
-        this.q(`SELECT follower_id, following_id, created_at FROM user_follows ORDER BY created_at DESC LIMIT 5000`),
-        viewerId ? this.getUserById(viewerId) : Promise.resolve(null)
-      ]);
+    const [
+      usersRows,
+      artistsRows,
+      spotsRows,
+      transitRows,
+      storesRows,
+      dbHallsRows,
+      artworksRows,
+      myRatingsRows,
+      ratingCountsRows,
+      commentsRows,
+      followsRows,
+      currentUserRow,
+      currentTrust
+    ] = await Promise.all([
+      this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, public_key, chat_invited_by, chat_verified_at, COALESCE(chat_revoked, FALSE) AS chat_revoked, COALESCE(chat_revoked_reason, '') AS chat_revoked_reason, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
+      this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
+      this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
+      this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
+      this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC`),
+      this.q(`SELECT id, name, city, address, lat, lng, surface, rules, description FROM halls ORDER BY created_at ASC`).catch(() => []),
+      this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks ORDER BY created_at DESC LIMIT 1000`),
+      viewerId
+        ? this.q(`SELECT user_id, artwork_id, score, created_at FROM ratings WHERE user_id = $1`, [viewerId])
+        : Promise.resolve([]),
+      this.q(`SELECT user_id, COUNT(*)::int AS cnt FROM ratings GROUP BY user_id`),
+      this.q(`SELECT id, artwork_id, user_id, parent_comment_id, content, created_at FROM comments ORDER BY created_at ASC LIMIT 2000`),
+      this.q(`SELECT follower_id, following_id, created_at FROM user_follows ORDER BY created_at DESC LIMIT 5000`),
+      viewerId ? this.getUserById(viewerId) : Promise.resolve(null),
+      viewerId ? this.getUserChatTrust(viewerId) : Promise.resolve(null)
+    ]);
 
-    const currentTrust = currentUserRow ? await this.getUserChatTrust(currentUserRow.id) : null;
     const currentUser = sanitizeOwnUser(currentUserRow, { chatTrust: currentTrust });
 
     let conversations = [];
@@ -421,6 +603,7 @@ export class PostgresStore {
       const [
         partRows,
         keyEnvRows,
+        msgRows,
         statusReqRows,
         savedRows,
         blocksOutRows,
@@ -448,6 +631,20 @@ export class PostgresStore {
            FROM conversation_key_envelopes
            WHERE user_id = $1
            ORDER BY key_version ASC`,
+          [currentUser.id]
+        ),
+        this.q(
+          `SELECT id, conversation_id, sender_id, body, shared_artwork_id,
+                  COALESCE(is_encrypted, FALSE) AS is_encrypted,
+                  COALESCE(key_version, 0) AS key_version,
+                  read_at, created_at
+           FROM messages
+           WHERE conversation_id IN (
+             SELECT conversation_id FROM conversation_participants
+             WHERE user_id = $1 AND deleted_at IS NULL
+           )
+           ORDER BY created_at DESC
+           LIMIT 500`,
           [currentUser.id]
         ),
         this.q(
@@ -525,32 +722,17 @@ export class PostgresStore {
       }
       conversations = Array.from(convMap.values());
 
-      if (conversations.length > 0) {
-        const msgRows = await this.q(
-          `SELECT id, conversation_id, sender_id, body, shared_artwork_id,
-                  COALESCE(is_encrypted, FALSE) AS is_encrypted,
-                  COALESCE(key_version, 0) AS key_version,
-                  read_at, created_at
-           FROM messages
-           WHERE conversation_id IN (
-             SELECT conversation_id FROM conversation_participants
-             WHERE user_id = $1 AND deleted_at IS NULL
-           )
-           ORDER BY created_at ASC`,
-          [currentUser.id]
-        );
-        messages = msgRows.map((m) => ({
-          id: m.id,
-          conversation_id: m.conversation_id,
-          sender_id: m.sender_id,
-          body: m.body,
-          shared_artwork_id: m.shared_artwork_id || null,
-          is_encrypted: Boolean(m.is_encrypted),
-          key_version: Number(m.key_version || 0),
-          read_at: toIsoTs(m.read_at),
-          created_at: toIsoTs(m.created_at)
-        }));
-      }
+      messages = msgRows.reverse().map((m) => ({
+        id: m.id,
+        conversation_id: m.conversation_id,
+        sender_id: m.sender_id,
+        body: m.body,
+        shared_artwork_id: m.shared_artwork_id || null,
+        is_encrypted: Boolean(m.is_encrypted),
+        key_version: Number(m.key_version || 0),
+        read_at: toIsoTs(m.read_at),
+        created_at: toIsoTs(m.created_at)
+      }));
 
       statusRequests = statusReqRows.map((sr) => ({
         id: sr.id,
@@ -583,8 +765,9 @@ export class PostgresStore {
     }
 
     const blockedSet = new Set([...safety.blocked_ids, ...safety.blocked_by_ids]);
+    // Anonyme Uploads NICHT nach blockedSet filtern (schließt De-Anonymisierungs-Oracle!)
     const artworks = artworksRows
-      .filter((a) => !a.uploader_id || a.uploader_id === viewerId || !blockedSet.has(a.uploader_id))
+      .filter((a) => !a.uploader_id || a.anonymous_upload || a.uploader_id === viewerId || !blockedSet.has(a.uploader_id))
       .map((a) => formatArtworkRow(a, viewerId));
 
     const defaultStyles = ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'];
@@ -605,13 +788,29 @@ export class PostgresStore {
       if (c.user_id) commentsByUser.set(c.user_id, (commentsByUser.get(c.user_id) || 0) + 1);
     }
     const ratingsByUser = new Map();
-    for (const r of ratingsRows) {
-      if (r.user_id) ratingsByUser.set(r.user_id, (ratingsByUser.get(r.user_id) || 0) + 1);
+    for (const r of ratingCountsRows) {
+      if (r.user_id) ratingsByUser.set(r.user_id, Number(r.cnt || 0));
     }
     const followersByUser = new Map();
     for (const f of followsRows) {
       if (f.following_id) followersByUser.set(f.following_id, (followersByUser.get(f.following_id) || 0) + 1);
     }
+
+    const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
+    const extraHalls = dbHallsRows
+      .filter((h) => h && h.id && !baseHallIds.has(h.id))
+      .map((h) => ({
+        id: h.id,
+        name: h.name,
+        city: h.city,
+        address: h.address,
+        lat: Number(h.lat),
+        lng: Number(h.lng),
+        surface: h.surface || '',
+        rules: h.rules || '',
+        description: h.description || ''
+      }));
+    const halls = [...structuredClone(VERIFIED_HALLS), ...extraHalls];
 
     return {
       currentUser,
@@ -657,28 +856,9 @@ export class PostgresStore {
         brands: Array.isArray(st.brands) ? st.brands : [],
         description: st.description || ''
       })),
-      halls: await (async () => {
-        const dbHalls = await this.q(
-          `SELECT id, name, city, address, lat, lng, surface, rules, description FROM halls ORDER BY created_at ASC`
-        ).catch(() => []);
-        const baseIds = new Set(VERIFIED_HALLS.map((h) => h.id));
-        const extra = dbHalls
-          .filter((h) => h && h.id && !baseIds.has(h.id))
-          .map((h) => ({
-            id: h.id,
-            name: h.name,
-            city: h.city,
-            address: h.address,
-            lat: Number(h.lat),
-            lng: Number(h.lng),
-            surface: h.surface || '',
-            rules: h.rules || '',
-            description: h.description || ''
-          }));
-        return [...structuredClone(VERIFIED_HALLS), ...extra];
-      })(),
+      halls,
       artworks,
-      ratings: ratingsRows.map((r) => ({
+      ratings: myRatingsRows.map((r) => ({
         user_id: r.user_id,
         artwork_id: r.artwork_id,
         score: Number(r.score),
@@ -725,134 +905,236 @@ export class PostgresStore {
       [lat - deltaLat, lat + deltaLat, lng - deltaLng, lng + deltaLng]
     );
 
-    const matches = [];
+    const candidates = [];
     for (const s of spotRows) {
       const dist = distanceMeters(lat, lng, Number(s.lat), Number(s.lng));
-      if (dist > radiusM) continue;
-      const awRows = await this.q(
-        `SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE spot_id = $1 ORDER BY captured_at DESC, created_at DESC`,
-        [s.id]
-      );
-      const latest = awRows.find((a) => a.status === 'ACTIVE') || awRows[0] || null;
-      matches.push({
-        spot: {
-          id: s.id,
-          lat: Number(s.lat),
-          lng: Number(s.lng),
-          address_label: s.address_label,
-          district: s.district || '',
-          description: s.description || '',
-          created_at: toIsoDate(s.created_at)
-        },
-        distance_m: Math.round(dist * 10) / 10,
-        artwork_count: awRows.length,
-        latest_artwork: latest ? formatArtworkRow(latest, null) : null
-      });
+      if (dist <= radiusM) candidates.push({ s, dist });
     }
-    return matches.sort((a, b) => a.distance_m - b.distance_m);
+    if (candidates.length === 0) return [];
+
+    // N+1 vermeiden: alle Werke der Kandidaten-Spots in einem einzigen Query laden
+    const spotIds = candidates.map((c) => c.s.id);
+    const awRows = await this.q(
+      `SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE spot_id = ANY($1::text[]) ORDER BY captured_at DESC, created_at DESC`,
+      [spotIds]
+    );
+    const awBySpot = new Map();
+    for (const aw of awRows) {
+      if (!awBySpot.has(aw.spot_id)) awBySpot.set(aw.spot_id, []);
+      awBySpot.get(aw.spot_id).push(aw);
+    }
+
+    return candidates
+      .map(({ s, dist }) => {
+        const list = awBySpot.get(s.id) || [];
+        const latest = list.find((a) => a.status === 'ACTIVE') || list[0] || null;
+        return {
+          spot: {
+            id: s.id,
+            lat: Number(s.lat),
+            lng: Number(s.lng),
+            address_label: s.address_label,
+            district: s.district || '',
+            description: s.description || '',
+            created_at: toIsoDate(s.created_at)
+          },
+          distance_m: Math.round(dist * 10) / 10,
+          artwork_count: list.length,
+          latest_artwork: latest ? formatArtworkRow(latest, null) : null
+        };
+      })
+      .sort((a, b) => a.distance_m - b.distance_m);
   }
 
   async searchAll(q, viewerId = null) {
-    const state = await this.getBootstrapState(viewerId);
-    const term = q.toLowerCase();
-    const blockedSet = new Set([...state.safety.blocked_ids, ...state.safety.blocked_by_ids]);
+    const term = String(q || '').trim().toLowerCase();
+    if (!term) return { query: '', users: [], lines: [], stores: [], halls: [], categories: [], artworks: [] };
+    const escaped = term.replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
+    const isStoreKeyword = 'shop'.includes(term) || 'store'.includes(term) || 'dosen'.includes(term);
+    const isHallKeyword = 'hall'.includes(term) || 'hof'.includes(term) || 'legal'.includes(term);
 
-    const users = state.users
+    const [
+      blockRows,
+      usersRows,
+      linesRows,
+      storesRows,
+      dbHallsRows,
+      artistsRows,
+      styleCountsRows,
+      tagRows,
+      artworksRows
+    ] = await Promise.all([
+      viewerId
+        ? this.q(
+            `SELECT blocked_id AS uid FROM user_blocks WHERE blocker_id = $1
+             UNION
+             SELECT blocker_id AS uid FROM user_blocks WHERE blocked_id = $1`,
+            [viewerId]
+          )
+        : Promise.resolve([]),
+      this.q(
+        `SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, allow_dms, created_at
+         FROM users
+         WHERE COALESCE(is_suspended, FALSE) = FALSE
+           AND (username ILIKE $1 ESCAPE '\\' OR COALESCE(bio, '') ILIKE $1 ESCAPE '\\')
+         ORDER BY created_at DESC
+         LIMIT 20`,
+        [like]
+      ),
+      this.q(
+        `SELECT t.id, t.city, t.code, t.name, t.operator, t.color, t.description,
+                (SELECT COUNT(*)::int FROM artworks a WHERE a.transit_line_id = t.id) AS artwork_count
+         FROM transit_lines t
+         WHERE t.code ILIKE $1 ESCAPE '\\'
+            OR t.name ILIKE $1 ESCAPE '\\'
+            OR COALESCE(t.city, '') ILIKE $1 ESCAPE '\\'
+            OR COALESCE(t.operator, '') ILIKE $1 ESCAPE '\\'
+            OR t.stations::text ILIKE $1 ESCAPE '\\'
+         LIMIT 6`,
+        [like]
+      ),
+      isStoreKeyword
+        ? this.q(`SELECT id, name, city, address, lat, lng, hours, brands, description FROM stores ORDER BY city ASC, name ASC LIMIT 5`)
+        : this.q(
+            `SELECT id, name, city, address, lat, lng, hours, brands, description
+             FROM stores
+             WHERE name ILIKE $1 ESCAPE '\\'
+                OR city ILIKE $1 ESCAPE '\\'
+                OR address ILIKE $1 ESCAPE '\\'
+                OR brands::text ILIKE $1 ESCAPE '\\'
+             ORDER BY city ASC, name ASC
+             LIMIT 5`,
+            [like]
+          ),
+      this.q(`SELECT id, name, city, address, lat, lng, surface, rules, description FROM halls ORDER BY created_at ASC`).catch(() => []),
+      this.q(
+        `SELECT ar.id, ar.name, ar.crew,
+                (SELECT COUNT(*)::int FROM artworks a WHERE a.artist_id = ar.id) AS cnt
+         FROM artists ar
+         WHERE ar.name ILIKE $1 ESCAPE '\\' OR COALESCE(ar.crew, '') ILIKE $1 ESCAPE '\\'
+         ORDER BY ar.name ASC
+         LIMIT 6`,
+        [like]
+      ),
+      this.q(`SELECT style, COUNT(*)::int AS cnt FROM artworks WHERE style ILIKE $1 ESCAPE '\\' GROUP BY style LIMIT 6`, [like]),
+      this.q(
+        `SELECT tag, COUNT(*)::int AS cnt
+         FROM (SELECT jsonb_array_elements_text(tags) AS tag FROM artworks WHERE tags::text ILIKE $1 ESCAPE '\\') sub
+         WHERE tag ILIKE $1 ESCAPE '\\'
+         GROUP BY tag
+         ORDER BY cnt DESC
+         LIMIT 6`,
+        [like]
+      ).catch(() => []),
+      this.q(
+        `SELECT ${ARTWORK_COLUMNS.replace(/\b([a-z_]+)\b/g, (m) => (m === 'AS' ? m : `a.${m}`))}
+         FROM artworks a
+         LEFT JOIN spots s ON s.id = a.spot_id
+         LEFT JOIN transit_lines t ON t.id = a.transit_line_id
+         LEFT JOIN artists ar ON ar.id = a.artist_id
+         WHERE a.title ILIKE $1 ESCAPE '\\'
+            OR COALESCE(a.description, '') ILIKE $1 ESCAPE '\\'
+            OR a.style ILIKE $1 ESCAPE '\\'
+            OR a.surface ILIKE $1 ESCAPE '\\'
+            OR a.tags::text ILIKE $1 ESCAPE '\\'
+            OR COALESCE(s.address_label, '') ILIKE $1 ESCAPE '\\'
+            OR COALESCE(s.district, '') ILIKE $1 ESCAPE '\\'
+            OR COALESCE(t.code, '') ILIKE $1 ESCAPE '\\'
+            OR COALESCE(t.name, '') ILIKE $1 ESCAPE '\\'
+            OR COALESCE(ar.name, '') ILIKE $1 ESCAPE '\\'
+         ORDER BY a.created_at DESC
+         LIMIT 20`,
+        [like]
+      )
+    ]);
+
+    const blockedSet = new Set(blockRows.map((r) => r.uid));
+    const users = usersRows
       .filter((u) => !blockedSet.has(u.id))
-      .filter((u) => u.username.toLowerCase().includes(term) || u.bio.toLowerCase().includes(term))
-      .slice(0, 6);
+      .slice(0, 6)
+      .map((u) => sanitizePublicUser(u));
 
-    const lines = state.transit_lines
-      .filter(
-        (l) =>
-          l.code.toLowerCase().includes(term) ||
-          l.name.toLowerCase().includes(term) ||
-          l.city.toLowerCase().includes(term) ||
-          l.operator.toLowerCase().includes(term) ||
-          l.stations.some((st) => st.toLowerCase().includes(term))
-      )
-      .map((l) => ({
-        ...l,
-        artwork_count: state.artworks.filter((a) => a.transit_line_id === l.id).length
-      }))
-      .slice(0, 6);
+    const lines = linesRows.map((l) => ({
+      id: l.id,
+      city: l.city || '',
+      code: l.code,
+      name: l.name,
+      operator: l.operator || '',
+      color: l.color || '#0091ff',
+      description: l.description || '',
+      artwork_count: Number(l.artwork_count || 0)
+    }));
 
-    const stores = state.stores
-      .filter(
-        (st) =>
-          st.name.toLowerCase().includes(term) ||
-          st.city.toLowerCase().includes(term) ||
-          st.address.toLowerCase().includes(term) ||
-          st.brands.some((b) => b.toLowerCase().includes(term)) ||
-          'shop'.includes(term) ||
-          'store'.includes(term) ||
-          'dosen'.includes(term)
-      )
-      .slice(0, 5);
+    const stores = storesRows.map((st) => ({
+      id: st.id,
+      name: st.name,
+      city: st.city,
+      address: st.address,
+      lat: Number(st.lat),
+      lng: Number(st.lng),
+      hours: st.hours || '',
+      brands: Array.isArray(st.brands) ? st.brands : [],
+      description: st.description || ''
+    }));
 
-    const halls = (state.halls || [])
+    const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
+    const allHalls = [
+      ...VERIFIED_HALLS,
+      ...dbHallsRows
+        .filter((h) => h && h.id && !baseHallIds.has(h.id))
+        .map((h) => ({
+          id: h.id,
+          name: h.name,
+          city: h.city,
+          address: h.address,
+          lat: Number(h.lat),
+          lng: Number(h.lng),
+          surface: h.surface || '',
+          rules: h.rules || '',
+          description: h.description || ''
+        }))
+    ];
+    const halls = allHalls
       .filter(
         (h) =>
+          isHallKeyword ||
           h.name.toLowerCase().includes(term) ||
           h.city.toLowerCase().includes(term) ||
           h.address.toLowerCase().includes(term) ||
           (h.surface || '').toLowerCase().includes(term) ||
-          'hall'.includes(term) ||
-          'hof'.includes(term) ||
-          'legal'.includes(term)
+          (h.description || '').toLowerCase().includes(term)
       )
       .slice(0, 5);
 
     const categories = [];
-    for (const artist of state.artists) {
-      if (artist.name.toLowerCase().includes(term) || (artist.crew && artist.crew.toLowerCase().includes(term))) {
-        categories.push({
-          type: 'ARTIST',
-          id: artist.id,
-          label: artist.name,
-          sublabel: artist.crew ? `Crew: ${artist.crew}` : 'Writer',
-          count: state.artworks.filter((a) => a.artist_id === artist.id).length
-        });
-      }
+    for (const ar of artistsRows) {
+      categories.push({
+        type: 'ARTIST',
+        id: ar.id,
+        label: ar.name,
+        sublabel: ar.crew ? `Crew: ${ar.crew}` : 'Writer',
+        count: Number(ar.cnt || 0)
+      });
     }
-    for (const st of state.facets.styles) {
+    const defaultStyles = ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'];
+    const styleCountMap = new Map(styleCountsRows.map((r) => [r.style, Number(r.cnt || 0)]));
+    const seenStyles = new Set();
+    for (const st of [...defaultStyles, ...styleCountMap.keys()]) {
+      if (seenStyles.has(st)) continue;
       if (st.toLowerCase().includes(term)) {
-        categories.push({
-          type: 'STYLE',
-          id: st,
-          label: st,
-          sublabel: 'Style',
-          count: state.artworks.filter((a) => a.style === st).length
-        });
+        seenStyles.add(st);
+        categories.push({ type: 'STYLE', id: st, label: st, sublabel: 'Style', count: styleCountMap.get(st) || 0 });
       }
     }
-    const tagCounts = new Map();
-    for (const aw of state.artworks) {
-      for (const t of aw.tags || []) {
-        if (t.toLowerCase().includes(term)) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-      }
-    }
-    for (const [tag, count] of tagCounts.entries()) {
-      categories.push({ type: 'TAG', id: tag, label: `#${tag}`, sublabel: 'Tag', count });
+    for (const t of tagRows) {
+      categories.push({ type: 'TAG', id: t.tag, label: `#${t.tag}`, sublabel: 'Tag', count: Number(t.cnt || 0) });
     }
 
-    const artworks = state.artworks
-      .filter((aw) => {
-        const spot = state.spots.find((s) => s.id === aw.spot_id);
-        const line = state.transit_lines.find((l) => l.id === aw.transit_line_id);
-        const artist = state.artists.find((ar) => ar.id === aw.artist_id);
-        return (
-          aw.title.toLowerCase().includes(term) ||
-          aw.description.toLowerCase().includes(term) ||
-          aw.style.toLowerCase().includes(term) ||
-          aw.surface.toLowerCase().includes(term) ||
-          (aw.tags || []).some((t) => t.toLowerCase().includes(term)) ||
-          (spot && (spot.address_label.toLowerCase().includes(term) || spot.district.toLowerCase().includes(term))) ||
-          (line && (line.code.toLowerCase().includes(term) || line.name.toLowerCase().includes(term))) ||
-          (artist && artist.name.toLowerCase().includes(term))
-        );
-      })
-      .slice(0, 8);
+    const artworks = artworksRows
+      .filter((a) => !a.uploader_id || a.anonymous_upload || a.uploader_id === viewerId || !blockedSet.has(a.uploader_id))
+      .slice(0, 8)
+      .map((a) => formatArtworkRow(a, viewerId));
 
     return { query: term, users, lines, stores, halls, categories: categories.slice(0, 8), artworks };
   }
@@ -906,6 +1188,9 @@ export class PostgresStore {
           if (spotCheck.length > 0) spotId = input.spotId;
         }
         if (!spotId) {
+          if (!Number.isFinite(input.lat) || !Number.isFinite(input.lng) || input.lat < -90 || input.lat > 90 || input.lng < -180 || input.lng > 180) {
+            throw Object.assign(new Error('Bitte einen gültigen Standort auf der Karte auswählen.'), { statusCode: 400 });
+          }
           spotId = randomId('spot');
           await client.query(
             `INSERT INTO spots (id, lat, lng, address_label, district, description, created_by)
@@ -954,18 +1239,22 @@ export class PostgresStore {
           artistId = linked[0].id;
         } else {
           const { rows: uRows } = await client.query('SELECT username FROM users WHERE id = $1', [userId]);
-          const fallbackName = input.artistName || (uRows[0] ? uRows[0].username : 'WRITER');
+          const ownUsername = uRows[0] ? uRows[0].username : 'WRITER';
+          const fallbackName = input.artistName || ownUsername;
+          const fallbackLower = fallbackName.toLowerCase();
           const { rows: byName } = await client.query('SELECT id, linked_user_id FROM artists WHERE name_lower = $1 LIMIT 1', [
-            fallbackName.toLowerCase()
+            fallbackLower
           ]);
-          if (byName.length > 0 && !byName[0].linked_user_id) {
+          // Nur automatisch verknüpfen, wenn der Künstlername exakt dem eigenen Benutzernamen entspricht (kein Hijacking fremder Writer!)
+          if (byName.length > 0 && !byName[0].linked_user_id && fallbackLower === ownUsername.toLowerCase()) {
             await client.query('UPDATE artists SET linked_user_id = $1 WHERE id = $2', [userId, byName[0].id]);
             artistId = byName[0].id;
           } else {
             artistId = randomId('art');
             const uniqueName = byName.length > 0 ? `${fallbackName}_${artistId.slice(-4)}` : fallbackName;
             await client.query(
-              `INSERT INTO artists (id, name, name_lower, crew, linked_user_id, bio) VALUES ($1, $2, $3, $4, $5, $6)`,
+              `INSERT INTO artists (id, name, name_lower, crew, linked_user_id, bio) VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (name_lower) DO NOTHING`,
               [artistId, uniqueName, uniqueName.toLowerCase(), input.crew || null, userId, '']
             );
           }
@@ -978,9 +1267,12 @@ export class PostgresStore {
         } else {
           artistId = randomId('art');
           await client.query(
-            `INSERT INTO artists (id, name, name_lower, crew, linked_user_id, bio) VALUES ($1, $2, $3, $4, NULL, '')`,
+            `INSERT INTO artists (id, name, name_lower, crew, linked_user_id, bio) VALUES ($1, $2, $3, $4, NULL, '')
+             ON CONFLICT (name_lower) DO NOTHING`,
             [artistId, input.artistName, lower, input.crew || null]
           );
+          const { rows: resolved } = await client.query('SELECT id FROM artists WHERE name_lower = $1 LIMIT 1', [lower]);
+          if (resolved.length > 0) artistId = resolved[0].id;
         }
       }
 
@@ -1023,7 +1315,7 @@ export class PostgresStore {
       await client.query('COMMIT');
       return formatArtworkRow(inserted[0], userId);
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -1046,10 +1338,10 @@ export class PostgresStore {
     }
     await this.q(`DELETE FROM artworks WHERE id = $1`, [artworkId]);
     if (rows[0].spot_id) {
-      const remaining = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [rows[0].spot_id]);
-      if (remaining.length === 0) {
-        await this.q(`DELETE FROM spots WHERE id = $1`, [rows[0].spot_id]);
-      }
+      await this.q(
+        `DELETE FROM spots WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM artworks WHERE spot_id = spots.id)`,
+        [rows[0].spot_id]
+      );
     }
     return { ok: true, deletedMediaUrls };
   }
@@ -1101,6 +1393,9 @@ export class PostgresStore {
     );
     if (reqRows.length === 0) throw Object.assign(new Error('Änderungsvorschlag nicht gefunden.'), { statusCode: 404 });
     const sr = reqRows[0];
+    if (sr.state !== 'PENDING') {
+      throw Object.assign(new Error('Dieser Änderungsvorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+    }
 
     const awRows = await this.q(`SELECT ${ARTWORK_COLUMNS} FROM artworks WHERE id = $1 LIMIT 1`, [sr.artwork_id]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
@@ -1109,10 +1404,14 @@ export class PostgresStore {
     }
 
     const nextState = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
-    const [updatedSr] = await this.q(
-      `UPDATE status_requests SET state = $2 WHERE id = $1 RETURNING id, artwork_id, requester_id, proposed_status, reason, state, created_at`,
+    const updatedSrRows = await this.q(
+      `UPDATE status_requests SET state = $2 WHERE id = $1 AND state = 'PENDING' RETURNING id, artwork_id, requester_id, proposed_status, reason, state, created_at`,
       [requestId, nextState]
     );
+    if (updatedSrRows.length === 0) {
+      throw Object.assign(new Error('Dieser Änderungsvorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+    }
+    const updatedSr = updatedSrRows[0];
     let updatedAw = awRows[0];
     if (action === 'APPROVE') {
       const [aw] = await this.q(`UPDATE artworks SET status = $2 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`, [sr.artwork_id, sr.proposed_status]);
@@ -1133,25 +1432,38 @@ export class PostgresStore {
       [userId, artworkId, score]
     );
 
-    const [agg] = await this.q(
-      `SELECT COUNT(*)::int AS cnt, ROUND(AVG(score)::numeric, 1)::float AS avg FROM ratings WHERE artwork_id = $1`,
-      [artworkId]
-    );
     const [updated] = await this.q(
-      `UPDATE artworks SET rating_count = $2, rating_avg = $3 WHERE id = $1 RETURNING ${ARTWORK_COLUMNS}`,
-      [artworkId, agg.cnt || 0, agg.avg || 0]
+      `UPDATE artworks
+       SET rating_count = agg.cnt,
+           rating_avg = agg.avg
+       FROM (
+         SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(AVG(score)::numeric, 1)::float, 0) AS avg
+         FROM ratings WHERE artwork_id = $1
+       ) agg
+       WHERE artworks.id = $1
+       RETURNING ${ARTWORK_COLUMNS}`,
+      [artworkId]
     );
     return formatArtworkRow(updated, userId);
   }
 
   async addComment(userId, artworkId, { parentCommentId, content }) {
-    const awRows = await this.q(`SELECT id, uploader_id, comments_disabled FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+    const awRows = await this.q(`SELECT id, uploader_id, anonymous_upload, comments_disabled FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
     if (awRows.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (awRows[0].comments_disabled) {
       throw Object.assign(new Error('Kommentare sind für dieses Werk deaktiviert.'), { statusCode: 403 });
     }
-    if (awRows[0].uploader_id && (await this.isBlockedBetween(userId, awRows[0].uploader_id))) {
+    // Bei anonymen Uploads KEINE Block-Prüfung gegen uploader_id (schließt De-Anonymisierungs-Oracle!)
+    if (!awRows[0].anonymous_upload && awRows[0].uploader_id && (await this.isBlockedBetween(userId, awRows[0].uploader_id))) {
       throw Object.assign(new Error('Interaktion durch Blockierung gesperrt.'), { statusCode: 403 });
+    }
+    let validParentId = null;
+    if (parentCommentId) {
+      const parentRows = await this.q(`SELECT id, artwork_id FROM comments WHERE id = $1 LIMIT 1`, [parentCommentId]);
+      if (parentRows.length === 0 || parentRows[0].artwork_id !== artworkId) {
+        throw Object.assign(new Error('Eltern-Kommentar nicht gefunden oder gehört nicht zu diesem Werk.'), { statusCode: 400 });
+      }
+      validParentId = parentRows[0].id;
     }
 
     const id = randomId('cmt');
@@ -1159,7 +1471,7 @@ export class PostgresStore {
       `INSERT INTO comments (id, artwork_id, user_id, parent_comment_id, content)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, artwork_id, user_id, parent_comment_id, content, created_at`,
-      [id, artworkId, userId, parentCommentId || null, content]
+      [id, artworkId, userId, validParentId, content]
     );
     return row;
   }
@@ -1175,6 +1487,9 @@ export class PostgresStore {
     }
     if (remove) return { saved: false, list_name: listName };
 
+    const awCheck = await this.q(`SELECT id FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+    if (awCheck.length === 0) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
+
     await this.q(
       `INSERT INTO saved_artworks (user_id, artwork_id, list_name)
        VALUES ($1, $2, $3)
@@ -1186,7 +1501,7 @@ export class PostgresStore {
   }
 
   async upsertKeyEnvelopes(conversationId, keyVersion, keyEnvelopes, allowedUserIds = null) {
-    if (!keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return;
+    if (!keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return 0;
     const allowedSet = allowedUserIds ? new Set(allowedUserIds) : null;
     let storedCount = 0;
     for (const [uid, wrapped] of Object.entries(keyEnvelopes)) {
@@ -1207,6 +1522,7 @@ export class PostgresStore {
         [conversationId, keyVersion]
       );
     }
+    return storedCount;
   }
 
   async ensureDirectConversation(senderId, targetUserId, { keyEnvelopes = null } = {}) {
@@ -1294,12 +1610,15 @@ export class PostgresStore {
         throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
       }
     }
-    await this.upsertKeyEnvelopes(
+    const storedCount = await this.upsertKeyEnvelopes(
       conversationId,
       ver,
       keyEnvelopes,
       parts.map((p) => p.user_id)
     );
+    if (storedCount === 0) {
+      throw Object.assign(new Error('Mindestens ein gültiges Schlüssel-Paket für aktive Teilnehmer erforderlich.'), { statusCode: 400 });
+    }
     return { conversation_id: conversationId, current_key_version: ver };
   }
 
@@ -1307,13 +1626,25 @@ export class PostgresStore {
     let targetUserId = recipientId || null;
     let convId = conversationId || null;
     let isGroup = false;
+    let convKeyVer = 0;
+
+    if (sharedArtworkId) {
+      const awCheck = await this.q(`SELECT id FROM artworks WHERE id = $1 LIMIT 1`, [sharedArtworkId]);
+      if (awCheck.length === 0) {
+        throw Object.assign(new Error('Geteiltes Werk nicht gefunden.'), { statusCode: 404 });
+      }
+    }
 
     if (convId) {
-      const convRows = await this.q(`SELECT id, is_group FROM conversations WHERE id = $1 LIMIT 1`, [convId]);
+      const convRows = await this.q(
+        `SELECT id, is_group, COALESCE(current_key_version, 0) AS current_key_version FROM conversations WHERE id = $1 LIMIT 1`,
+        [convId]
+      );
       if (convRows.length === 0) {
         throw Object.assign(new Error('Chat nicht gefunden oder bereits gelöscht.'), { statusCode: 404 });
       }
       isGroup = Boolean(convRows[0].is_group);
+      convKeyVer = Number(convRows[0].current_key_version || 0);
       const parts = await this.q(`SELECT user_id FROM conversation_participants WHERE conversation_id = $1`, [convId]);
       if (!parts.some((p) => p.user_id === senderId)) {
         throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
@@ -1340,7 +1671,7 @@ export class PostgresStore {
 
       if (!convId) {
         const existing = await this.q(
-          `SELECT cp1.conversation_id
+          `SELECT cp1.conversation_id, COALESCE(c.current_key_version, 0) AS current_key_version
            FROM conversation_participants cp1
            JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
            JOIN conversations c ON c.id = cp1.conversation_id
@@ -1352,6 +1683,7 @@ export class PostgresStore {
         );
         if (existing.length > 0) {
           convId = existing[0].conversation_id;
+          convKeyVer = Number(existing[0].current_key_version || 0);
           await this.q(`UPDATE conversation_participants SET deleted_at = NULL WHERE conversation_id = $1`, [convId]);
         } else {
           convId = randomId('conv');
@@ -1363,6 +1695,17 @@ export class PostgresStore {
           );
         }
       }
+    }
+
+    // Serverseitige Verhinderung von E2EE-Klartext-Downgrades!
+    if (convKeyVer > 0 && !isEncrypted) {
+      throw Object.assign(
+        new Error('Dieser Chat ist Ende-zu-Ende-verschlüsselt. Bitte entsperre zuerst deinen E2EE-Tresor — unverschlüsselte Nachrichten werden nicht akzeptiert.'),
+        { statusCode: 400 }
+      );
+    }
+    if (isEncrypted && convKeyVer > 0 && (!Number.isInteger(keyVersion) || keyVersion < 1 || keyVersion > convKeyVer)) {
+      throw Object.assign(new Error('Ungültige E2EE-Schlüsselversion für diesen Chat.'), { statusCode: 400 });
     }
 
     const msgId = randomId('msg');
@@ -1504,7 +1847,12 @@ export class PostgresStore {
       added.push(uid);
     }
     if (keyEnvelopes && added.length > 0) {
-      const ver = Number(keyVersion || conv.current_key_version || 1);
+      const curVer = Number(conv.current_key_version || 0);
+      const ver = Number(keyVersion || (curVer || 1));
+      const allowedVer = curVer === 0 ? ver === 1 : ver === curVer || ver === curVer + 1;
+      if (!Number.isInteger(ver) || !allowedVer) {
+        throw Object.assign(new Error('Ungültige Schlüssel-Version beim Hinzufügen von Mitgliedern.'), { statusCode: 409 });
+      }
       await this.upsertKeyEnvelopes(conversationId, ver, keyEnvelopes, [...existingSet, ...added]);
     }
     return { added };
@@ -1552,10 +1900,13 @@ export class PostgresStore {
   }
 
   async markConversationRead(userId, conversationId) {
-    await this.q(
-      `UPDATE conversation_participants SET last_read_at = NOW() WHERE conversation_id = $1 AND user_id = $2`,
+    const updated = await this.q(
+      `UPDATE conversation_participants SET last_read_at = NOW() WHERE conversation_id = $1 AND user_id = $2 RETURNING conversation_id`,
       [conversationId, userId]
     );
+    if (updated.length === 0) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
     await this.q(
       `UPDATE messages SET read_at = NOW() WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL`,
       [conversationId, userId]
@@ -1563,10 +1914,13 @@ export class PostgresStore {
   }
 
   async setConversationMuted(userId, conversationId, muted) {
-    await this.q(
-      `UPDATE conversation_participants SET is_muted = $3 WHERE conversation_id = $1 AND user_id = $2`,
+    const updated = await this.q(
+      `UPDATE conversation_participants SET is_muted = $3 WHERE conversation_id = $1 AND user_id = $2 RETURNING conversation_id`,
       [conversationId, userId, Boolean(muted)]
     );
+    if (updated.length === 0) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
   }
 
   async deleteConversationForUser(userId, conversationId, { isSiteAdmin = false, mode = 'auto' } = {}) {
@@ -1622,6 +1976,8 @@ export class PostgresStore {
   }
 
   async blockUser(userId, targetId) {
+    const target = await this.getUserById(targetId);
+    if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
     await this.q(
       `INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2) ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
       [userId, targetId]
@@ -1682,6 +2038,8 @@ export class PostgresStore {
   }
 
   async muteUser(userId, targetId) {
+    const target = await this.getUserById(targetId);
+    if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
     await this.q(
       `INSERT INTO user_mutes (muter_id, muted_id) VALUES ($1, $2) ON CONFLICT (muter_id, muted_id) DO NOTHING`,
       [userId, targetId]
@@ -1696,6 +2054,18 @@ export class PostgresStore {
     reporterId,
     { targetType, artworkId, reportedUserId, commentId, targetUrl, reporterContact, goodFaithConfirmed = true, reason, details }
   ) {
+    if (artworkId) {
+      const aw = await this.q(`SELECT id FROM artworks WHERE id = $1 LIMIT 1`, [artworkId]);
+      if (aw.length === 0) throw Object.assign(new Error('Gemeldetes Werk nicht gefunden.'), { statusCode: 404 });
+    }
+    if (reportedUserId) {
+      const ru = await this.q(`SELECT id FROM users WHERE id = $1 LIMIT 1`, [reportedUserId]);
+      if (ru.length === 0) throw Object.assign(new Error('Gemeldeter Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
+    if (commentId) {
+      const cm = await this.q(`SELECT id FROM comments WHERE id = $1 LIMIT 1`, [commentId]);
+      if (cm.length === 0) throw Object.assign(new Error('Gemeldeter Kommentar nicht gefunden.'), { statusCode: 404 });
+    }
     const id = randomId('rep');
     const [row] = await this.q(
       `INSERT INTO reports (
@@ -1763,7 +2133,7 @@ export class PostgresStore {
     }));
   }
 
-  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '' }) {
+  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '', actorRole = 'MODERATOR' }) {
     const rows = await this.q(
       `SELECT id, target_type, artwork_id, comment_id, reported_user_id FROM reports WHERE id = $1 LIMIT 1`,
       [reportId]
@@ -1778,10 +2148,19 @@ export class PostgresStore {
     } else if (action === 'DELETE_COMMENT' && rep.comment_id) {
       await this.deleteComment(moderatorId, rep.comment_id, { forceModerator: true }).catch(() => null);
     } else if (action === 'SUSPEND_USER' && rep.reported_user_id && rep.reported_user_id !== moderatorId) {
-      await this.adminUpdateUser(rep.reported_user_id, {
-        isSuspended: true,
-        suspensionReason: resolutionNote || 'Verstoß gegen Community-Regeln / AGB'
-      });
+      if (actorRole !== 'ADMIN') {
+        throw Object.assign(new Error('Nur Administratoren dürfen Benutzerkonten sperren.'), { statusCode: 403 });
+      }
+      const targetUser = await this.getUserById(rep.reported_user_id);
+      if (targetUser && (targetUser.role === 'ADMIN' || targetUser.role === 'MODERATOR')) {
+        throw Object.assign(new Error('Admin- und Moderatorenkonten können nicht über eine Meldung gesperrt werden.'), { statusCode: 403 });
+      }
+      if (targetUser) {
+        await this.adminUpdateUser(rep.reported_user_id, {
+          isSuspended: true,
+          suspensionReason: resolutionNote || 'Verstoß gegen Community-Regeln / AGB'
+        });
+      }
     }
 
     const nextStatus = status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
@@ -2019,18 +2398,30 @@ export class PostgresStore {
     let createdHall = null;
     if (decision === 'APPROVE') {
       if (kind === 'FEATURE') {
-        await this.q(
-          `UPDATE store_submissions SET status = 'APPROVED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1`,
+        const claimed = await this.q(
+          `UPDATE store_submissions SET status = 'APPROVED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`,
           [submissionId, reviewNote || 'Als Feature-Idee übernommen / geplant', reviewerId]
         );
+        if (claimed.length === 0) {
+          throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+        }
       } else {
-        const finalLat = Number.isFinite(lat) ? lat : Number(sub.lat);
-        const finalLng = Number.isFinite(lng) ? lng : Number(sub.lng);
+        const subLat = sub.lat !== null && sub.lat !== undefined ? Number(sub.lat) : NaN;
+        const subLng = sub.lng !== null && sub.lng !== undefined ? Number(sub.lng) : NaN;
+        const finalLat = Number.isFinite(lat) ? lat : subLat;
+        const finalLng = Number.isFinite(lng) ? lng : subLng;
         if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
           throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten erforderlich.'), { statusCode: 400 });
         }
         if (kind === 'HOF') {
           const hallId = randomId('hof');
+          const claimed = await this.q(
+            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_hall_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`,
+            [submissionId, finalLat, finalLng, reviewNote || '', hallId, reviewerId]
+          );
+          if (claimed.length === 0) {
+            throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+          }
           const rulesText =
             (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
             'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.';
@@ -2051,16 +2442,19 @@ export class PostgresStore {
             ]
           );
           createdHall = hl;
-          await this.q(
-            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_hall_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
-            [submissionId, finalLat, finalLng, reviewNote || '', hallId, reviewerId]
-          );
         } else {
           const storeId = randomId('store');
+          const claimed = await this.q(
+            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_store_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`,
+            [submissionId, finalLat, finalLng, reviewNote || '', storeId, reviewerId]
+          );
+          if (claimed.length === 0) {
+            throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+          }
           const brands = Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'];
           const [st] = await this.q(
             `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
              RETURNING *`,
             [
               storeId,
@@ -2070,22 +2464,21 @@ export class PostgresStore {
               finalLat,
               finalLng,
               sub.hours || 'Öffnungszeiten vor Ort erfragen',
-              brands,
+              JSON.stringify(brands),
               sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
             ]
           );
           createdStore = st;
-          await this.q(
-            `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_store_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
-            [submissionId, finalLat, finalLng, reviewNote || '', storeId, reviewerId]
-          );
         }
       }
     } else {
-      await this.q(
-        `UPDATE store_submissions SET status = 'REJECTED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1`,
+      const claimed = await this.q(
+        `UPDATE store_submissions SET status = 'REJECTED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`,
         [submissionId, reviewNote || '', reviewerId]
       );
+      if (claimed.length === 0) {
+        throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+      }
     }
     const [updated] = await this.q(`SELECT * FROM store_submissions WHERE id = $1 LIMIT 1`, [submissionId]);
     return { submission: updated, store: createdStore, hall: createdHall };
@@ -2097,12 +2490,11 @@ export class PostgresStore {
 
     const nextRole = role && ['USER', 'MODERATOR', 'ADMIN'].includes(role) ? role : target.role;
     const nextSuspended = isSuspended !== undefined ? Boolean(isSuspended) : Boolean(target.is_suspended);
-    const nextReason =
-      isSuspended === false
-        ? ''
-        : suspensionReason !== undefined
-          ? String(suspensionReason)
-          : target.suspension_reason || '';
+    const nextReason = !nextSuspended
+      ? ''
+      : suspensionReason !== undefined
+        ? String(suspensionReason)
+        : target.suspension_reason || '';
 
     const [updated] = await this.q(
       `UPDATE users
@@ -2149,9 +2541,12 @@ export class PostgresStore {
     }
     if (ownArtworks.length > 0) {
       await this.q(`DELETE FROM artworks WHERE uploader_id = $1`, [targetUserId]);
-      for (const spotId of affectedSpotIds) {
-        const rem = await this.q(`SELECT 1 FROM artworks WHERE spot_id = $1 LIMIT 1`, [spotId]);
-        if (rem.length === 0) await this.q(`DELETE FROM spots WHERE id = $1`, [spotId]);
+      const spotList = Array.from(affectedSpotIds);
+      if (spotList.length > 0) {
+        await this.q(
+          `DELETE FROM spots WHERE id = ANY($1::text[]) AND NOT EXISTS (SELECT 1 FROM artworks a WHERE a.spot_id = spots.id)`,
+          [spotList]
+        );
       }
     }
     return { ok: true, deletedCount: ownArtworks.length, deletedMediaUrls };

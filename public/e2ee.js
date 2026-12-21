@@ -57,9 +57,11 @@
   }
 
   // ==================== INDEXEDDB KEY STORAGE ====================
+  let idbPromise = null;
   function openIdb() {
-    return new Promise((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') return resolve(null);
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve) => {
       try {
         const req = indexedDB.open(IDB_NAME, 1);
         req.onupgradeneeded = () => {
@@ -68,12 +70,25 @@
             db.createObjectStore(IDB_STORE, { keyPath: 'userId' });
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { idbPromise = null; };
+          db.onversionchange = () => {
+            try { db.close(); } catch (_) {}
+            idbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          idbPromise = null;
+          resolve(null);
+        };
       } catch (_) {
+        idbPromise = null;
         resolve(null);
       }
     });
+    return idbPromise;
   }
 
   async function storePrivateKey(userId, nonExtractableKey) {

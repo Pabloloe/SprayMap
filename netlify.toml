@@ -57,7 +57,7 @@
   [headers.values]
     Cache-Control = "public, max-age=604800"
 
-# Vorgefertigte lokale ÖPNV-Netze (46 Städte) aggressiv im Netlify Edge CDN cachen
+# Vorgefertigte lokale ÖPNV-Netze (48 Städte) aggressiv im Netlify Edge CDN cachen
 [[headers]]
   for = "/data/transit/*"
   [headers.values]

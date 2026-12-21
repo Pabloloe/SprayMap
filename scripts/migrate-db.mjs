@@ -30,10 +30,40 @@ function splitSqlStatements(rawSql) {
     .split(/\r?\n/)
     .filter((line) => !/^\s*--/.test(line))
     .join('\n');
-  return withoutLineComments
-    .split(/;\s*(?=\n|$)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const statements = [];
+  let cur = '';
+  let inSingle = false;
+  let inDollar = false;
+  for (let i = 0; i < withoutLineComments.length; i++) {
+    const ch = withoutLineComments[i];
+    const next = withoutLineComments[i + 1];
+    if (!inSingle && ch === '$' && next === '$') {
+      inDollar = !inDollar;
+      cur += '$$';
+      i++;
+      continue;
+    }
+    if (!inDollar && ch === "'") {
+      if (inSingle && next === "'") {
+        cur += "''";
+        i++;
+        continue;
+      }
+      inSingle = !inSingle;
+      cur += ch;
+      continue;
+    }
+    if (!inSingle && !inDollar && ch === ';') {
+      const trimmed = cur.trim();
+      if (trimmed) statements.push(trimmed);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail) statements.push(tail);
+  return statements;
 }
 
 loadEnvFile('.env.local');

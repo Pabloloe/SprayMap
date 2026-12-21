@@ -2,7 +2,7 @@
 /**
  * SPRAYMAP v2.0 — Lokaler Standalone-Server (`npm start`)
  * Nutzt exakt denselben API-Router (`src/server/router.mjs`) wie Netlify Functions,
- * plus statische Auslieferung von `public/` (inkl. aller 46 lokalen ÖPNV-Netze).
+ * plus statische Auslieferung von `public/` (inkl. aller 48 lokalen ÖPNV-Netze).
  */
 const http = require('node:http');
 const fs = require('node:fs');
@@ -34,10 +34,13 @@ const MIME_TYPES = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon'
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8'
 };
 
-function serveStatic(res, pathname) {
+function serveStatic(res, pathname, headOnly = false) {
   const safeRel = pathname === '/' ? '/index.html' : pathname;
   let fullPath = path.normalize(path.join(PUBLIC_DIR, safeRel));
   if (fullPath !== PUBLIC_DIR && !fullPath.startsWith(PUBLIC_DIR + path.sep)) {
@@ -71,24 +74,46 @@ function serveStatic(res, pathname) {
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin'
   });
-  fs.createReadStream(fullPath).pipe(res);
+  if (headOnly) {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(fullPath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
+  stream.pipe(res);
 }
 
 async function readNodeBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let total = 0;
+    let settled = false;
     const chunks = [];
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Payload too large'));
+        settled = true;
+        reject(Object.assign(new Error('Anfrage ist zu groß.'), { statusCode: 413 }));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
@@ -97,8 +122,9 @@ async function readNodeBody(req, maxBytes = 8 * 1024 * 1024) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      const host = req.headers.host || `localhost:${PORT}`;
-      const fullUrl = `http://${host}${req.url || '/'}`;
+      const rawHost = String(req.headers.host || '').trim();
+      const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : `localhost:${PORT}`;
+      const fullUrl = `http://${safeHost}${req.url || '/'}`;
       const parsed = new URL(fullUrl);
 
       if (parsed.pathname.startsWith('/api/')) {
@@ -131,17 +157,23 @@ async function readNodeBody(req, maxBytes = 8 * 1024 * 1024) {
         return;
       }
 
-      if ((req.method || 'GET').toUpperCase() === 'GET') {
-        serveStatic(res, parsed.pathname);
+      const upperMethod = (req.method || 'GET').toUpperCase();
+      if (upperMethod === 'GET' || upperMethod === 'HEAD') {
+        serveStatic(res, parsed.pathname, upperMethod === 'HEAD');
         return;
       }
 
       res.writeHead(405);
       res.end('Method Not Allowed');
     } catch (err) {
-      console.error('[Local Server Error]', err);
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Interner Serverfehler.' }));
+      const status = err && err.statusCode ? err.statusCode : 500;
+      if (status === 500) console.error('[Local Server Error]', err);
+      if (!res.headersSent) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: status === 413 ? 'Anfrage ist zu groß.' : 'Interner Serverfehler.' }));
+      } else {
+        res.end();
+      }
     }
   });
 

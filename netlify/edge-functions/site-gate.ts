@@ -79,10 +79,23 @@ async function computeHmacHex(secret: string, message: string): Promise<string> 
 
 function sanitizeNextPath(raw: string): string {
   const trimmed = String(raw || "/").trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/__gate")) {
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/\\") ||
+    trimmed.startsWith("/__gate") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
     return "/";
   }
-  return trimmed;
+  try {
+    const parsed = new URL(trimmed, "https://gate.local");
+    if (parsed.origin !== "https://gate.local") return "/";
+    return parsed.pathname + parsed.search;
+  } catch {
+    return "/";
+  }
 }
 
 function escapeHtml(str: string): string {

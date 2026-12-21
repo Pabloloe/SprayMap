@@ -3,6 +3,7 @@
  * Läuft identisch auf Netlify Functions (`netlify/functions/api.mts`) und lokal (`server.js`).
  */
 import { getStoreAdapter } from './db/index.mjs';
+import { isNetlifyRuntime } from './env.mjs';
 import {
   AVATAR_PALETTE,
   SESSION_COOKIE_NAME,
@@ -14,7 +15,9 @@ import {
   getClientIp,
   getContrastingTextColor,
   hashPassword,
+  hashRateLimitIp,
   hashSessionToken,
+  isValidIsoDate,
   jsonResponse,
   makeInitials,
   parseCookies,
@@ -33,6 +36,7 @@ import {
 } from './security.mjs';
 import {
   deleteMediaObject,
+  extractMediaKey,
   readCachedTransitCell,
   readMediaObject,
   saveUploadedImage,
@@ -50,7 +54,17 @@ const ALLOWED_STATUSES = new Set(['ACTIVE', 'OVERPAINTED', 'REMOVED', 'FADED', '
 
 async function purgeMediaUrls(urls) {
   if (!Array.isArray(urls) || urls.length === 0) return;
-  await Promise.all(urls.filter(Boolean).map((u) => deleteMediaObject(u).catch(() => false)));
+  const cleanUrls = urls.filter(Boolean);
+  await Promise.all(cleanUrls.map((u) => deleteMediaObject(u).catch(() => false)));
+  if (isNetlifyRuntime()) {
+    const tags = cleanUrls.map((u) => extractMediaKey(u)).filter(Boolean).map((k) => `media-${k}`);
+    if (tags.length > 0) {
+      try {
+        const { purgeCache } = await import('@netlify/functions');
+        await purgeCache({ tags });
+      } catch (_) {}
+    }
+  }
 }
 
 function requireModerator(user) {
@@ -82,7 +96,7 @@ async function requireChatTrust(store, user) {
   }
   throw Object.assign(
     new Error(
-      `Der E2EE-Chat ist zum Schutz vor Missbrauch für neue Konten gesperrt. Freischaltung ab ${trust?.min_age_days || 14} Tagen Mitgliedschaft + ${trust?.min_points || 5} Community-Punkten (akt. ${trust?.account_age_days || 0} Tage, ${trust?.interaction_points || 0} Punkte) oder direkt per Einladung.`
+      `Der E2EE-Chat ist zum Schutz vor Missbrauch für neue Konten gesperrt. Freischaltung ab ${trust?.min_age_days || 14} Tagen Mitgliedschaft + ${trust?.min_points || 5} Community-Punkten (akt. ${trust?.account_age_days || 0} Tage, ${trust?.interaction_points || 0} Punkte) oder per Admin-Einmal-Code.`
     ),
     { statusCode: 403 }
   );
@@ -94,11 +108,34 @@ async function readJson(req, maxBytes = 64 * 1024) {
     throw Object.assign(new Error('Anfrage ist zu groß.'), { statusCode: 413 });
   }
   try {
-    const raw = await req.text();
-    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
-      throw Object.assign(new Error('Anfrage ist zu groß.'), { statusCode: 413 });
+    let raw = '';
+    if (req.body && typeof req.body.getReader === 'function') {
+      const reader = req.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw Object.assign(new Error('Anfrage ist zu groß.'), { statusCode: 413 });
+        }
+        chunks.push(Buffer.from(value));
+      }
+      raw = Buffer.concat(chunks).toString('utf8');
+    } else {
+      raw = await req.text();
+      if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        throw Object.assign(new Error('Anfrage ist zu groß.'), { statusCode: 413 });
+      }
     }
-    return raw ? JSON.parse(raw) : {};
+    if (!raw || !raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw Object.assign(new Error('JSON-Objekt erwartet.'), { statusCode: 400 });
+    }
+    return parsed;
   } catch (err) {
     if (err && err.statusCode) throw err;
     throw Object.assign(new Error('Ungültiger JSON-Request.'), { statusCode: 400 });
@@ -137,6 +174,7 @@ export async function handleApiRequest(req, context = null) {
   const pathname = url.pathname;
   const method = req.method.toUpperCase();
   const ip = getClientIp(req, context);
+  const ipKey = hashRateLimitIp(ip);
   const store = getStoreAdapter();
 
   try {
@@ -147,7 +185,7 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Ungültige Anfragequelle (CSRF-Schutz).' }, 403);
       }
       const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase();
-      if (fetchSite === 'cross-site') {
+      if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
         return jsonResponse({ error: 'Cross-Site-Schreibzugriff blockiert (CSRF-Schutz).' }, 403);
       }
     }
@@ -171,11 +209,15 @@ export async function handleApiRequest(req, context = null) {
           headers: { 'X-Content-Type-Options': 'nosniff' }
         });
       }
+      const safeKey = extractMediaKey(mediaMatch[1]) || mediaMatch[1];
       return new Response(obj.data, {
         status: 200,
         headers: {
           'Content-Type': obj.contentType,
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400',
+          'Netlify-CDN-Cache-Control': 'public, durable, max-age=31536000',
+          'Netlify-Cache-Tag': `media-${safeKey}`,
+          'Content-Security-Policy': "default-src 'none'; sandbox",
           'X-Content-Type-Options': 'nosniff',
           'Cross-Origin-Resource-Policy': 'same-origin'
         }
@@ -185,7 +227,7 @@ export async function handleApiRequest(req, context = null) {
     // ==================== DYNAMIC TRANSIT CACHE (Fallback für Kleinstädte) ====================
     if (method === 'GET' && pathname === '/api/transit') {
       const cellKey = url.searchParams.get('cell') || '';
-      const cached = cellKey ? await readCachedTransitCell(cellKey) : null;
+      const cached = cellKey && /^-?\d{1,4},-?\d{1,4}$/.test(cellKey) ? await readCachedTransitCell(cellKey) : null;
       if (cached && Array.isArray(cached.lines)) {
         return jsonResponse({ cached: true, source: 'blob-cache', city: cached.city || '', lines: cached.lines });
       }
@@ -202,14 +244,28 @@ export async function handleApiRequest(req, context = null) {
       }
       const body = await readJson(req, 512 * 1024);
       const cellKey = sanitizeText(body.cell_key, 32);
-      if (!cellKey || !/^[a-zA-Z0-9_,-]{3,32}$/.test(cellKey)) {
+      if (!cellKey || !/^-?\d{1,4},-?\d{1,4}$/.test(cellKey)) {
         return jsonResponse({ error: 'Ungültiger cell_key.' }, 400);
+      }
+      const existing = await readCachedTransitCell(cellKey);
+      if (existing && existing.updated_at && Date.now() - Date.parse(existing.updated_at) < 7 * 86400000 && Array.isArray(existing.lines) && existing.lines.length > 0) {
+        return jsonResponse({ ok: true, count: existing.lines.length, skipped: true });
       }
       const rawLines = Array.isArray(body.lines) ? body.lines.slice(0, 100) : [];
       const cleanLines = rawLines.map(sanitizeTransitLine).filter(Boolean);
+      if (cleanLines.length === 0) {
+        return jsonResponse({ error: 'Mindestens eine gültige ÖPNV-Linie erforderlich.' }, 400);
+      }
+      const cityClean = sanitizeText(body.city, 60);
+      const textSample = cleanLines
+        .slice(0, 40)
+        .map((l) => `${l.code} ${l.name} ${l.operator} ${l.description} ${(l.stations || []).slice(0, 10).join(' ')}`)
+        .join(' ');
+      const safetyCheck = checkContentSafety(cityClean, textSample);
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
       await writeCachedTransitCell(cellKey, {
         cell_key: cellKey,
-        city: sanitizeText(body.city, 60),
+        city: cityClean,
         updated_at: new Date().toISOString(),
         lines: cleanLines
       });
@@ -218,7 +274,7 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== AUTHENTICATION (Pseudonym + Passwort, keine E-Mail) ====================
     if (method === 'POST' && pathname === '/api/auth/register') {
-      if (!(await enforceRateLimit(store, `reg:${ip}`, 8, 15 * 60 * 1000))) {
+      if (!(await enforceRateLimit(store, `reg:${ipKey}`, 8, 15 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Registrierungsversuche. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
@@ -244,7 +300,7 @@ export async function handleApiRequest(req, context = null) {
       const palettePick = AVATAR_PALETTE[Math.floor(Math.random() * AVATAR_PALETTE.length)];
       const avatarColor = sanitizeHexColor(body.avatar_color, palettePick.bg);
       const avatarText = getContrastingTextColor(avatarColor);
-      const passwordHash = hashPassword(pCheck.password);
+      const passwordHash = await hashPassword(pCheck.password);
 
       const pubCheck = validatePublicKeyJwkString(body.public_key);
       if (!pubCheck.ok) return jsonResponse({ error: pubCheck.error }, 400);
@@ -276,6 +332,7 @@ export async function handleApiRequest(req, context = null) {
         }
       }
 
+      if (tokenHash) await store.deleteSession(tokenHash).catch(() => {});
       const rawToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
       await store.createSession(created.id, hashSessionToken(rawToken), expiresAt);
@@ -289,7 +346,7 @@ export async function handleApiRequest(req, context = null) {
     }
 
     if (method === 'POST' && pathname === '/api/auth/login') {
-      if (!(await enforceRateLimit(store, `login:ip:${ip}`, 15, 15 * 60 * 1000))) {
+      if (!(await enforceRateLimit(store, `login:ip:${ipKey}`, 15, 15 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Anmeldeversuche. Bitte 15 Minuten warten.' }, 429);
       }
       const body = await readJson(req);
@@ -298,12 +355,17 @@ export async function handleApiRequest(req, context = null) {
       if (!rawUser || !rawPw) {
         return jsonResponse({ error: 'Nutzername und Passwort sind erforderlich.' }, 400);
       }
-      if (!(await enforceRateLimit(store, `login:u:${rawUser.slice(0, 32)}`, 10, 15 * 60 * 1000))) {
+      // IP+Username-Limit verhindert globalen Account-Lockout-DoS durch fremde Angreifer
+      if (!(await enforceRateLimit(store, `login:ipu:${ipKey}:${rawUser.slice(0, 32)}`, 10, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Anmeldeversuche für dieses Konto. Bitte 15 Minuten warten.' }, 429);
+      }
+      if (!(await enforceRateLimit(store, `login:u:${rawUser.slice(0, 32)}`, 45, 15 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Anmeldeversuche für dieses Konto. Bitte 15 Minuten warten.' }, 429);
       }
 
       const found = await store.getUserByUsernameLower(rawUser);
-      if (!found || !verifyPassword(rawPw, found.password_hash)) {
+      const pwValid = await verifyPassword(rawPw, found ? found.password_hash : null);
+      if (!found || !pwValid) {
         return jsonResponse({ error: 'Nutzername oder Passwort ungültig.' }, 401);
       }
       if (found.is_suspended) {
@@ -311,13 +373,14 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: `Dieses Konto wurde durch die Moderation gesperrt.${why}` }, 403);
       }
 
+      if (tokenHash) await store.deleteSession(tokenHash).catch(() => {});
       const rawToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
       await store.createSession(found.id, hashSessionToken(rawToken), expiresAt);
 
       const state = await store.getBootstrapState(found.id);
       return jsonResponse(
-        { user: sanitizeOwnUser(found), state },
+        { user: state.currentUser || sanitizeOwnUser(found), state },
         200,
         { 'Set-Cookie': buildSetSessionCookie(rawToken, req) }
       );
@@ -336,6 +399,9 @@ export async function handleApiRequest(req, context = null) {
     // ==================== PROFILE SETTINGS & ACCOUNT DELETION ====================
     if (method === 'PATCH' && (pathname === '/api/users/me' || pathname === '/api/users/privacy')) {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `prof:${me.id}`, 25, 10 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Profil-Änderungen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
 
       const patch = {};
@@ -356,12 +422,12 @@ export async function handleApiRequest(req, context = null) {
         if (!(await enforceRateLimit(store, `pw:${me.id}`, 8, 15 * 60 * 1000))) {
           return jsonResponse({ error: 'Zu viele Passwort-Änderungsversuche. Bitte kurz warten.' }, 429);
         }
-        if (!verifyPassword(String(body.current_password || ''), me.password_hash)) {
+        if (!(await verifyPassword(String(body.current_password || ''), me.password_hash))) {
           return jsonResponse({ error: 'Aktuelles Passwort ist nicht korrekt.' }, 403);
         }
         const pwCheck = validatePassword(body.new_password);
         if (!pwCheck.ok) return jsonResponse({ error: pwCheck.error }, 400);
-        patch.passwordHash = hashPassword(pwCheck.password);
+        patch.passwordHash = await hashPassword(pwCheck.password);
         passwordChanged = true;
         if (body.encrypted_private_key !== undefined) {
           const vaultCheck = validateEncryptedVaultString(body.encrypted_private_key);
@@ -371,11 +437,22 @@ export async function handleApiRequest(req, context = null) {
       }
 
       await store.updateUserProfile(me.id, patch);
-      if (passwordChanged && typeof store.deleteOtherSessions === 'function') {
-        await store.deleteOtherSessions(me.id, tokenHash);
+      let rotatedCookie = null;
+      if (passwordChanged) {
+        // Alte Sessions inkl. aktuellem Token invalidieren & frisches Session-Token ausstellen (Session Rotation)
+        const nextRawToken = generateSessionToken();
+        const nextTokenHash = hashSessionToken(nextRawToken);
+        const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+        await store.createSession(me.id, nextTokenHash, expiresAt);
+        if (typeof store.deleteOtherSessions === 'function') {
+          await store.deleteOtherSessions(me.id, nextTokenHash);
+        } else if (tokenHash) {
+          await store.deleteSession(tokenHash).catch(() => {});
+        }
+        rotatedCookie = buildSetSessionCookie(nextRawToken, req);
       }
       const state = await store.getBootstrapState(me.id);
-      return jsonResponse({ ok: true, state });
+      return jsonResponse({ ok: true, state }, 200, rotatedCookie ? { 'Set-Cookie': rotatedCookie } : {});
     }
 
     if (method === 'POST' && pathname === '/api/users/me/keys') {
@@ -384,7 +461,7 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Zu viele Schlüssel-Anfragen. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
-      if (!verifyPassword(String(body.password || ''), me.password_hash)) {
+      if (!(await verifyPassword(String(body.password || ''), me.password_hash))) {
         return jsonResponse({ error: 'Passwort ist nicht korrekt.' }, 403);
       }
       const pubCheck = validatePublicKeyJwkString(body.public_key);
@@ -410,6 +487,10 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Zu viele Tresor-Aktualisierungen. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
+      // Account-Passwort als Re-Authentifizierung prüfen, damit ein gekapertes Cookie den Tresor nicht überschreiben kann
+      if (!(await verifyPassword(String(body.account_password || ''), me.password_hash))) {
+        return jsonResponse({ error: 'Bitte bestätige die Änderung mit deinem Account-Login-Passwort.' }, 403);
+      }
       const vaultCheck = validateEncryptedVaultString(body.encrypted_private_key);
       if (!vaultCheck.ok || !vaultCheck.value) {
         return jsonResponse({ error: vaultCheck.error || 'Verschlüsselter Schlüssel-Tresor erforderlich.' }, 400);
@@ -421,6 +502,9 @@ export async function handleApiRequest(req, context = null) {
 
     if (method === 'GET' && pathname === '/api/users/me/export') {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `export:${me.id}`, 6, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Datenexport-Anfragen. Bitte kurz warten.' }, 429);
+      }
       const exported = await store.exportUserData(me.id);
       return jsonResponse(exported, 200, {
         'Content-Disposition': `attachment; filename="spraymap-datenexport-${me.username}.json"`
@@ -433,7 +517,7 @@ export async function handleApiRequest(req, context = null) {
         return jsonResponse({ error: 'Zu viele Versuche. Bitte kurz warten.' }, 429);
       }
       const body = await readJson(req);
-      if (!verifyPassword(String(body.password || ''), me.password_hash)) {
+      if (!(await verifyPassword(String(body.password || ''), me.password_hash))) {
         return jsonResponse({ error: 'Passwort zur Bestätigung ist nicht korrekt.' }, 403);
       }
       const deleteUploads = body.delete_uploads !== false;
@@ -455,11 +539,16 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== 15M SPOT MATCHING ====================
     if (method === 'GET' && pathname === '/api/spots/nearby') {
+      const rateKey = authUser ? `nearby:${authUser.id}` : `nearby:ip:${ipKey}`;
+      if (!(await enforceRateLimit(store, rateKey, 60, 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Anfragen. Bitte kurz warten.' }, 429);
+      }
       const lat = parseFloat(url.searchParams.get('lat'));
       const lng = parseFloat(url.searchParams.get('lng'));
-      const radius = Math.min(Math.max(parseFloat(url.searchParams.get('radius') || '15'), 1), 500);
-      if (Number.isNaN(lat) || Number.isNaN(lng)) {
-        return jsonResponse({ error: 'lat und lng erforderlich.' }, 400);
+      const rawRadius = parseFloat(url.searchParams.get('radius') || '15');
+      const radius = Number.isFinite(rawRadius) ? Math.min(Math.max(rawRadius, 1), 500) : 15;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        return jsonResponse({ error: 'Gültige lat und lng erforderlich.' }, 400);
       }
       const matches = await store.findNearbySpots(lat, lng, radius);
       return jsonResponse({ radius_m: radius, query: { lat, lng }, matches });
@@ -467,9 +556,13 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== GLOBAL SEARCH ====================
     if (method === 'GET' && pathname === '/api/search') {
+      const rateKey = authUser ? `search:${authUser.id}` : `search:ip:${ipKey}`;
+      if (!(await enforceRateLimit(store, rateKey, 50, 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Suchanfragen. Bitte kurz warten.' }, 429);
+      }
       const q = sanitizeText(url.searchParams.get('q'), 80);
       if (!q) {
-        return jsonResponse({ query: '', users: [], lines: [], stores: [], categories: [], artworks: [] });
+        return jsonResponse({ query: '', users: [], lines: [], stores: [], halls: [], categories: [], artworks: [] });
       }
       const results = await store.searchAll(q, authUser ? authUser.id : null);
       return jsonResponse(results);
@@ -505,9 +598,14 @@ export async function handleApiRequest(req, context = null) {
       const descriptionClean = sanitizeText(body.description, 1000);
       const addressClean = sanitizeText(body.address_label, 120) || 'Kartierter Spot';
       const districtClean = sanitizeText(body.district, 60);
+      const spotDescriptionClean = sanitizeText(body.spot_description, 240);
+      const rollingStockClean = sanitizeText(body.rolling_stock, 60);
+      const trainFormatClean = sanitizeText(body.train_format, 40);
+      const sightingStationClean = sanitizeText(body.sighting_station, 80);
       const artistClean = sanitizeText(body.artist_name, 60);
       const crewClean = sanitizeText(body.crew, 40);
       const tags = String(body.tags || '')
+        .slice(0, 600)
         .split(',')
         .map((t) => t.trim().replace(/^#/, '').toLowerCase().slice(0, 32))
         .filter(Boolean)
@@ -518,6 +616,10 @@ export async function handleApiRequest(req, context = null) {
         descriptionClean,
         addressClean,
         districtClean,
+        spotDescriptionClean,
+        rollingStockClean,
+        trainFormatClean,
+        sightingStationClean,
         artistClean,
         crewClean,
         tags.join(' '),
@@ -534,9 +636,8 @@ export async function handleApiRequest(req, context = null) {
         if (savedThumb.ok) thumbUrl = savedThumb.url;
       }
 
-      const capturedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(body.captured_at || ''))
-        ? String(body.captured_at)
-        : new Date().toISOString().slice(0, 10);
+      const rawCap = String(body.captured_at || '').trim();
+      const capturedAt = isValidIsoDate(rawCap) ? rawCap : new Date().toISOString().slice(0, 10);
 
       let artwork;
       try {
@@ -551,12 +652,12 @@ export async function handleApiRequest(req, context = null) {
           lng,
           addressLabel: addressClean,
           district: districtClean,
-          spotDescription: sanitizeText(body.spot_description, 240),
+          spotDescription: spotDescriptionClean,
           transitLineId: body.transit_line_id ? sanitizeText(body.transit_line_id, 80) : null,
           osmLine: cleanOsmLine,
-          rollingStock: sanitizeText(body.rolling_stock, 60),
-          trainFormat: sanitizeText(body.train_format, 40),
-          sightingStation: sanitizeText(body.sighting_station, 80),
+          rollingStock: rollingStockClean,
+          trainFormat: trainFormatClean,
+          sightingStation: sightingStationClean,
           title,
           description: descriptionClean,
           capturedAt,
@@ -619,6 +720,9 @@ export async function handleApiRequest(req, context = null) {
     const rateMatch = pathname.match(/^\/api\/artworks\/([^/]+)\/rate$/);
     if (method === 'POST' && rateMatch) {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `rate:${me.id}`, 60, 5 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Bewertungen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
       const score = Number(body.score);
       if (!Number.isInteger(score) || score < 1 || score > 5) {
@@ -696,7 +800,13 @@ export async function handleApiRequest(req, context = null) {
     const adminDelInviteMatch = pathname.match(/^\/api\/admin\/chat-invites\/([^/]+)$/);
     if (method === 'DELETE' && adminDelInviteMatch) {
       const admin = requireAdmin(authUser);
-      const deleted = await store.deleteChatInvite(decodeURIComponent(adminDelInviteMatch[1]));
+      let decodedCode = '';
+      try {
+        decodedCode = decodeURIComponent(adminDelInviteMatch[1]);
+      } catch (_) {
+        return jsonResponse({ error: 'Ungültiger Einladungscode.' }, 400);
+      }
+      const deleted = await store.deleteChatInvite(decodedCode);
       const state = await store.getBootstrapState(admin.id);
       return jsonResponse({ ok: true, ...deleted, state }, 200);
     }
@@ -739,7 +849,11 @@ export async function handleApiRequest(req, context = null) {
         const encCheck = validateEncryptedMessageBody(body.body);
         if (!encCheck.ok) return jsonResponse({ error: encCheck.error }, 400);
         storedBody = encCheck.value;
-        keyVersion = Math.max(1, Number(body.key_version || 1));
+        const parsedVer = Number(body.key_version ?? 1);
+        if (!Number.isInteger(parsedVer) || parsedVer < 1 || parsedVer > 1000000) {
+          return jsonResponse({ error: 'Ungültige Schlüssel-Version.' }, 400);
+        }
+        keyVersion = parsedVer;
       } else {
         const text = sanitizeText(body.body, 1500);
         if (!text && !sharedArtworkId) {
@@ -765,7 +879,7 @@ export async function handleApiRequest(req, context = null) {
     const delMsgMatch = pathname.match(/^\/api\/messages\/([^/]+)$/);
     if (method === 'DELETE' && delMsgMatch) {
       const me = requireAuth(authUser);
-      const result = await store.deleteMessage(me.id, delMsgMatch[1], { isSiteAdmin: isModerator(me) });
+      const result = await store.deleteMessage(me.id, delMsgMatch[1], { isSiteAdmin: false });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ...result, state });
     }
@@ -800,14 +914,19 @@ export async function handleApiRequest(req, context = null) {
     if (method === 'POST' && convKeysMatch) {
       const me = await requireChatTrust(store, authUser);
       const body = await readJson(req);
+      const keyVersion = Number(body.key_version ?? 1);
+      if (!Number.isInteger(keyVersion) || keyVersion < 1 || keyVersion > 1000000) {
+        return jsonResponse({ error: 'Ungültige Schlüssel-Version.' }, 400);
+      }
       const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
       if (!envCheck.ok || !envCheck.value) {
         return jsonResponse({ error: envCheck.error || 'Schlüssel-Pakete erforderlich.' }, 400);
       }
+      // Strikt Zero-Knowledge: niemals Admin-/Mod-Bypass für fremde E2EE-Chats!
       const res = await store.setConversationKeys(me.id, convKeysMatch[1], {
-        keyVersion: Number(body.key_version || 1),
+        keyVersion,
         keyEnvelopes: envCheck.value,
-        isSiteAdmin: isModerator(me)
+        isSiteAdmin: false
       });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ok: true, ...res, state });
@@ -836,7 +955,7 @@ export async function handleApiRequest(req, context = null) {
       const body = await readJson(req);
       if (body.conversation_id) {
         await store.deleteConversationForUser(me.id, String(body.conversation_id), {
-          isSiteAdmin: isModerator(me),
+          isSiteAdmin: false,
           mode: body.mode === 'delete_all' ? 'delete_all' : body.mode === 'leave' ? 'leave' : 'auto'
         });
       }
@@ -856,11 +975,15 @@ export async function handleApiRequest(req, context = null) {
       if (userIds.length === 0) {
         return jsonResponse({ error: 'Bitte wähle mindestens einen Nutzer aus.' }, 400);
       }
+      const rawKv = body.key_version !== undefined && body.key_version !== null ? Number(body.key_version) : 0;
+      if (!Number.isInteger(rawKv) || rawKv < 0 || rawKv > 1000000) {
+        return jsonResponse({ error: 'Ungültige Schlüssel-Version.' }, 400);
+      }
       const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
       if (!envCheck.ok) return jsonResponse({ error: envCheck.error }, 400);
       const res = await store.addGroupMembers(me.id, convMembersMatch[1], userIds, {
-        isSiteAdmin: isModerator(me),
-        keyVersion: Number(body.key_version || 0),
+        isSiteAdmin: false,
+        keyVersion: rawKv,
         keyEnvelopes: envCheck.value
       });
       const state = await store.getBootstrapState(me.id);
@@ -870,8 +993,11 @@ export async function handleApiRequest(req, context = null) {
     const convMemberItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/members\/([^/]+)$/);
     if (method === 'DELETE' && convMemberItemMatch) {
       const me = requireAuth(authUser);
-      const res = await store.removeGroupMember(me.id, convMemberItemMatch[1], convMemberItemMatch[2], {
-        isSiteAdmin: isModerator(me)
+      const targetMemberId = convMemberItemMatch[2];
+      // Selbst-Austritt bleibt immer erlaubt; andere entfernen erfordert aktiven Chat-Trust
+      if (targetMemberId !== me.id) await requireChatTrust(store, authUser);
+      const res = await store.removeGroupMember(me.id, convMemberItemMatch[1], targetMemberId, {
+        isSiteAdmin: false
       });
       const state = await store.getBootstrapState(me.id);
       return jsonResponse({ ...res, state });
@@ -879,9 +1005,9 @@ export async function handleApiRequest(req, context = null) {
 
     const convItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
     if (method === 'PATCH' && convItemMatch) {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       const body = await readJson(req);
-      const patch = { isSiteAdmin: isModerator(me) };
+      const patch = { isSiteAdmin: false };
       if (body.title !== undefined) {
         const title = sanitizeText(body.title, 60);
         if (title.length < 2) {
@@ -915,6 +1041,9 @@ export async function handleApiRequest(req, context = null) {
     // ==================== SAFETY (BLOCK / MUTE / REPORTS) ====================
     if (method === 'POST' && pathname === '/api/safety/block') {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `safety:${me.id}`, 30, 10 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Aktionen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
       if (!body.target_user_id || body.target_user_id === me.id) {
         return jsonResponse({ error: 'Ungültiger Nutzer.' }, 400);
@@ -926,6 +1055,9 @@ export async function handleApiRequest(req, context = null) {
 
     if (method === 'POST' && pathname === '/api/safety/unblock') {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `safety:${me.id}`, 30, 10 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Aktionen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
       if (body.target_user_id) await store.unblockUser(me.id, String(body.target_user_id));
       const state = await store.getBootstrapState(me.id);
@@ -934,6 +1066,9 @@ export async function handleApiRequest(req, context = null) {
 
     if (method === 'POST' && pathname === '/api/safety/mute') {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `safety:${me.id}`, 30, 10 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Aktionen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
       if (!body.target_user_id || body.target_user_id === me.id) {
         return jsonResponse({ error: 'Ungültiger Nutzer.' }, 400);
@@ -945,6 +1080,9 @@ export async function handleApiRequest(req, context = null) {
 
     if (method === 'POST' && pathname === '/api/safety/unmute') {
       const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `safety:${me.id}`, 30, 10 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Aktionen in kurzer Zeit.' }, 429);
+      }
       const body = await readJson(req);
       if (body.target_user_id) await store.unmuteUser(me.id, String(body.target_user_id));
       const state = await store.getBootstrapState(me.id);
@@ -953,7 +1091,7 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== DSA ART. 16 NOTICE-AND-TAKEDOWN (NUTZER & NICHT-NUTZER!) ====================
     if (method === 'POST' && pathname === '/api/reports') {
-      const rateKey = authUser ? `rep:${authUser.id}` : `rep:ip:${ip}`;
+      const rateKey = authUser ? `rep:${authUser.id}` : `rep:ip:${ipKey}`;
       if (!(await enforceRateLimit(store, rateKey, 10, 15 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Meldungen in kurzer Zeit. Bitte kurz warten.' }, 429);
       }
@@ -966,7 +1104,7 @@ export async function handleApiRequest(req, context = null) {
       const targetUrl = sanitizeText(body.target_url, 300);
       const reporterContact = sanitizeText(body.reporter_contact, 160);
 
-      if (body.good_faith_confirmed === false) {
+      if (body.good_faith_confirmed !== true) {
         return jsonResponse({ error: 'Bitte bestätige die Richtigkeit deiner Angaben nach bestem Wissen und Gewissen (Art. 16 DSA).' }, 400);
       }
       if (targetType === 'GENERAL' && details.length < 10) {
@@ -1002,10 +1140,14 @@ export async function handleApiRequest(req, context = null) {
       const action = ['DELETE_ARTWORK', 'DELETE_COMMENT', 'SUSPEND_USER', 'NONE'].includes(body.action)
         ? body.action
         : 'NONE';
+      if (action === 'SUSPEND_USER' && !isAdmin(mod)) {
+        return jsonResponse({ error: 'Nur Administratoren dürfen Benutzerkonten sperren.' }, 403);
+      }
       const status = body.status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
       const result = await store.resolveModerationReport(mod.id, resolveModReportMatch[1], {
         status,
         action,
+        actorRole: mod.role,
         resolutionNote: sanitizeText(body.resolution_note, 500)
       });
       await purgeMediaUrls(result?.deletedMediaUrls);
@@ -1032,7 +1174,7 @@ export async function handleApiRequest(req, context = null) {
 
     // ==================== SUBMIT: SHOPS, HALLS OF FAME & FEATURE-IDEEN (MIT & OHNE KONTO) ====================
     if (method === 'POST' && (pathname === '/api/store-submissions' || pathname === '/api/place-submissions')) {
-      const rateKey = authUser ? `stsub:${authUser.id}` : `stsub:ip:${ip}`;
+      const rateKey = authUser ? `stsub:${authUser.id}` : `stsub:ip:${ipKey}`;
       if (!(await enforceRateLimit(store, rateKey, 6, 30 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Einreichungen in kurzer Zeit. Bitte kurz warten.' }, 429);
       }
@@ -1171,8 +1313,18 @@ export async function handleApiRequest(req, context = null) {
         chatTrusted,
         actorId: admin.id
       });
+      const safeUpdated = updated
+        ? {
+            id: updated.id,
+            username: updated.username,
+            role: updated.role,
+            is_suspended: Boolean(updated.is_suspended),
+            suspension_reason: updated.suspension_reason || '',
+            suspended_at: updated.suspended_at || null
+          }
+        : null;
       const state = await store.getBootstrapState(admin.id);
-      return jsonResponse({ ok: true, user: updated, state });
+      return jsonResponse({ ok: true, user: safeUpdated, state });
     }
 
     if (method === 'DELETE' && adminUserMatch) {
@@ -1220,7 +1372,7 @@ export async function handleApiRequest(req, context = null) {
       }
       if (body.captured_at !== undefined) {
         const cap = sanitizeText(body.captured_at, 20);
-        if (/^\d{4}-\d{2}-\d{2}$/.test(cap)) patch.capturedAt = cap;
+        if (isValidIsoDate(cap)) patch.capturedAt = cap;
       }
       if (body.artist_name !== undefined) patch.artistName = sanitizeText(body.artist_name, 60);
       if (body.tags !== undefined) {

@@ -92,7 +92,9 @@ export class LocalFileStore {
   }
 
   save(data = this.data) {
-    fs.writeFileSync(this.dbPath, JSON.stringify(data, null, 2), 'utf8');
+    const tmpPath = `${this.dbPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, this.dbPath);
   }
 
   isBlockedBetweenSync(userA, userB) {
@@ -139,6 +141,11 @@ export class LocalFileStore {
   async consumeRateLimit(bucketKey, maxCount, windowMs) {
     this.rateBuckets = this.rateBuckets || new Map();
     const now = Date.now();
+    if (this.rateBuckets.size > 500) {
+      for (const [k, v] of this.rateBuckets.entries()) {
+        if (!v || v.resetAt <= now) this.rateBuckets.delete(k);
+      }
+    }
     const key = String(bucketKey).slice(0, 120);
     const cur = this.rateBuckets.get(key);
     if (!cur || cur.resetAt <= now) {
@@ -214,6 +221,9 @@ export class LocalFileStore {
 
   async deleteUserAccount(userId, { deleteUploads = true } = {}) {
     const deletedMediaUrls = [];
+    const ratedArtworkIds = new Set(
+      this.data.ratings.filter((r) => r.user_id === userId).map((r) => r.artwork_id)
+    );
     if (deleteUploads) {
       const ownArtworks = this.data.artworks.filter((a) => a.uploader_id === userId);
       const affectedSpotIds = new Set();
@@ -235,7 +245,10 @@ export class LocalFileStore {
       }
     } else {
       this.data.artworks.forEach((a) => {
-        if (a.uploader_id === userId) a.uploader_id = null;
+        if (a.uploader_id === userId) {
+          a.uploader_id = null;
+          a.anonymous_upload = true;
+        }
       });
     }
     this.data.users = this.data.users.filter((u) => u.id !== userId);
@@ -244,15 +257,62 @@ export class LocalFileStore {
       if (a.linked_user_id === userId) a.linked_user_id = null;
     });
     this.data.ratings = this.data.ratings.filter((r) => r.user_id !== userId);
+    for (const awId of ratedArtworkIds) {
+      const aw = this.data.artworks.find((a) => a.id === awId);
+      if (!aw) continue;
+      const list = this.data.ratings.filter((r) => r.artwork_id === awId);
+      aw.rating_count = list.length;
+      aw.rating_avg = list.length ? Math.round((list.reduce((s, r) => s + r.score, 0) / list.length) * 10) / 10 : 0;
+    }
     this.data.comments = this.data.comments.filter((c) => c.user_id !== userId);
     this.data.saved_artworks = this.data.saved_artworks.filter((s) => s.user_id !== userId);
     this.data.user_blocks = this.data.user_blocks.filter((b) => b.blocker_id !== userId && b.blocked_id !== userId);
     this.data.user_mutes = this.data.user_mutes.filter((m) => m.muter_id !== userId && m.muted_id !== userId);
     this.data.user_follows = (this.data.user_follows || []).filter((f) => f.follower_id !== userId && f.following_id !== userId);
     this.data.muted_conversations = this.data.muted_conversations.filter((m) => m.user_id !== userId);
-    this.data.conversations = this.data.conversations.filter((c) => !c.participant_ids.includes(userId));
+    this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((d) => d.user_id !== userId);
+    // DSGVO Art. 17: Personenbezogene Kontaktdaten in Einreichungen & Meldungen anonymisieren
+    for (const sub of this.data.store_submissions || []) {
+      if (sub.submitted_by === userId) {
+        sub.submitted_by = null;
+        sub.contact_info = '';
+      }
+    }
+    for (const rep of this.data.reports || []) {
+      if (rep.reporter_id === userId) {
+        rep.reporter_id = null;
+        rep.reporter_contact = '';
+      }
+      if (rep.reported_user_id === userId) {
+        rep.reported_user_id = null;
+      }
+    }
+    // 1:1-Chats hart löschen; aus Gruppen sauber austreten, damit die Gruppe für andere Mitglieder erhalten bleibt!
+    const keptConvs = [];
+    for (const c of this.data.conversations) {
+      if (!c.participant_ids.includes(userId)) {
+        keptConvs.push(c);
+        continue;
+      }
+      if (!c.is_group) continue; // 1:1-DM vollständig entfernen
+      c.participant_ids = c.participant_ids.filter((id) => id !== userId);
+      const curAdmins = Array.isArray(c.admin_ids) ? c.admin_ids : c.created_by ? [c.created_by] : [];
+      c.admin_ids = curAdmins.filter((id) => id !== userId);
+      if (c.key_envelopes) {
+        for (const byUser of Object.values(c.key_envelopes)) {
+          if (byUser && userId in byUser) delete byUser[userId];
+        }
+      }
+      if (c.participant_ids.length === 0) continue;
+      if (c.admin_ids.length === 0) {
+        c.admin_ids = [c.participant_ids[0]];
+        c.created_by = c.participant_ids[0];
+      }
+      keptConvs.push(c);
+    }
+    this.data.conversations = keptConvs;
     const validConvIds = new Set(this.data.conversations.map((c) => c.id));
-    this.data.messages = this.data.messages.filter((m) => validConvIds.has(m.conversation_id));
+    this.data.messages = this.data.messages.filter((m) => validConvIds.has(m.conversation_id) && m.sender_id !== userId);
     this.save();
     return { ok: true, deletedMediaUrls };
   }
@@ -267,23 +327,61 @@ export class LocalFileStore {
           avatar_color: user.avatar_color,
           role: user.role,
           allow_dms: user.allow_dms,
+          public_key: user.public_key || null,
+          encrypted_private_key: user.encrypted_private_key || null,
+          is_suspended: Boolean(user.is_suspended),
+          suspension_reason: user.suspension_reason || '',
+          suspended_at: user.suspended_at || null,
+          chat_invited_by: user.chat_invited_by || null,
+          chat_verified_at: user.chat_verified_at || null,
+          chat_revoked: Boolean(user.chat_revoked),
+          chat_revoked_reason: user.chat_revoked_reason || '',
           terms_accepted_at: user.terms_accepted_at || null,
           terms_version: user.terms_version || '',
           created_at: user.created_at
         }
       : null;
+    const userConvs = this.data.conversations.filter((c) => c.participant_ids.includes(userId));
+    const keyEnvelopes = [];
+    for (const c of userConvs) {
+      for (const [ver, byUser] of Object.entries(c.key_envelopes || {})) {
+        if (byUser && byUser[userId]) {
+          keyEnvelopes.push({ conversation_id: c.id, key_version: Number(ver), wrapped_key: byUser[userId] });
+        }
+      }
+    }
+    const activeChatInvites = user?.role === 'ADMIN' ? await this.listActiveChatInvites() : [];
     return {
       exported_at: new Date().toISOString(),
       legal_basis: 'Art. 15 & Art. 20 DSGVO (Selbstauskunft & Datenübertragbarkeit)',
       account: safeAccount,
+      linked_artist: this.data.artists.find((a) => a.linked_user_id === userId) || null,
       artworks: this.data.artworks.filter((a) => a.uploader_id === userId).map((a) => formatArtworkForViewer(a, userId)),
+      created_spots: this.data.spots.filter((s) => s.created_by === userId),
       comments: this.data.comments.filter((c) => c.user_id === userId),
       ratings: this.data.ratings.filter((r) => r.user_id === userId),
       saved_artworks: this.data.saved_artworks.filter((s) => s.user_id === userId),
+      status_requests: this.data.status_requests.filter((sr) => sr.requester_id === userId),
       following: (this.data.user_follows || []).filter((f) => f.follower_id === userId),
       followers: (this.data.user_follows || []).filter((f) => f.following_id === userId),
+      blocked_users: this.data.user_blocks.filter((b) => b.blocker_id === userId),
+      muted_users: this.data.user_mutes.filter((m) => m.muter_id === userId),
+      store_submissions: (this.data.store_submissions || []).filter((s) => s.submitted_by === userId),
       reports: this.data.reports.filter((r) => r.reporter_id === userId),
-      sent_messages: this.data.messages.filter((m) => m.sender_id === userId)
+      conversations: userConvs.map((c) => ({
+        conversation_id: c.id,
+        is_group: Boolean(c.is_group),
+        title: c.title || '',
+        current_key_version: Number(c.current_key_version || 0),
+        last_read_at: (c.last_read_by && c.last_read_by[userId]) || null,
+        created_at: c.created_at
+      })),
+      conversation_key_envelopes: keyEnvelopes,
+      sent_messages: this.data.messages.filter((m) => m.sender_id === userId),
+      sessions: this.data.sessions
+        .filter((s) => s.user_id === userId)
+        .map((s) => ({ created_at: s.created_at, expires_at: s.expires_at })),
+      ...(user?.role === 'ADMIN' ? { active_chat_invites: activeChatInvites } : {})
     };
   }
 
@@ -478,8 +576,9 @@ export class LocalFileStore {
     }
 
     const blockedSet = new Set([...safety.blocked_ids, ...safety.blocked_by_ids]);
+    // Anonyme Uploads NICHT nach blockedSet filtern (schließt De-Anonymisierungs-Oracle!)
     const artworks = this.data.artworks
-      .filter((a) => !a.uploader_id || a.uploader_id === viewerId || !blockedSet.has(a.uploader_id))
+      .filter((a) => !a.uploader_id || a.anonymous_upload || a.uploader_id === viewerId || !blockedSet.has(a.uploader_id))
       .map((a) => formatArtworkForViewer(a, viewerId));
 
     const defaultStyles = ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'];
@@ -501,7 +600,7 @@ export class LocalFileStore {
       stores: this.data.stores,
       halls: this.data.halls || structuredClone(VERIFIED_HALLS),
       artworks,
-      ratings: this.data.ratings,
+      ratings: viewerId ? this.data.ratings.filter((r) => r.user_id === viewerId) : [],
       comments: this.data.comments.filter((c) => !blockedSet.has(c.user_id)),
       conversations,
       messages,
@@ -676,6 +775,9 @@ export class LocalFileStore {
     } else {
       spotId = input.spotId && this.data.spots.some((s) => s.id === input.spotId) ? input.spotId : null;
       if (!spotId) {
+        if (!Number.isFinite(input.lat) || !Number.isFinite(input.lng) || input.lat < -90 || input.lat > 90 || input.lng < -180 || input.lng > 180) {
+          throw Object.assign(new Error('Bitte einen gültigen Standort auf der Karte auswählen.'), { statusCode: 400 });
+        }
         spotId = randomId('spot');
         this.data.spots.unshift({
           id: spotId,
@@ -684,6 +786,7 @@ export class LocalFileStore {
           address_label: input.addressLabel,
           district: input.district,
           description: input.spotDescription || '',
+          created_by: userId,
           created_at: new Date().toISOString().slice(0, 10)
         });
       } else if (input.markPreviousOverpainted) {
@@ -799,7 +902,19 @@ export class LocalFileStore {
     if (!forceModerator && cmt.user_id !== userId) {
       throw Object.assign(new Error('Nur der Verfasser oder die Moderation kann diesen Kommentar löschen.'), { statusCode: 403 });
     }
-    this.data.comments = this.data.comments.filter((c) => c.id !== commentId && c.parent_comment_id !== commentId);
+    // Rekursiv alle verschachtelten Antworten mitlöschen (analog Postgres ON DELETE CASCADE)
+    const toRemove = new Set([commentId]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const c of this.data.comments) {
+        if (c.parent_comment_id && toRemove.has(c.parent_comment_id) && !toRemove.has(c.id)) {
+          toRemove.add(c.id);
+          grew = true;
+        }
+      }
+    }
+    this.data.comments = this.data.comments.filter((c) => !toRemove.has(c.id));
     this.save();
     return { ok: true };
   }
@@ -841,6 +956,9 @@ export class LocalFileStore {
   async resolveStatusRequest(userId, requestId, action) {
     const sr = this.data.status_requests.find((r) => r.id === requestId);
     if (!sr) throw Object.assign(new Error('Änderungsvorschlag nicht gefunden.'), { statusCode: 404 });
+    if (sr.state !== 'PENDING') {
+      throw Object.assign(new Error('Dieser Änderungsvorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+    }
     const aw = this.data.artworks.find((a) => a.id === sr.artwork_id);
     if (!aw) throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
     if (aw.uploader_id !== userId) {
@@ -880,14 +998,23 @@ export class LocalFileStore {
     if (aw.comments_disabled) {
       throw Object.assign(new Error('Kommentare sind für dieses Werk deaktiviert.'), { statusCode: 403 });
     }
-    if (aw.uploader_id && this.isBlockedBetweenSync(userId, aw.uploader_id)) {
+    // Bei anonymen Uploads KEINE Block-Prüfung gegen uploader_id (schließt De-Anonymisierungs-Oracle!)
+    if (!aw.anonymous_upload && aw.uploader_id && this.isBlockedBetweenSync(userId, aw.uploader_id)) {
       throw Object.assign(new Error('Interaktion durch Blockierung gesperrt.'), { statusCode: 403 });
+    }
+    let validParentId = null;
+    if (parentCommentId) {
+      const parent = this.data.comments.find((c) => c.id === parentCommentId && c.artwork_id === artworkId);
+      if (!parent) {
+        throw Object.assign(new Error('Eltern-Kommentar nicht gefunden oder gehört nicht zu diesem Werk.'), { statusCode: 400 });
+      }
+      validParentId = parent.id;
     }
     const cmt = {
       id: randomId('cmt'),
       artwork_id: artworkId,
       user_id: userId,
-      parent_comment_id: parentCommentId || null,
+      parent_comment_id: validParentId,
       content,
       created_at: new Date().toISOString()
     };
@@ -904,6 +1031,9 @@ export class LocalFileStore {
       return { saved: false, list_name: listName };
     }
     if (remove) return { saved: false, list_name: listName };
+    if (!this.data.artworks.some((a) => a.id === artworkId)) {
+      throw Object.assign(new Error('Werk nicht gefunden.'), { statusCode: 404 });
+    }
     if (idx >= 0) {
       this.data.saved_artworks[idx].list_name = listName;
     } else {
@@ -919,7 +1049,7 @@ export class LocalFileStore {
   }
 
   upsertKeyEnvelopesSync(conv, keyVersion, keyEnvelopes, allowedUserIds = null) {
-    if (!conv || !keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return;
+    if (!conv || !keyEnvelopes || typeof keyEnvelopes !== 'object' || !keyVersion) return 0;
     const allowedSet = allowedUserIds ? new Set(allowedUserIds) : null;
     conv.key_envelopes = conv.key_envelopes || {};
     const vKey = String(keyVersion);
@@ -936,6 +1066,7 @@ export class LocalFileStore {
     if (stored > 0) {
       conv.current_key_version = Math.max(Number(conv.current_key_version || 0), Number(keyVersion));
     }
+    return stored;
   }
 
   async ensureDirectConversation(senderId, targetId, { keyEnvelopes = null } = {}) {
@@ -969,6 +1100,8 @@ export class LocalFileStore {
         created_at: new Date().toISOString()
       };
       this.data.conversations.push(conv);
+    } else {
+      this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((dc) => dc.conversation_id !== conv.id);
     }
     if (Number(conv.current_key_version || 0) === 0 && keyEnvelopes && keyEnvelopes[senderId] && keyEnvelopes[targetId]) {
       this.upsertKeyEnvelopesSync(conv, 1, keyEnvelopes, [senderId, targetId]);
@@ -1006,7 +1139,10 @@ export class LocalFileStore {
         throw Object.assign(new Error('Nur Gruppen-Admins können den Gruppenschlüssel rotieren.'), { statusCode: 403 });
       }
     }
-    this.upsertKeyEnvelopesSync(conv, ver, keyEnvelopes, conv.participant_ids);
+    const stored = this.upsertKeyEnvelopesSync(conv, ver, keyEnvelopes, conv.participant_ids);
+    if (stored === 0) {
+      throw Object.assign(new Error('Mindestens ein gültiges Schlüssel-Paket für aktive Teilnehmer erforderlich.'), { statusCode: 400 });
+    }
     this.save();
     return { conversation_id: conv.id, current_key_version: Number(conv.current_key_version || ver) };
   }
@@ -1015,6 +1151,10 @@ export class LocalFileStore {
     let targetId = recipientId || null;
     let convId = conversationId || null;
     let convObj = null;
+
+    if (sharedArtworkId && !this.data.artworks.some((a) => a.id === sharedArtworkId)) {
+      throw Object.assign(new Error('Geteiltes Werk nicht gefunden.'), { statusCode: 404 });
+    }
 
     if (convId) {
       convObj = this.data.conversations.find((c) => c.id === convId);
@@ -1065,6 +1205,18 @@ export class LocalFileStore {
         convId = convObj.id;
         this.data.deleted_conversations = (this.data.deleted_conversations || []).filter((dc) => dc.conversation_id !== convId);
       }
+    }
+
+    const convKeyVer = Number(convObj?.current_key_version || 0);
+    // Serverseitige Verhinderung von E2EE-Klartext-Downgrades!
+    if (convKeyVer > 0 && !isEncrypted) {
+      throw Object.assign(
+        new Error('Dieser Chat ist Ende-zu-Ende-verschlüsselt. Bitte entsperre zuerst deinen E2EE-Tresor — unverschlüsselte Nachrichten werden nicht akzeptiert.'),
+        { statusCode: 400 }
+      );
+    }
+    if (isEncrypted && convKeyVer > 0 && (!Number.isInteger(keyVersion) || keyVersion < 1 || keyVersion > convKeyVer)) {
+      throw Object.assign(new Error('Ungültige E2EE-Schlüsselversion für diesen Chat.'), { statusCode: 400 });
     }
 
     const now = new Date().toISOString();
@@ -1174,7 +1326,12 @@ export class LocalFileStore {
       added.push(uid);
     }
     if (keyEnvelopes && added.length > 0) {
-      const ver = Number(keyVersion || conv.current_key_version || 1);
+      const curVer = Number(conv.current_key_version || 0);
+      const ver = Number(keyVersion || (curVer || 1));
+      const allowedVer = curVer === 0 ? ver === 1 : ver === curVer || ver === curVer + 1;
+      if (!Number.isInteger(ver) || !allowedVer) {
+        throw Object.assign(new Error('Ungültige Schlüssel-Version beim Hinzufügen von Mitgliedern.'), { statusCode: 409 });
+      }
       this.upsertKeyEnvelopesSync(conv, ver, keyEnvelopes, conv.participant_ids);
     }
     this.save();
@@ -1217,10 +1374,11 @@ export class LocalFileStore {
   async markConversationRead(userId, conversationId) {
     const now = new Date().toISOString();
     const conv = this.data.conversations.find((c) => c.id === conversationId);
-    if (conv) {
-      conv.last_read_by = conv.last_read_by || {};
-      conv.last_read_by[userId] = now;
+    if (!conv || !conv.participant_ids.includes(userId)) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
     }
+    conv.last_read_by = conv.last_read_by || {};
+    conv.last_read_by[userId] = now;
     for (const m of this.data.messages) {
       if (m.conversation_id === conversationId && m.sender_id !== userId && !m.read_at) {
         m.read_at = now;
@@ -1230,6 +1388,10 @@ export class LocalFileStore {
   }
 
   async setConversationMuted(userId, conversationId, muted) {
+    const conv = this.data.conversations.find((c) => c.id === conversationId);
+    if (!conv || !conv.participant_ids.includes(userId)) {
+      throw Object.assign(new Error('Kein Zugriff auf diesen Chat.'), { statusCode: 403 });
+    }
     this.data.muted_conversations = this.data.muted_conversations.filter(
       (mc) => !(mc.user_id === userId && mc.conversation_id === conversationId)
     );
@@ -1285,6 +1447,9 @@ export class LocalFileStore {
   }
 
   async blockUser(userId, targetId) {
+    if (!this.data.users.some((u) => u.id === targetId)) {
+      throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
     if (!this.data.user_blocks.some((b) => b.blocker_id === userId && b.blocked_id === targetId)) {
       this.data.user_blocks.push({ blocker_id: userId, blocked_id: targetId, created_at: new Date().toISOString() });
     }
@@ -1334,6 +1499,9 @@ export class LocalFileStore {
   }
 
   async muteUser(userId, targetId) {
+    if (!this.data.users.some((u) => u.id === targetId)) {
+      throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
     if (!this.data.user_mutes.some((m) => m.muter_id === userId && m.muted_id === targetId)) {
       this.data.user_mutes.push({ muter_id: userId, muted_id: targetId, created_at: new Date().toISOString() });
       this.save();
@@ -1349,6 +1517,15 @@ export class LocalFileStore {
     reporterId,
     { targetType, artworkId, reportedUserId, commentId, targetUrl, reporterContact, goodFaithConfirmed = true, reason, details }
   ) {
+    if (artworkId && !this.data.artworks.some((a) => a.id === artworkId)) {
+      throw Object.assign(new Error('Gemeldetes Werk nicht gefunden.'), { statusCode: 404 });
+    }
+    if (reportedUserId && !this.data.users.some((u) => u.id === reportedUserId)) {
+      throw Object.assign(new Error('Gemeldeter Nutzer nicht gefunden.'), { statusCode: 404 });
+    }
+    if (commentId && !this.data.comments.some((c) => c.id === commentId)) {
+      throw Object.assign(new Error('Gemeldeter Kommentar nicht gefunden.'), { statusCode: 404 });
+    }
     const rep = {
       id: randomId('rep'),
       target_type: targetType,
@@ -1388,7 +1565,7 @@ export class LocalFileStore {
     });
   }
 
-  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '' }) {
+  async resolveModerationReport(moderatorId, reportId, { status = 'RESOLVED', action = 'NONE', resolutionNote = '', actorRole = 'MODERATOR' }) {
     const rep = this.data.reports.find((r) => r.id === reportId);
     if (!rep) throw Object.assign(new Error('Meldung nicht gefunden.'), { statusCode: 404 });
     let deletedMediaUrls = [];
@@ -1398,10 +1575,19 @@ export class LocalFileStore {
     } else if (action === 'DELETE_COMMENT' && rep.comment_id) {
       await this.deleteComment(moderatorId, rep.comment_id, { forceModerator: true }).catch(() => null);
     } else if (action === 'SUSPEND_USER' && rep.reported_user_id && rep.reported_user_id !== moderatorId) {
-      await this.adminUpdateUser(rep.reported_user_id, {
-        isSuspended: true,
-        suspensionReason: resolutionNote || 'Verstoß gegen Community-Regeln / AGB'
-      });
+      if (actorRole !== 'ADMIN') {
+        throw Object.assign(new Error('Nur Administratoren dürfen Benutzerkonten sperren.'), { statusCode: 403 });
+      }
+      const targetUser = this.data.users.find((u) => u.id === rep.reported_user_id);
+      if (targetUser && (targetUser.role === 'ADMIN' || targetUser.role === 'MODERATOR')) {
+        throw Object.assign(new Error('Admin- und Moderatorenkonten können nicht über eine Meldung gesperrt werden.'), { statusCode: 403 });
+      }
+      if (targetUser) {
+        await this.adminUpdateUser(rep.reported_user_id, {
+          isSuspended: true,
+          suspensionReason: resolutionNote || 'Verstoß gegen Community-Regeln / AGB'
+        });
+      }
     }
     rep.status = status === 'REVIEWED' ? 'REVIEWED' : 'RESOLVED';
     rep.resolution_note = resolutionNote || '';
@@ -1623,7 +1809,14 @@ export class LocalFileStore {
       this.data.sessions = this.data.sessions.filter((s) => s.user_id !== targetUserId);
     }
     this.save();
-    return u;
+    return {
+      id: u.id,
+      username: u.username,
+      role: u.role,
+      is_suspended: Boolean(u.is_suspended),
+      suspension_reason: u.suspension_reason || '',
+      suspended_at: u.suspended_at || null
+    };
   }
 
   async adminDeleteUserUploads(targetUserId) {

@@ -114,6 +114,7 @@ const state = {
   reports: [],
   moderationOpenCount: 0,
   sessionMapConsent: false,
+  mapConsentPersistent: false,
   admin: {
     tab: 'reports',
     reportFilter: 'OPEN',
@@ -124,10 +125,26 @@ const state = {
   savedArtworks: [],
   follows: [],
   mutedConversationIds: [],
-  myChatInvites: [],
   guideTab: 'manifest',
   safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
   facets: { styles: [], surfaces: [], statuses: [] },
+  dirtyViews: new Set(),
+  indexes: {
+    users: new Map(),
+    artists: new Map(),
+    spots: new Map(),
+    stores: new Map(),
+    halls: new Map(),
+    artworks: new Map(),
+    savedByArtwork: new Map(),
+    blockedSet: new Set(),
+    blockedByMeSet: new Set(),
+    mutedSet: new Set(),
+    mutedConvSet: new Set(),
+    followersByUser: new Map(),
+    followingByUser: new Map(),
+    artworksBySpot: new Map()
+  },
 
   activeView: 'map',
   drawerMode: null, // 'SPOT' | 'TRANSIT' | 'STORE' | 'HOF' | null
@@ -200,6 +217,9 @@ const state = {
   map: null,
   mapStyleLoaded: false,
   mapMarkers: [],
+  mapMarkerMap: new Map(),
+  lastTransitGeoKey: '',
+  mapFallbackTimer: null,
   useFallbackMap: false
 };
 
@@ -217,17 +237,72 @@ function esc(str) {
 
 function safeCssColor(raw, fallback = '#0091ff') {
   const s = String(raw || '').trim();
-  return /^#[0-9a-fA-F]{3,6}$/.test(s) ? s : fallback;
+  return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s : fallback;
+}
+
+function safeMediaUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/') && !s.startsWith('//')) return s;
+  if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+  if (/^https:\/\//i.test(s)) return s;
+  return '';
+}
+
+const VALID_ARTWORK_STATUSES = new Set(['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']);
+function safeStatusClass(status) {
+  return VALID_ARTWORK_STATUSES.has(status) ? status : 'ACTIVE';
 }
 
 function byId(id) { return document.getElementById(id); }
 function isMobile() { return window.innerWidth < 900; }
-function getUser(id) { return state.users.find((u) => u.id === id); }
-function getArtist(id) { return state.artists.find((a) => a.id === id); }
-function getSpot(id) { return state.spots.find((s) => s.id === id); }
-function getStore(id) { return state.stores.find((s) => s.id === id); }
-function getHall(id) { return state.halls.find((h) => h.id === id); }
-function getArtwork(id) { return state.artworks.find((a) => a.id === id); }
+function getUser(id) { return state.indexes.users.get(id); }
+function getArtist(id) { return state.indexes.artists.get(id); }
+function getSpot(id) { return state.indexes.spots.get(id); }
+function getStore(id) { return state.indexes.stores.get(id); }
+function getHall(id) { return state.indexes.halls.get(id); }
+function getArtwork(id) { return state.indexes.artworks.get(id); }
+
+function rebuildStateIndexes() {
+  const idx = state.indexes;
+  idx.users = new Map(state.users.map((u) => [u.id, u]));
+  idx.artists = new Map(state.artists.map((a) => [a.id, a]));
+  idx.spots = new Map(state.spots.map((s) => [s.id, s]));
+  idx.stores = new Map(state.stores.map((s) => [s.id, s]));
+  idx.halls = new Map(state.halls.map((h) => [h.id, h]));
+  idx.artworks = new Map(state.artworks.map((a) => [a.id, a]));
+  idx.savedByArtwork = new Map(state.savedArtworks.map((s) => [s.artwork_id, s]));
+  idx.blockedByMeSet = new Set(state.safety.blocked_ids || []);
+  idx.blockedSet = new Set([...(state.safety.blocked_ids || []), ...(state.safety.blocked_by_ids || [])]);
+  idx.mutedSet = new Set(state.safety.muted_ids || []);
+  idx.mutedConvSet = new Set(state.mutedConversationIds || []);
+
+  const followersByUser = new Map();
+  const followingByUser = new Map();
+  for (const f of state.follows || []) {
+    if (!idx.blockedSet.has(f.follower_id)) {
+      let arr = followersByUser.get(f.following_id);
+      if (!arr) { arr = []; followersByUser.set(f.following_id, arr); }
+      arr.push(f.follower_id);
+    }
+    if (!idx.blockedSet.has(f.following_id)) {
+      let arr = followingByUser.get(f.follower_id);
+      if (!arr) { arr = []; followingByUser.set(f.follower_id, arr); }
+      arr.push(f.following_id);
+    }
+  }
+  idx.followersByUser = followersByUser;
+  idx.followingByUser = followingByUser;
+
+  const artworksBySpot = new Map();
+  for (const aw of state.artworks) {
+    if (!aw.spot_id) continue;
+    let arr = artworksBySpot.get(aw.spot_id);
+    if (!arr) { arr = []; artworksBySpot.set(aw.spot_id, arr); }
+    arr.push(aw);
+  }
+  idx.artworksBySpot = artworksBySpot;
+}
 
 function getLineCenterCoord(line) {
   const pts = line.coordinates && line.coordinates.length ? line.coordinates : (line.multiCoordinates && line.multiCoordinates[0]) || [];
@@ -344,35 +419,35 @@ function getTransitLine(id) {
 }
 
 function getSavedRecord(artworkId) {
-  return state.savedArtworks.find((s) => s.artwork_id === artworkId) || null;
+  return state.indexes.savedByArtwork.get(artworkId) || null;
 }
 
 function isUserBlocked(userId) {
   if (!userId || userId === state.activeUserId) return false;
-  return state.safety.blocked_ids.includes(userId) || state.safety.blocked_by_ids.includes(userId);
+  return state.indexes.blockedSet.has(userId);
 }
-function isUserBlockedByMe(userId) { return state.safety.blocked_ids.includes(userId); }
-function isUserMuted(userId) { return state.safety.muted_ids.includes(userId); }
-function isConversationMuted(convId) { return state.mutedConversationIds.includes(convId); }
+function isUserBlockedByMe(userId) { return state.indexes.blockedByMeSet.has(userId); }
+function isUserMuted(userId) { return state.indexes.mutedSet.has(userId); }
+function isConversationMuted(convId) { return state.indexes.mutedConvSet.has(convId); }
 
 // ==================== FOLLOW & MENTION HELPERS ====================
 function getFollowerIds(userId) {
   if (!userId) return [];
-  return (state.follows || []).filter((f) => f.following_id === userId && !isUserBlocked(f.follower_id)).map((f) => f.follower_id);
+  return state.indexes.followersByUser.get(userId) || [];
 }
 function getFollowingIds(userId) {
   if (!userId) return [];
-  return (state.follows || []).filter((f) => f.follower_id === userId && !isUserBlocked(f.following_id)).map((f) => f.following_id);
+  return state.indexes.followingByUser.get(userId) || [];
 }
 function getFollowerCount(userId) { return getFollowerIds(userId).length; }
 function getFollowingCount(userId) { return getFollowingIds(userId).length; }
 function isFollowingUser(targetId) {
   if (!state.activeUserId || !targetId || state.activeUserId === targetId) return false;
-  return (state.follows || []).some((f) => f.follower_id === state.activeUserId && f.following_id === targetId);
+  return getFollowingIds(state.activeUserId).includes(targetId);
 }
 function isFollowedByUser(targetId) {
   if (!state.activeUserId || !targetId || state.activeUserId === targetId) return false;
-  return (state.follows || []).some((f) => f.follower_id === targetId && f.following_id === state.activeUserId);
+  return getFollowerIds(state.activeUserId).includes(targetId);
 }
 function isMutualFriend(targetId) {
   return isFollowingUser(targetId) && isFollowedByUser(targetId);
@@ -544,28 +619,21 @@ function renderUserListModal() {
       })
     );
   } else if (st.mode === 'newChat') {
-    const q = (st.query || '').trim().toLowerCase();
-    const candidates = sortUsersByFriendship(
-      state.users
-        .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
-        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
-    );
-
-    titleEl.textContent = 'Neuer Chat';
-    body.innerHTML = `
-      <div class="target-toggle" style="margin-bottom:12px">
-        <button type="button" class="target-toggle-btn active" data-chat-modal-mode="newChat">Direktchat</button>
-        <button type="button" class="target-toggle-btn" data-chat-modal-mode="createGroup">Neue Gruppe</button>
-      </div>
-      <div class="form-field" style="margin-bottom:12px">
-        <input type="search" id="userListSearchInput" class="input-dark" placeholder="@Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
-      </div>
-      <div style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto">
-        ${
-          candidates.length === 0
-            ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine passenden Nutzer für Direktnachrichten gefunden.</div>`
-            : candidates
-                .map((u) => `
+    const renderNewChatList = () => {
+      const listWrap = byId('userListResults');
+      if (!listWrap) return;
+      const q = (st.query || '').trim().toLowerCase();
+      const candidates = sortUsersByFriendship(
+        state.users
+          .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+          .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+      );
+      listWrap.innerHTML =
+        candidates.length === 0
+          ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine passenden Nutzer für Direktnachrichten gefunden.</div>`
+          : candidates
+              .map(
+                (u) => `
                   <div class="user-list-row">
                     <button type="button" class="user-list-identity" data-open-profile="${esc(u.id)}">
                       ${avatarHtml(u, 'sm')}
@@ -579,11 +647,29 @@ function renderUserListModal() {
                     </button>
                     <button type="button" class="btn btn-sm btn-primary" data-pick-chat-user="${esc(u.id)}">Chat</button>
                   </div>
-                `)
-                .join('')
-        }
+                `
+              )
+              .join('');
+      listWrap.querySelectorAll('[data-pick-chat-user]').forEach((btn) =>
+        btn.addEventListener('click', () => {
+          byId('userListModal').classList.add('hidden');
+          startOrOpenChatWith(btn.dataset.pickChatUser);
+        })
+      );
+    };
+
+    titleEl.textContent = 'Neuer Chat';
+    body.innerHTML = `
+      <div class="target-toggle" style="margin-bottom:12px">
+        <button type="button" class="target-toggle-btn active" data-chat-modal-mode="newChat">Direktchat</button>
+        <button type="button" class="target-toggle-btn" data-chat-modal-mode="createGroup">Neue Gruppe</button>
       </div>
+      <div class="form-field" style="margin-bottom:12px">
+        <input type="search" id="userListSearchInput" class="input-dark" placeholder="@Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
+      </div>
+      <div id="userListResults" style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto"></div>
     `;
+    renderNewChatList();
     body.querySelectorAll('[data-chat-modal-mode]').forEach((btn) =>
       btn.addEventListener('click', () => {
         st.mode = btn.dataset.chatModalMode;
@@ -592,34 +678,81 @@ function renderUserListModal() {
         renderUserListModal();
       })
     );
-    const searchInput = byId('userListSearchInput');
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        const pos = e.target.selectionStart;
-        st.query = e.target.value;
-        renderUserListModal();
-        const again = byId('userListSearchInput');
-        if (again) {
-          again.focus();
-          try { again.setSelectionRange(pos, pos); } catch (_) {}
-        }
-      });
-    }
-    body.querySelectorAll('[data-pick-chat-user]').forEach((btn) =>
-      btn.addEventListener('click', () => {
-        byId('userListModal').classList.add('hidden');
-        startOrOpenChatWith(btn.dataset.pickChatUser);
-      })
-    );
+    byId('userListSearchInput')?.addEventListener('input', (e) => {
+      st.query = e.target.value;
+      renderNewChatList();
+    });
   } else if (st.mode === 'createGroup') {
-    const q = (st.query || '').trim().toLowerCase();
-    const selectedSet = new Set(st.selectedIds || []);
-    const candidates = sortUsersByFriendship(
-      state.users
-        .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
-        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
-    );
-    const selectedUsers = (st.selectedIds || []).map(getUser).filter(Boolean);
+    const renderGroupCandidates = () => {
+      const q = (st.query || '').trim().toLowerCase();
+      const selectedSet = new Set(st.selectedIds || []);
+      const candidates = sortUsersByFriendship(
+        state.users
+          .filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+          .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+      );
+      const selectedUsers = (st.selectedIds || []).map(getUser).filter(Boolean);
+
+      const chipsWrap = byId('groupSelectedChipsWrap');
+      if (chipsWrap) {
+        chipsWrap.innerHTML =
+          selectedUsers.length > 0
+            ? `<div class="group-selected-chips">
+                ${selectedUsers
+                  .map(
+                    (u) => `<span class="group-member-chip">@${esc(u.username)} <button type="button" data-unpick-member="${esc(u.id)}" aria-label="Entfernen">×</button></span>`
+                  )
+                  .join('')}
+              </div>`
+            : '';
+        chipsWrap.querySelectorAll('[data-unpick-member]').forEach((btn) =>
+          btn.addEventListener('click', () => togglePick(btn.dataset.unpickMember))
+        );
+      }
+      const countLbl = byId('groupSelectedCountLabel');
+      if (countLbl) countLbl.textContent = `Freunde & Mitglieder auswählen (${selectedUsers.length} gewählt)`;
+      const submitBtn = byId('createGroupSubmitBtn');
+      if (submitBtn) {
+        submitBtn.disabled = selectedUsers.length === 0;
+        submitBtn.textContent = `Gruppe erstellen (${selectedUsers.length} ${selectedUsers.length === 1 ? 'Mitglied' : 'Mitglieder'})`;
+      }
+      const listWrap = byId('userListResults');
+      if (!listWrap) return;
+      listWrap.innerHTML =
+        candidates.length === 0
+          ? `<div class="muted" style="padding:14px 6px;text-align:center">Keine passenden Nutzer gefunden.</div>`
+          : candidates
+              .map((u) => {
+                const picked = selectedSet.has(u.id);
+                return `
+                  <div class="user-list-row${picked ? ' selected' : ''}">
+                    <div class="user-list-identity" style="cursor:pointer" data-toggle-grp-member="${esc(u.id)}">
+                      ${avatarHtml(u, 'sm')}
+                      <div style="min-width:0">
+                        <div class="user-list-name">
+                          <span>@${esc(u.username)}</span>
+                          ${userRelationBadgeHtml(u.id)}
+                        </div>
+                        <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-grp-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
+                  </div>
+                `;
+              })
+              .join('');
+      listWrap.querySelectorAll('[data-toggle-grp-member]').forEach((el) =>
+        el.addEventListener('click', () => togglePick(el.dataset.toggleGrpMember))
+      );
+    };
+
+    const togglePick = (uid) => {
+      const list = new Set(st.selectedIds || []);
+      if (list.has(uid)) list.delete(uid);
+      else list.add(uid);
+      st.selectedIds = Array.from(list);
+      renderGroupCandidates();
+    };
 
     titleEl.textContent = 'Neue Gruppe erstellen';
     body.innerHTML = `
@@ -629,7 +762,7 @@ function renderUserListModal() {
       </div>
       <form id="createGroupForm" style="display:flex;flex-direction:column;gap:11px">
         <div class="form-field">
-          <label class="mini-label">Gruppenname *</label>
+          <label class="mini-label" for="groupTitleInput">Gruppenname *</label>
           <input type="text" id="groupTitleInput" class="input-dark" maxlength="60" placeholder="z. B. Berlin Crew, Spot-Hunt…" value="${esc(st.groupTitle || '')}" required />
         </div>
         <div class="form-field">
@@ -640,52 +773,16 @@ function renderUserListModal() {
             ).join('')}
           </div>
         </div>
-        ${
-          selectedUsers.length > 0
-            ? `<div class="group-selected-chips">
-                ${selectedUsers
-                  .map(
-                    (u) => `<span class="group-member-chip">@${esc(u.username)} <button type="button" data-unpick-member="${esc(u.id)}" aria-label="Entfernen">×</button></span>`
-                  )
-                  .join('')}
-              </div>`
-            : ''
-        }
+        <div id="groupSelectedChipsWrap"></div>
         <div class="form-field">
-          <label class="mini-label">Freunde & Mitglieder auswählen (${selectedUsers.length} gewählt)</label>
+          <label class="mini-label" id="groupSelectedCountLabel" for="userListSearchInput">Freunde & Mitglieder auswählen</label>
           <input type="search" id="userListSearchInput" class="input-dark" placeholder="Freunde oder @Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
         </div>
-        <div style="display:flex;flex-direction:column;gap:7px;max-height:220px;overflow-y:auto">
-          ${
-            candidates.length === 0
-              ? `<div class="muted" style="padding:14px 6px;text-align:center">Keine passenden Nutzer gefunden.</div>`
-              : candidates
-                  .map((u) => {
-                    const picked = selectedSet.has(u.id);
-                    return `
-                      <div class="user-list-row${picked ? ' selected' : ''}">
-                        <div class="user-list-identity" style="cursor:pointer" data-toggle-grp-member="${esc(u.id)}">
-                          ${avatarHtml(u, 'sm')}
-                          <div style="min-width:0">
-                            <div class="user-list-name">
-                              <span>@${esc(u.username)}</span>
-                              ${userRelationBadgeHtml(u.id)}
-                            </div>
-                            <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
-                          </div>
-                        </div>
-                        <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-grp-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
-                      </div>
-                    `;
-                  })
-                  .join('')
-          }
-        </div>
-        <button type="submit" class="btn btn-primary" id="createGroupSubmitBtn" ${selectedUsers.length === 0 ? 'disabled' : ''}>
-          Gruppe erstellen (${selectedUsers.length} ${selectedUsers.length === 1 ? 'Mitglied' : 'Mitglieder'})
-        </button>
+        <div id="userListResults" style="display:flex;flex-direction:column;gap:7px;max-height:220px;overflow-y:auto"></div>
+        <button type="submit" class="btn btn-primary" id="createGroupSubmitBtn">Gruppe erstellen</button>
       </form>
     `;
+    renderGroupCandidates();
 
     body.querySelectorAll('[data-chat-modal-mode]').forEach((btn) =>
       btn.addEventListener('click', () => {
@@ -699,35 +796,13 @@ function renderUserListModal() {
     body.querySelectorAll('[data-grp-color]').forEach((btn) =>
       btn.addEventListener('click', () => {
         st.groupColor = btn.dataset.grpColor;
-        renderUserListModal();
+        body.querySelectorAll('[data-grp-color]').forEach((b) => b.classList.toggle('active', b === btn));
       })
     );
-    const searchInput = byId('userListSearchInput');
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        const pos = e.target.selectionStart;
-        st.query = e.target.value;
-        renderUserListModal();
-        const again = byId('userListSearchInput');
-        if (again) {
-          again.focus();
-          try { again.setSelectionRange(pos, pos); } catch (_) {}
-        }
-      });
-    }
-    const togglePick = (uid) => {
-      const list = new Set(st.selectedIds || []);
-      if (list.has(uid)) list.delete(uid);
-      else list.add(uid);
-      st.selectedIds = Array.from(list);
-      renderUserListModal();
-    };
-    body.querySelectorAll('[data-toggle-grp-member]').forEach((el) =>
-      el.addEventListener('click', () => togglePick(el.dataset.toggleGrpMember))
-    );
-    body.querySelectorAll('[data-unpick-member]').forEach((btn) =>
-      btn.addEventListener('click', () => togglePick(btn.dataset.unpickMember))
-    );
+    byId('userListSearchInput')?.addEventListener('input', (e) => {
+      st.query = e.target.value;
+      renderGroupCandidates();
+    });
 
     byId('createGroupForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -779,78 +854,86 @@ function renderUserListModal() {
       return;
     }
     const existingSet = new Set(conv.participant_ids || []);
-    const selectedSet = new Set(st.selectedIds || []);
-    const q = (st.query || '').trim().toLowerCase();
-    const candidates = sortUsersByFriendship(
-      state.users
-        .filter((u) => !existingSet.has(u.id) && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
-        .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
-    );
+
+    const renderAddList = () => {
+      const selectedSet = new Set(st.selectedIds || []);
+      const q = (st.query || '').trim().toLowerCase();
+      const candidates = sortUsersByFriendship(
+        state.users
+          .filter((u) => !existingSet.has(u.id) && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+          .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+      );
+      const confirmBtn = byId('confirmAddMembersBtn');
+      if (confirmBtn) {
+        confirmBtn.disabled = selectedSet.size === 0;
+        confirmBtn.textContent = `Hinzufügen (${selectedSet.size})`;
+      }
+      const listWrap = byId('userListResults');
+      if (!listWrap) return;
+      listWrap.innerHTML =
+        candidates.length === 0
+          ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine weiteren Nutzer zum Hinzufügen verfügbar.</div>`
+          : candidates
+              .map((u) => {
+                const picked = selectedSet.has(u.id);
+                return `
+                  <div class="user-list-row${picked ? ' selected' : ''}">
+                    <div class="user-list-identity" style="cursor:pointer" data-toggle-add-member="${esc(u.id)}">
+                      ${avatarHtml(u, 'sm')}
+                      <div style="min-width:0">
+                        <div class="user-list-name">
+                          <span>@${esc(u.username)}</span>
+                          ${userRelationBadgeHtml(u.id)}
+                        </div>
+                        <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-add-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
+                  </div>
+                `;
+              })
+              .join('');
+      listWrap.querySelectorAll('[data-toggle-add-member]').forEach((el) =>
+        el.addEventListener('click', () => {
+          const uid = el.dataset.toggleAddMember;
+          const set = new Set(st.selectedIds || []);
+          if (set.has(uid)) set.delete(uid);
+          else set.add(uid);
+          st.selectedIds = Array.from(set);
+          renderAddList();
+        })
+      );
+    };
 
     titleEl.textContent = `Mitglieder hinzufügen · ${conv.title || 'Gruppe'}`;
     body.innerHTML = `
       <div class="form-field" style="margin-bottom:10px">
         <input type="search" id="userListSearchInput" class="input-dark" placeholder="Freunde oder @Nutzername suchen…" value="${esc(st.query || '')}" autocomplete="off" />
       </div>
-      <div style="display:flex;flex-direction:column;gap:7px;max-height:280px;overflow-y:auto;margin-bottom:12px">
-        ${
-          candidates.length === 0
-            ? `<div class="muted" style="padding:18px 6px;text-align:center">Keine weiteren Nutzer zum Hinzufügen verfügbar.</div>`
-            : candidates
-                .map((u) => {
-                  const picked = selectedSet.has(u.id);
-                  return `
-                    <div class="user-list-row${picked ? ' selected' : ''}">
-                      <div class="user-list-identity" style="cursor:pointer" data-toggle-add-member="${esc(u.id)}">
-                        ${avatarHtml(u, 'sm')}
-                        <div style="min-width:0">
-                          <div class="user-list-name">
-                            <span>@${esc(u.username)}</span>
-                            ${userRelationBadgeHtml(u.id)}
-                          </div>
-                          <div class="user-list-sub">${getFollowerCount(u.id)} Follower${u.bio ? ` · ${esc(u.bio)}` : ''}</div>
-                        </div>
-                      </div>
-                      <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : 'btn-ghost'}" data-toggle-add-member="${esc(u.id)}">${picked ? '✓ Gewählt' : '+ Hinzufügen'}</button>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div id="userListResults" style="display:flex;flex-direction:column;gap:7px;max-height:280px;overflow-y:auto;margin-bottom:12px"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button type="button" class="btn btn-ghost" data-close-modal="userListModal">Abbrechen</button>
-        <button type="button" class="btn btn-primary" id="confirmAddMembersBtn" ${selectedSet.size === 0 ? 'disabled' : ''}>Hinzufügen (${selectedSet.size})</button>
+        <button type="button" class="btn btn-primary" id="confirmAddMembersBtn" disabled>Hinzufügen (0)</button>
       </div>
     `;
+    renderAddList();
     body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('userListModal').classList.add('hidden'));
-    const searchInput = byId('userListSearchInput');
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        const pos = e.target.selectionStart;
-        st.query = e.target.value;
-        renderUserListModal();
-        const again = byId('userListSearchInput');
-        if (again) {
-          again.focus();
-          try { again.setSelectionRange(pos, pos); } catch (_) {}
-        }
-      });
-    }
-    body.querySelectorAll('[data-toggle-add-member]').forEach((el) =>
-      el.addEventListener('click', () => {
-        const uid = el.dataset.toggleAddMember;
-        const set = new Set(st.selectedIds || []);
-        if (set.has(uid)) set.delete(uid);
-        else set.add(uid);
-        st.selectedIds = Array.from(set);
-        renderUserListModal();
-      })
-    );
+    byId('userListSearchInput')?.addEventListener('input', (e) => {
+      st.query = e.target.value;
+      renderAddList();
+    });
     byId('confirmAddMembersBtn')?.addEventListener('click', async () => {
+      const btn = byId('confirmAddMembersBtn');
+      const curVer = Number(conv.current_key_version || 0);
+      if (curVer > 0 && (!state.e2ee.unlocked || !state.e2ee.privateKey)) {
+        byId('userListModal').classList.add('hidden');
+        openE2eeUnlockModal(state.currentUser?.encrypted_private_key ? 'unlock' : 'setup');
+        toast('Bitte entsperre zuerst deinen E2EE-Schlüssel, damit neue Mitglieder den Gruppenschlüssel erhalten.', true);
+        return;
+      }
+      if (btn) btn.disabled = true;
       try {
         let keyEnvelopes = null;
-        const curVer = Number(conv.current_key_version || 0);
         if (curVer > 0 && state.e2ee.unlocked && state.e2ee.privateKey && conv.my_key_envelopes?.[String(curVer)]) {
           const newUsers = (st.selectedIds || []).map(getUser).filter((u) => u && u.public_key);
           if (newUsers.length > 0) {
@@ -872,7 +955,104 @@ function renderUserListModal() {
         byId('userListModal').classList.add('hidden');
         applyBootstrap(res.state);
         toast(`${(res.added || []).length} Mitglied(er) hinzugefügt.`);
-      } catch (err) { toast(err.message, true); }
+      } catch (err) {
+        toast(err.message, true);
+        if (btn) btn.disabled = false;
+      }
+    });
+  } else if (st.mode === 'shareProfile') {
+    const sharedUser = getUser(st.sharedUserId);
+    if (!sharedUser) {
+      byId('userListModal').classList.add('hidden');
+      return;
+    }
+    const renderShareTargets = () => {
+      const listWrap = byId('userListResults');
+      if (!listWrap) return;
+      const q = (st.query || '').trim().toLowerCase();
+      const myGroups = state.conversations.filter(
+        (c) => c.is_group && c.participant_ids.includes(state.activeUserId) && (!q || (c.title || '').toLowerCase().includes(q))
+      );
+      const candidates = sortUsersByFriendship(
+        state.users
+          .filter((u) => u.id !== state.activeUserId && u.id !== sharedUser.id && !isUserBlocked(u.id) && u.allow_dms !== 'NONE')
+          .filter((u) => !q || u.username.toLowerCase().includes(q) || (u.bio || '').toLowerCase().includes(q))
+      );
+      if (myGroups.length === 0 && candidates.length === 0) {
+        listWrap.innerHTML = `<div class="muted" style="padding:18px 6px;text-align:center">Keine passenden Kontakte oder Gruppen verfügbar.</div>`;
+        return;
+      }
+      listWrap.innerHTML =
+        myGroups
+          .map(
+            (g) => `
+              <div class="user-list-row">
+                <div class="user-list-identity">
+                  ${groupAvatarHtml(g, 'sm')}
+                  <div style="min-width:0">
+                    <div class="user-list-name"><span>${esc(g.title || 'Gruppe')}</span><span class="group-tag-pill">Gruppe</span></div>
+                    <div class="user-list-sub">${g.participant_ids.length} Mitglieder</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-send-prof-conv="${esc(g.id)}">Senden</button>
+              </div>
+            `
+          )
+          .join('') +
+        candidates
+          .map(
+            (u) => `
+              <div class="user-list-row">
+                <div class="user-list-identity">
+                  ${avatarHtml(u, 'sm')}
+                  <div style="min-width:0">
+                    <div class="user-list-name"><span>@${esc(u.username)}</span>${userRelationBadgeHtml(u.id)}</div>
+                    <div class="user-list-sub">${getFollowerCount(u.id)} Follower</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-send-prof-user="${esc(u.id)}">Senden</button>
+              </div>
+            `
+          )
+          .join('');
+      const dispatchShare = async (btn, opts) => {
+        btn.disabled = true;
+        try {
+          const res = await sendChatMessage({
+            ...opts,
+            plaintext: `Profil-Empfehlung: @${sharedUser.username}`
+          });
+          byId('userListModal').classList.add('hidden');
+          state.draftChatRecipientId = null;
+          state.activeConversationId = res.conversation_id;
+          state.mobileThreadOpen = true;
+          applyBootstrap(res.state);
+          switchView('messages');
+          toast(`@${sharedUser.username} im Chat geteilt.`);
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      };
+      listWrap.querySelectorAll('[data-send-prof-conv]').forEach((btn) =>
+        btn.addEventListener('click', () => dispatchShare(btn, { conversationId: btn.dataset.sendProfConv }))
+      );
+      listWrap.querySelectorAll('[data-send-prof-user]').forEach((btn) =>
+        btn.addEventListener('click', () => dispatchShare(btn, { recipientId: btn.dataset.sendProfUser }))
+      );
+    };
+
+    titleEl.textContent = `@${sharedUser.username} teilen`;
+    body.innerHTML = `
+      <div class="form-field" style="margin-bottom:10px">
+        <input type="search" id="userListSearchInput" class="input-dark" placeholder="Kontakt oder Gruppe suchen…" value="${esc(st.query || '')}" autocomplete="off" />
+      </div>
+      <div id="userListResults" style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto"></div>
+    `;
+    renderShareTargets();
+    byId('userListSearchInput')?.addEventListener('input', (e) => {
+      st.query = e.target.value;
+      renderShareTargets();
     });
   }
 }
@@ -884,8 +1064,8 @@ function isArtworkHiddenBySafety(aw) {
 }
 
 function getSpotArtworks(spotId) {
-  return state.artworks
-    .filter((a) => a.spot_id === spotId && !isArtworkHiddenBySafety(a))
+  return (state.indexes.artworksBySpot.get(spotId) || [])
+    .filter((a) => !isArtworkHiddenBySafety(a))
     .sort((a, b) => b.captured_at.localeCompare(a.captured_at) || b.created_at.localeCompare(a.created_at));
 }
 
@@ -1041,6 +1221,44 @@ function chatTrustBadgeHtml(user) {
   return `<span class="trust-badge pending" title="Neues Konto: E2EE-Chat nach Bewährung (14 Tage + Interaktionen) oder Einladung">E2EE-Chat noch gesperrt</span>`;
 }
 
+function updateUnreadBadges() {
+  const desktopBadge = byId('unreadBadge');
+  const mobileBadge = byId('mobileUnreadBadge');
+  if (!isSignedIn() || !isMyChatTrusted()) {
+    desktopBadge?.classList.add('hidden');
+    mobileBadge?.classList.add('hidden');
+    return;
+  }
+  const totalUnread = getMyConversations().reduce((sum, c) => sum + c.unread, 0);
+  if (desktopBadge) {
+    desktopBadge.textContent = String(totalUnread);
+    desktopBadge.classList.toggle('hidden', totalUnread === 0);
+  }
+  if (mobileBadge) {
+    mobileBadge.textContent = String(totalUnread);
+    mobileBadge.classList.toggle('hidden', totalUnread === 0);
+  }
+}
+
+function flushDirtyView(viewName) {
+  if (!state.dirtyViews.has(viewName)) return;
+  state.dirtyViews.delete(viewName);
+  if (viewName === 'map') {
+    renderMapFilters();
+    updateTransitMapLayers();
+    renderMapPins();
+    renderMapSpotStrip();
+  } else if (viewName === 'explore') {
+    renderExplore();
+  } else if (viewName === 'messages') {
+    renderMessages();
+  } else if (viewName === 'profile') {
+    renderProfile();
+  } else if (viewName === 'guide') {
+    renderGuideView();
+  }
+}
+
 function applyBootstrap(data) {
   state.currentUser = data.currentUser || null;
   state.activeUserId = data.currentUser ? data.currentUser.id : null;
@@ -1061,21 +1279,18 @@ function applyBootstrap(data) {
   state.savedArtworks = data.saved_artworks || [];
   state.follows = data.follows || [];
   state.mutedConversationIds = data.muted_conversation_ids || [];
-  state.myChatInvites = data.my_chat_invites || [];
   state.safety = data.safety || { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
   state.facets = data.facets || { styles: [], surfaces: [], statuses: [] };
 
+  rebuildStateIndexes();
+  state.lastTransitGeoKey = '';
+
   renderTopbar();
-  renderMapFilters();
-  updateTransitMapLayers();
-  renderMapPins();
-  renderMapSpotStrip();
+  updateUnreadBadges();
+  ['map', 'explore', 'messages', 'profile', 'guide'].forEach((v) => state.dirtyViews.add(v));
+  flushDirtyView(state.activeView);
   if (state.drawerMode) renderActiveDrawer();
   if (state.lightbox.open) renderLightbox();
-  renderExplore();
-  renderMessages();
-  renderProfile();
-  if (state.activeView === 'guide') renderGuideView();
   syncE2eeSessionAndDecrypt();
 }
 
@@ -1168,7 +1383,7 @@ async function syncE2eeSessionAndDecrypt() {
   let anyChanged = fpUpdated;
 
   for (const m of state.messages) {
-    if (!m.is_encrypted || state.e2ee.decryptedMap.has(m.id)) continue;
+    if (!m.is_encrypted || state.e2ee.decryptedMap.has(m.id) || state.e2ee.failedMap.has(m.id)) continue;
     const conv = convById.get(m.conversation_id);
     const keyVer = Number(m.key_version || conv?.current_key_version || 1);
     const wrapped = conv?.my_key_envelopes?.[String(keyVer)];
@@ -1191,8 +1406,10 @@ async function syncE2eeSessionAndDecrypt() {
   }
 
   if (anyChanged && runId === e2eeDecryptRunId) {
-    if (state.activeView === 'messages' || byId('dmConversationList')) renderMessages();
+    if (state.activeView === 'messages') renderMessages();
+    else state.dirtyViews.add('messages');
     if (state.activeView === 'profile' && state.profileTab === 'safety') renderProfile();
+    else state.dirtyViews.add('profile');
   }
 }
 
@@ -1260,9 +1477,10 @@ async function ensureConversationAesKeyReady(convId, recipientId) {
 async function sendChatMessage({ conversationId = null, recipientId = null, plaintext = '', sharedArtworkId = null }) {
   const cleanText = String(plaintext || '').trim();
   const conv = conversationId ? state.conversations.find((c) => c.id === conversationId) : null;
+  const requiresE2ee = Boolean(conv && Number(conv.current_key_version || 0) > 0);
 
-  // Never downgrade an already encrypted chat if the user hasn't unlocked their key yet!
-  if (conv && Number(conv.current_key_version || 0) > 0 && !state.e2ee.unlocked && cleanText) {
+  // Niemals einen bereits E2EE-verschlüsselten Chat auf Klartext herabstufen!
+  if (requiresE2ee && !state.e2ee.unlocked) {
     openE2eeUnlockModal(state.currentUser?.encrypted_private_key ? 'unlock' : 'setup');
     throw new Error('Bitte entsperre zuerst deinen Chat-Schlüssel, um verschlüsselt zu schreiben.');
   }
@@ -1276,7 +1494,7 @@ async function sendChatMessage({ conversationId = null, recipientId = null, plai
     key_version: 0
   };
 
-  if (cleanText) {
+  if (cleanText || requiresE2ee) {
     const keyCtx = await ensureConversationAesKeyReady(conversationId, recipientId);
     if (keyCtx && keyCtx.aesKey) {
       const ciphertext = await window.SprayMapE2EE.encryptMessage(keyCtx.aesKey, cleanText, keyCtx.conversationId, keyCtx.keyVersion);
@@ -1288,6 +1506,8 @@ async function sendChatMessage({ conversationId = null, recipientId = null, plai
         is_encrypted: true,
         key_version: keyCtx.keyVersion
       };
+    } else if (requiresE2ee) {
+      throw new Error('E2EE-Schlüssel für diesen Chat fehlt oder konnte nicht entschlüsselt werden — Versand abgebrochen (kein Klartext-Fallback).');
     }
   }
 
@@ -1299,10 +1519,10 @@ async function sendChatMessage({ conversationId = null, recipientId = null, plai
 }
 
 async function rotateGroupKeyAfterRemoval(convId) {
-  if (!hasE2eeSupport() || !state.e2ee.unlocked || !state.e2ee.privateKey) return;
+  if (!hasE2eeSupport() || !state.e2ee.unlocked || !state.e2ee.privateKey) return false;
   const conv = state.conversations.find((c) => c.id === convId && c.is_group);
-  if (!conv || Number(conv.current_key_version || 0) === 0) return;
-  if (!canEncryptForParticipants(conv.participant_ids)) return;
+  if (!conv || Number(conv.current_key_version || 0) === 0) return false;
+  if (!canEncryptForParticipants(conv.participant_ids)) return false;
   try {
     const nextVer = Number(conv.current_key_version || 0) + 1;
     const rawBytes = window.SprayMapE2EE.generateConversationKeyBytes();
@@ -1315,7 +1535,10 @@ async function rotateGroupKeyAfterRemoval(convId) {
     const aesKey = await window.SprayMapE2EE.importConversationAesKey(rawBytes);
     window.SprayMapE2EE.cacheConversationAesKey(conv.id, nextVer, aesKey);
     applyBootstrap(res.state);
-  } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function openE2eeUnlockModal(mode = 'unlock') {
@@ -1402,15 +1625,19 @@ function openE2eeSeparatePassphraseModal() {
   const body = byId('confirmBody');
   body.innerHTML = `
     <p class="muted" style="margin-bottom:12px">
-      Lege ein separates Passwort ausschließlich für deinen lokalen E2EE-Schlüssel-Tresor fest. Dieses Passwort wird <strong>niemals</strong> an den Server übertragen — dadurch bleibt dein Tresor selbst bei einem kompromittierten Server unknackbar. Merke es dir gut (keine Wiederherstellung).
+      Lege ein separates Passwort ausschließlich für deinen lokalen E2EE-Schlüssel-Tresor fest. Das neue Tresor-Passwort wird <strong>niemals</strong> an den Server übertragen — dadurch bleibt dein Tresor selbst bei einem kompromittierten Server unknackbar. Merke es dir gut (keine Wiederherstellung).
     </p>
     <form id="e2eeRewrapForm" style="display:flex;flex-direction:column;gap:11px">
       <div class="form-field">
-        <label class="mini-label">Aktuelles Tresor-Passwort (Standard: dein Login-Passwort) *</label>
+        <label class="mini-label" for="e2eeAccountLoginPw">Dein aktuelles Account-Login-Passwort (zur Bestätigung) *</label>
+        <input type="password" id="e2eeAccountLoginPw" class="input-dark" autocomplete="current-password" required />
+      </div>
+      <div class="form-field">
+        <label class="mini-label" for="e2eeOldVaultPw">Aktuelles Tresor-Passwort (Standard: dein Login-Passwort) *</label>
         <input type="password" id="e2eeOldVaultPw" class="input-dark" autocomplete="current-password" required />
       </div>
       <div class="form-field">
-        <label class="mini-label">Neues separates Tresor-Passwort (mind. 8 Zeichen) *</label>
+        <label class="mini-label" for="e2eeNewVaultPw">Neues separates Tresor-Passwort (mind. 8 Zeichen) *</label>
         <input type="password" id="e2eeNewVaultPw" class="input-dark" minlength="8" autocomplete="new-password" required />
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
@@ -1422,6 +1649,7 @@ function openE2eeSeparatePassphraseModal() {
   body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
   byId('e2eeRewrapForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const accountPw = byId('e2eeAccountLoginPw').value;
     const oldPw = byId('e2eeOldVaultPw').value;
     const newPw = byId('e2eeNewVaultPw').value;
     const btn = byId('e2eeRewrapSubmitBtn');
@@ -1433,7 +1661,7 @@ function openE2eeSeparatePassphraseModal() {
       const rw = await window.SprayMapE2EE.rewrapPrivateKeyVault(state.currentUser.encrypted_private_key, oldPw, newPw);
       const res = await api('/api/users/me/vault', {
         method: 'POST',
-        body: JSON.stringify({ encrypted_private_key: rw.encryptedPrivateKey })
+        body: JSON.stringify({ account_password: accountPw, encrypted_private_key: rw.encryptedPrivateKey })
       });
       await window.SprayMapE2EE.storePrivateKey(state.activeUserId, rw.nonExtractablePrivateKey);
       state.e2ee.privateKey = rw.nonExtractablePrivateKey;
@@ -1450,7 +1678,7 @@ function openE2eeSeparatePassphraseModal() {
     }
   });
   byId('confirmModal').classList.remove('hidden');
-  setTimeout(() => byId('e2eeOldVaultPw')?.focus(), 40);
+  setTimeout(() => byId('e2eeAccountLoginPw')?.focus(), 40);
 }
 
 function isModeratorUser() {
@@ -1464,7 +1692,9 @@ function isAdminUser() {
 function hasMapConsent() {
   if (state.sessionMapConsent) return true;
   try {
-    return window.localStorage.getItem(MAP_CONSENT_KEY) === 'granted';
+    const granted = window.localStorage.getItem(MAP_CONSENT_KEY) === 'granted';
+    if (granted) state.mapConsentPersistent = true;
+    return granted;
   } catch (_) {
     return false;
   }
@@ -1478,6 +1708,7 @@ function updateMapConsentGateUI() {
 
 function grantMapConsent(persist = true) {
   state.sessionMapConsent = true;
+  state.mapConsentPersistent = Boolean(persist);
   if (persist) {
     try {
       window.localStorage.setItem(MAP_CONSENT_KEY, 'granted');
@@ -1487,15 +1718,26 @@ function grantMapConsent(persist = true) {
   if (!state.map && !state.useFallbackMap) {
     initMap();
   }
-  toast(persist ? 'Interaktive Karte geladen (Einwilligung gespeichert).' : 'Interaktive Karte für diese Sitzung geladen.');
+  toast(persist ? 'Interaktive Karte geladen (Einwilligung gespeichert).' : 'Interaktive Karte für diese Sitzung geladen (ohne lokale Speicherung).');
 }
 
 function revokeMapConsent() {
   state.sessionMapConsent = false;
+  state.mapConsentPersistent = false;
+  clearTimeout(osmCacheSaveTimer);
+  clearTimeout(state.mapFallbackTimer);
+  state.mapFallbackTimer = null;
   try {
     window.localStorage.removeItem(MAP_CONSENT_KEY);
+    window.localStorage.removeItem(OSM_CACHE_KEY);
   } catch (_) {}
   abortActiveOsmFetches();
+  state.osmFetchedCells.clear();
+  for (const entry of state.mapMarkerMap.values()) {
+    try { entry.marker.remove(); } catch (_) {}
+  }
+  state.mapMarkerMap.clear();
+  state.mapMarkers = [];
   if (state.map) {
     try { state.map.remove(); } catch (_) {}
     state.map = null;
@@ -1506,8 +1748,9 @@ function revokeMapConsent() {
     state.miniMap = null;
     state.miniMapMarker = null;
   }
+  state.lastTransitGeoKey = '';
   updateMapConsentGateUI();
-  toast('Karten-Einwilligung widerrufen. Es werden keine externen Kartendienste mehr geladen.');
+  toast('Karten-Einwilligung widerrufen & lokaler Karten-Cache gelöscht.');
 }
 
 // ==================== INIT ====================
@@ -1574,8 +1817,11 @@ function loadOsmCacheFromStorage() {
 
 let osmCacheSaveTimer = null;
 function scheduleSaveOsmCache() {
+  // TDDDG § 25: Bei „Nur für diese Sitzung“ KEINE dauerhafte Speicherung in localStorage!
+  if (!state.mapConsentPersistent) return;
   clearTimeout(osmCacheSaveTimer);
   osmCacheSaveTimer = setTimeout(() => {
+    if (!state.mapConsentPersistent) return;
     try {
       const allLines = Array.from(state.osmTransitLines.values());
       const payload = {
@@ -1988,6 +2234,8 @@ function initMap() {
     map.addControl(new window.maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 
     map.on('load', () => {
+      clearTimeout(state.mapFallbackTimer);
+      state.mapFallbackTimer = null;
       state.mapStyleLoaded = true;
       setupTransitMapLayers();
       renderMapPins();
@@ -2023,8 +2271,9 @@ function initMap() {
       if (!state.mapStyleLoaded) activateFallbackMap();
     });
 
-    setTimeout(() => {
-      if (!state.mapStyleLoaded) activateFallbackMap();
+    clearTimeout(state.mapFallbackTimer);
+    state.mapFallbackTimer = setTimeout(() => {
+      if (!state.mapStyleLoaded && state.map === map) activateFallbackMap();
     }, 4500);
 
     state.map = map;
@@ -2167,7 +2416,6 @@ function updateTransitMapLayers() {
   if (!state.map || !state.mapStyleLoaded) return;
   const src = state.map.getSource('transit-lines');
   if (!src) return;
-  src.setData(buildTransitGeoJson());
 
   const zoom = state.map.getZoom();
   const showLines =
@@ -2178,6 +2426,14 @@ function updateTransitMapLayers() {
   ['transit-lines-casing', 'transit-lines-core', 'transit-lines-hit'].forEach((layerId) => {
     if (state.map.getLayer(layerId)) state.map.setLayoutProperty(layerId, 'visibility', vis);
   });
+
+  if (!showLines) return;
+  const focused = getFocusedTransitLines();
+  const geoKey = `${state.mapFilters.style === 'Train' ? 1 : 0}|${state.drawerMode === 'TRANSIT' ? state.selectedTransitLineId || '' : ''}|${focused.map((l) => l.id).join(',')}`;
+  if (geoKey !== state.lastTransitGeoKey) {
+    state.lastTransitGeoKey = geoKey;
+    src.setData(buildTransitGeoJson());
+  }
 }
 
 function activateFallbackMap() {
@@ -2247,6 +2503,15 @@ function clusterSpotItems(items) {
   return output;
 }
 
+function isPointInPaddedBounds(bounds, lng, lat, padRatio = 0.25) {
+  if (!bounds) return true;
+  const sw = bounds.getSouthWest();
+  const ne = bounds.getNorthEast();
+  const dLat = Math.max(0.02, (ne.lat - sw.lat) * padRatio);
+  const dLng = Math.max(0.02, (ne.lng - sw.lng) * padRatio);
+  return lat >= sw.lat - dLat && lat <= ne.lat + dLat && lng >= sw.lng - dLng && lng <= ne.lng + dLng;
+}
+
 function renderMapPins() {
   const filtered = getFilteredSpotsForMap();
   if (state.useFallbackMap) {
@@ -2255,37 +2520,46 @@ function renderMapPins() {
   }
   if (!state.map) return;
 
-  for (const m of state.mapMarkers) m.remove();
-  state.mapMarkers = [];
-
   const zoom = state.map.getZoom();
+  const bounds = state.map.getBounds();
+  const nextKeys = new Set();
 
-  // 1. Spots & Clusters
-  const clustered = clusterSpotItems(filtered);
+  const ensureMarker = (key, lngLat, anchor, buildEl) => {
+    nextKeys.add(key);
+    const existing = state.mapMarkerMap.get(key);
+    if (existing) {
+      if (existing.lng !== lngLat[0] || existing.lat !== lngLat[1]) {
+        existing.marker.setLngLat(lngLat);
+        existing.lng = lngLat[0];
+        existing.lat = lngLat[1];
+      }
+      return;
+    }
+    const el = buildEl();
+    const marker = new window.maplibregl.Marker({ element: el, anchor }).setLngLat(lngLat).addTo(state.map);
+    state.mapMarkerMap.set(key, { marker, lng: lngLat[0], lat: lngLat[1] });
+  };
+
+  // 1. Spots & Clusters (Viewport-gecullt + Marker-Reconciliation ohne DOM-Flackern)
+  const visibleSpots = filtered.filter((item) => isPointInPaddedBounds(bounds, item.spot.lng, item.spot.lat, 0.35));
+  const clustered = clusterSpotItems(visibleSpots);
   for (const entry of clustered) {
     if (entry.type === 'CLUSTER') {
-      const el = createClusterElement(entry);
-      const marker = new window.maplibregl.Marker({ element: el, anchor: 'center' })
-        .setLngLat([entry.lng, entry.lat])
-        .addTo(state.map);
-      state.mapMarkers.push(marker);
+      const key = `cl:${entry.items.map((x) => x.spot.id).sort().join(',')}:${entry.artworkCount}`;
+      ensureMarker(key, [entry.lng, entry.lat], 'center', () => createClusterElement(entry));
     } else {
-      const el = createPinElement(entry.item);
-      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat([entry.item.spot.lng, entry.item.spot.lat])
-        .addTo(state.map);
-      state.mapMarkers.push(marker);
+      const isSel = state.drawerMode === 'SPOT' && state.selectedSpotId === entry.item.spot.id ? 1 : 0;
+      const key = `sp:${entry.item.spot.id}:${entry.item.displayArtwork.id}:${entry.item.displayArtwork.status}:${entry.item.allArtworks.length}:${isSel}`;
+      ensureMarker(key, [entry.item.spot.lng, entry.item.spot.lat], 'bottom', () => createPinElement(entry.item));
     }
   }
 
   // 2. Transit line pins in Train mode (zoom >= TRANSIT_MIN_ZOOM) with pixel collision avoidance
   if (state.mapFilters.style === 'Train' && zoom >= TRANSIT_MIN_ZOOM) {
-    const bounds = state.map.getBounds();
     const placedPts = [];
     const candidateLines = getFocusedTransitLines()
       .map((line) => {
         const segs = line.multiCoordinates && line.multiCoordinates.length ? line.multiCoordinates : line.coordinates ? [line.coordinates] : [];
-        // Pick a representative visible point along the route inside current viewport
         let anchor = null;
         for (const seg of segs) {
           const mid = seg[Math.floor(seg.length / 2)];
@@ -2305,48 +2579,53 @@ function renderMapPins() {
       shownLabels++;
 
       const isSel = state.drawerMode === 'TRANSIT' && (state.selectedTransitLineId === line.id || state.selectedTransitLineId === line.alias_seed_id);
-      const el = document.createElement('div');
-      el.className = `store-pin${isSel ? ' selected' : ''}`;
-      el.innerHTML = `
-        <div class="store-pin-inner">
-          <div class="store-pin-badge" style="background:${safeCssColor(line.color)}">
-            ${esc(line.code)}${count > 0 ? ` · ${count}` : ''}
+      const key = `tr:${line.id}:${count}:${isSel ? 1 : 0}`;
+      ensureMarker(key, anchor, 'bottom', () => {
+        const el = document.createElement('div');
+        el.className = `store-pin${isSel ? ' selected' : ''}`;
+        el.innerHTML = `
+          <div class="store-pin-inner">
+            <div class="store-pin-badge" style="background:${safeCssColor(line.color)}">
+              ${esc(line.code)}${count > 0 ? ` · ${count}` : ''}
+            </div>
+            <div class="store-pin-tip" style="background:${safeCssColor(line.color)}"></div>
           </div>
-          <div class="store-pin-tip" style="background:${safeCssColor(line.color)}"></div>
-        </div>
-      `;
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openTransitLineDrawer(line.id);
+        `;
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openTransitLineDrawer(line.id);
+        });
+        return el;
       });
-      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat(anchor)
-        .addTo(state.map);
-      state.mapMarkers.push(marker);
     }
   }
 
-  // 3. Real Graffiti Shops (only when zoomed in >= STORES_MIN_ZOOM)
+  // 3. Real Graffiti Shops (Viewport-gecullt, nur ab Zoom >= STORES_MIN_ZOOM)
   if (state.mapFilters.showStores && zoom >= STORES_MIN_ZOOM) {
     for (const store of state.stores) {
-      const el = createStorePinElement(store);
-      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat([store.lng, store.lat])
-        .addTo(state.map);
-      state.mapMarkers.push(marker);
+      if (!isPointInPaddedBounds(bounds, store.lng, store.lat, 0.25)) continue;
+      const isSel = state.drawerMode === 'STORE' && state.selectedStoreId === store.id ? 1 : 0;
+      ensureMarker(`st:${store.id}:${isSel}`, [store.lng, store.lat], 'bottom', () => createStorePinElement(store));
     }
   }
 
-  // 4. Legale Halls of Fame (exakt wie Shops: nur ab Zoom >= HALLS_MIN_ZOOM sichtbar)
+  // 4. Legale Halls of Fame (Viewport-gecullt, exakt wie Shops ab Zoom >= HALLS_MIN_ZOOM)
   if (state.mapFilters.showHalls && zoom >= HALLS_MIN_ZOOM) {
     for (const hall of state.halls) {
-      const el = createHallPinElement(hall);
-      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
-        .setLngLat([hall.lng, hall.lat])
-        .addTo(state.map);
-      state.mapMarkers.push(marker);
+      if (!isPointInPaddedBounds(bounds, hall.lng, hall.lat, 0.25)) continue;
+      const isSel = state.drawerMode === 'HOF' && state.selectedHallId === hall.id ? 1 : 0;
+      ensureMarker(`hf:${hall.id}:${isSel}`, [hall.lng, hall.lat], 'bottom', () => createHallPinElement(hall));
     }
   }
+
+  // Nicht mehr sichtbare Marker sauber entfernen
+  for (const [key, entry] of state.mapMarkerMap.entries()) {
+    if (!nextKeys.has(key)) {
+      entry.marker.remove();
+      state.mapMarkerMap.delete(key);
+    }
+  }
+  state.mapMarkers = Array.from(state.mapMarkerMap.values()).map((v) => v.marker);
 }
 
 function createHallPinElement(hall) {
@@ -2411,12 +2690,12 @@ function createClusterElement(cluster) {
 function createPinElement({ spot, allArtworks, displayArtwork }) {
   const el = document.createElement('div');
   const isSelected = state.drawerMode === 'SPOT' && state.selectedSpotId === spot.id;
-  el.className = `spot-pin pin-status-${displayArtwork.status}${isSelected ? ' selected' : ''}`;
+  el.className = `spot-pin pin-status-${safeStatusClass(displayArtwork.status)}${isSelected ? ' selected' : ''}`;
   el.innerHTML = `
     <div class="spot-pin-inner">
       <div style="position:relative;display:inline-block">
         <div class="spot-pin-frame">
-          <img src="${esc(displayArtwork.thumbnail_url)}" alt="${esc(displayArtwork.title)}" />
+          <img src="${esc(safeMediaUrl(displayArtwork.thumbnail_url))}" alt="${esc(displayArtwork.title)}" />
         </div>
         ${allArtworks.length > 1 ? `<span class="spot-pin-history-badge">${allArtworks.length}</span>` : ''}
       </div>
@@ -2714,6 +2993,7 @@ function closeSpotDrawer() {
   state.selectedStoreId = null;
   state.selectedHallId = null;
   state.selectedArtworkId = null;
+  state.replyingToCommentId = null;
   byId('spotDrawer').classList.add('hidden');
   document.querySelector('.map-container-wrap')?.classList.remove('drawer-open');
   updateTransitMapLayers();
@@ -2765,12 +3045,13 @@ function renderHallDrawerContent() {
     </div>
 
     <div class="hof-rules-box">
-      <strong>Hinweis vor Ort:</strong> ${esc(hall.rules || 'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.')}
+      <strong>Hinweis vor Ort (ohne Gewähr):</strong> ${esc(hall.rules || 'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.')}
+      <div class="subtle-meta" style="margin-top:6px">Der rechtliche Freigabe-Status kann sich durch Stadt oder Eigentümer jederzeit ändern — SPRAYMAP übernimmt keine Gewähr für die aktuelle Zulässigkeit vor Ort.</div>
     </div>
 
     <div style="display:flex;flex-direction:column;gap:8px">
       <button type="button" class="btn btn-primary" id="uploadAtHallBtn" style="width:100%">+ Foto an dieser Hall hochladen</button>
-      <a href="${mapsDirUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
+      <a href="${esc(mapsDirUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
         Route in Google Maps öffnen
       </a>
     </div>
@@ -2785,8 +3066,8 @@ function renderHallDrawerContent() {
                 .map(
                   (aw) => `
                 <button class="timeline-node" data-open-hall-aw="${esc(aw.id)}">
-                  <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
-                  <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+                  <img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="${esc(aw.title)}" />
+                  <div class="timeline-date">${esc(formatDateDE(aw.captured_at))}</div>
                   <div class="timeline-status"><span>${esc(aw.title.slice(0, 14))}</span></div>
                 </button>
               `
@@ -2818,13 +3099,19 @@ function renderHallDrawerContent() {
     </div>
 
     <div class="info-box">
-      <div style="font-weight:700;font-size:13px">Fehlt eine Hall oder ein Shop?</div>
-      <p class="muted" style="font-size:12px">Reiche vergessene legale Halls of Fame oder lokale Shops über Submit ein — wir prüfen und ergänzen sie auf der Karte.</p>
-      <div><button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="HOF">+ Hall / Shop einreichen (Submit)</button></div>
+      <div style="font-weight:700;font-size:13px">Fehlt eine Hall oder hat sich der Status geändert?</div>
+      <p class="muted" style="font-size:12px">Reiche fehlende legale Wände, lokale Shops oder Feature-Ideen über Submit ein — oder melde gesperrte/veraltete Einträge direkt ohne Konto.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="HOF">+ Submit</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="reportHallEntryBtn">${SVG.flag}<span>Statusänderung melden</span></button>
+      </div>
     </div>
   `;
 
   byId('uploadAtHallBtn')?.addEventListener('click', () => openUploadModal({ presetHall: hall }));
+  byId('reportHallEntryBtn')?.addEventListener('click', () =>
+    openLegalModal('report', { prefillDetails: `Hall of Fame „${hall.name}“ (${hall.city}, ${hall.address}): ` })
+  );
   container.querySelectorAll('[data-open-hall-aw]').forEach((btn) => btn.addEventListener('click', () => openArtworkOnMap(btn.dataset.openHallAw)));
   container.querySelectorAll('[data-jump-hall]').forEach((btn) => btn.addEventListener('click', () => openHallDrawer(btn.dataset.jumpHall)));
 }
@@ -2849,11 +3136,11 @@ function renderStoreDrawerContent() {
       <p class="muted">${esc(store.description)}</p>
     </div>
 
-    <a href="${mapsDirUrl}" target="_blank" rel="noopener noreferrer" class="gmaps-route-btn">
+    <a href="${esc(mapsDirUrl)}" target="_blank" rel="noopener noreferrer" class="gmaps-route-btn">
       Route in Google Maps öffnen
     </a>
 
-    <a href="${mapsPlaceUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
+    <a href="${esc(mapsPlaceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
       In Google Maps ansehen
     </a>
 
@@ -2886,12 +3173,18 @@ function renderStoreDrawerContent() {
     </div>
 
     <div class="info-box">
-      <div style="font-weight:700;font-size:13px">Fehlt ein Shop oder eine Hall?</div>
-      <p class="muted" style="font-size:12px">Reiche fehlende lokale Läden oder legale Halls of Fame über Submit ein — wir prüfen und schalten sie auf der Karte frei.</p>
-      <div><button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit (Shop / Hall)</button></div>
+      <div style="font-weight:700;font-size:13px">Fehlt ein Shop, eine Hall oder ein Feature?</div>
+      <p class="muted" style="font-size:12px">Reiche lokale Läden, legale Halls oder Feature-Ideen ein — oder melde veraltete Angaben direkt ohne Konto.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="reportStoreEntryBtn">${SVG.flag}<span>Eintrag melden</span></button>
+      </div>
     </div>
   `;
 
+  byId('reportStoreEntryBtn')?.addEventListener('click', () =>
+    openLegalModal('report', { prefillDetails: `Shop-Eintrag „${store.name}“ (${store.city}, ${store.address}): ` })
+  );
   container.querySelectorAll('[data-jump-store]').forEach((btn) => btn.addEventListener('click', () => openStoreDrawer(btn.dataset.jumpStore)));
 }
 
@@ -2943,11 +3236,11 @@ function renderTransitDrawerContent() {
           .map(
             (aw) => `
           <button class="timeline-node${aw.id === artwork.id ? ' selected' : ''}" data-select-aw="${esc(aw.id)}">
-            <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
-            <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+            <img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="${esc(aw.title)}" />
+            <div class="timeline-date">${esc(formatDateDE(aw.captured_at))}</div>
             <div class="timeline-status">
-              <span class="dot-sm dot-${esc(aw.status)}"></span>
-              <span>${statusLabel(aw.status)}</span>
+              <span class="dot-sm dot-${safeStatusClass(aw.status)}"></span>
+              <span>${esc(statusLabel(aw.status))}</span>
             </div>
           </button>
         `
@@ -3025,11 +3318,11 @@ function renderSpotDrawerContent() {
           .map(
             (aw) => `
           <button class="timeline-node${aw.id === artwork.id ? ' selected' : ''}" data-select-aw="${esc(aw.id)}">
-            <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
-            <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+            <img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="${esc(aw.title)}" />
+            <div class="timeline-date">${esc(formatDateDE(aw.captured_at))}</div>
             <div class="timeline-status">
-              <span class="dot-sm dot-${esc(aw.status)}"></span>
-              <span>${statusLabel(aw.status)}</span>
+              <span class="dot-sm dot-${safeStatusClass(aw.status)}"></span>
+              <span>${esc(statusLabel(aw.status))}</span>
             </div>
           </button>
         `
@@ -3078,22 +3371,22 @@ function renderArtworkHeroHtml(artwork, compareTarget) {
         state.compareMode && compareTarget
           ? `
         <div class="compare-wrap">
-          <img src="${esc(compareTarget.image_url)}" alt="Vorher" />
+          <img src="${esc(safeMediaUrl(compareTarget.image_url))}" alt="Vorher" />
           <div class="compare-after-layer" id="compareAfterLayer" style="clip-path: inset(0 ${100 - state.comparePercent}% 0 0)">
-            <img src="${esc(artwork.image_url)}" alt="Nachher" />
+            <img src="${esc(safeMediaUrl(artwork.image_url))}" alt="Nachher" />
           </div>
           <div class="compare-handle" id="compareHandle" style="left:${state.comparePercent}%">
             <div class="compare-knob">↔</div>
           </div>
           <input type="range" min="5" max="95" value="${state.comparePercent}" class="compare-range" id="compareRangeInput" />
-          <span class="compare-label-left">${formatDateDE(artwork.captured_at)}</span>
-          <span class="compare-label-right">${formatDateDE(compareTarget.captured_at)}</span>
+          <span class="compare-label-left">${esc(formatDateDE(artwork.captured_at))}</span>
+          <span class="compare-label-right">${esc(formatDateDE(compareTarget.captured_at))}</span>
         </div>
       `
           : `
-        <img src="${esc(artwork.image_url)}" alt="${esc(artwork.title)}" id="heroClickableImg" fetchpriority="high" decoding="async" />
+        <img src="${esc(safeMediaUrl(artwork.image_url))}" alt="${esc(artwork.title)}" id="heroClickableImg" fetchpriority="high" decoding="async" />
         <div class="hero-badges-top">
-          <span class="status-badge status-${esc(artwork.status)}">${statusLabel(artwork.status)}</span>
+          <span class="status-badge status-${safeStatusClass(artwork.status)}">${esc(statusLabel(artwork.status))}</span>
         </div>
         <button type="button" class="hero-expand-btn" id="heroExpandBtn">Großansicht</button>
       `
@@ -3141,7 +3434,7 @@ function renderArtworkDetailsAndSocialHtml(artwork) {
     <div>
       <div class="artwork-title-row">
         <h3>${esc(artwork.title)}</h3>
-        <span class="subtle-meta">${formatDateDE(artwork.captured_at)}</span>
+        <span class="subtle-meta">${esc(formatDateDE(artwork.captured_at))}</span>
       </div>
       ${artwork.description ? `<p class="muted" style="margin-top:6px">${linkifyUserMentionsHtml(artwork.description)}</p>` : ''}
       <div class="tag-row" style="margin-top:10px">
@@ -3275,6 +3568,7 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
     btn.addEventListener('click', () => {
       state.selectedArtworkId = btn.dataset.selectAw;
       state.compareMode = false;
+      state.replyingToCommentId = null;
       renderActiveDrawer();
     });
   });
@@ -3296,7 +3590,6 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
   container.querySelectorAll('[data-mute-user]').forEach((btn) => btn.addEventListener('click', () => muteUser(btn.dataset.muteUser)));
   container.querySelectorAll('[data-unmute-user]').forEach((btn) => btn.addEventListener('click', () => unmuteUser(btn.dataset.unmuteUser)));
   container.querySelectorAll('[data-block-user]').forEach((btn) => btn.addEventListener('click', () => confirmBlockUser(btn.dataset.blockUser)));
-  container.querySelectorAll('[data-report-user]').forEach((btn) => btn.addEventListener('click', () => openReportModal({ type: 'USER', userId: btn.dataset.reportUser })));
   container.querySelectorAll('[data-report-comment]').forEach((btn) =>
     btn.addEventListener('click', () => openReportModal({ type: 'COMMENT', commentId: btn.dataset.reportComment, artworkId: artwork.id }))
   );
@@ -3327,8 +3620,10 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
     e.preventDefault();
     if (!requireSignedIn('Melde dich an, um Kommentare zu schreiben.')) return;
     const input = byId('newCommentInput');
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     const content = input.value.trim();
     if (!content) return;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const res = await api(`/api/artworks/${encodeURIComponent(artwork.id)}/comments`, {
         method: 'POST',
@@ -3338,6 +3633,7 @@ function wireCommonDrawerHandlers(container, artwork, galleryList) {
       applyBootstrap(res.state);
     } catch (err) {
       toast(err.message, true);
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 }
@@ -3444,16 +3740,16 @@ function renderLightbox() {
 
   byId('lightboxCounter').textContent = `${index + 1} / ${items.length}`;
   byId('lightboxTitle').textContent = aw.title;
-  byId('lightboxImg').src = aw.image_url;
+  byId('lightboxImg').src = safeMediaUrl(aw.image_url);
 
   byId('lightboxPrevBtn').classList.toggle('hidden', items.length <= 1);
   byId('lightboxNextBtn').classList.toggle('hidden', items.length <= 1);
 
   byId('lightboxCaption').innerHTML = `
-    <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
+    <span class="status-badge status-${safeStatusClass(aw.status)}">${esc(statusLabel(aw.status))}</span>
     ${artist ? `<span>${esc(artist.name)}</span>` : ''}
     <span>${esc(line ? `${line.city ? line.city + ' ' : ''}${line.code}` : spot ? spot.address_label : '')}</span>
-    <span>${formatDateDE(aw.captured_at)}</span>
+    <span>${esc(formatDateDE(aw.captured_at))}</span>
     <button type="button" class="btn btn-sm btn-ghost btn-save${savedRec ? ' saved' : ''}" id="lightboxSaveBtn">
       ${savedRec ? SVG.bookmarkFilled : SVG.bookmark}
       <span>${savedRec ? esc(savedRec.list_name) : 'Speichern'}</span>
@@ -3463,7 +3759,7 @@ function renderLightbox() {
 
   const thumbs = byId('lightboxThumbs');
   thumbs.innerHTML = items
-    .map((item, i) => `<button class="lightbox-thumb${i === index ? ' active' : ''}" data-lb-idx="${i}"><img src="${esc(item.thumbnail_url)}" alt="" /></button>`)
+    .map((item, i) => `<button class="lightbox-thumb${i === index ? ' active' : ''}" data-lb-idx="${i}"><img src="${esc(safeMediaUrl(item.thumbnail_url))}" alt="" /></button>`)
     .join('');
   thumbs.querySelectorAll('[data-lb-idx]').forEach((btn) => btn.addEventListener('click', () => { state.lightbox.index = Number(btn.dataset.lbIdx); renderLightbox(); }));
 }
@@ -3748,12 +4044,14 @@ function syncRatingWidgetDom(artworkId, { animateUpTo = 0, saving = false } = {}
       btn.classList.toggle('filled', activeVal >= n);
       btn.classList.toggle('mine', Boolean(myRating && myRating.score >= n));
       btn.setAttribute('aria-checked', myRating && myRating.score === n ? 'true' : 'false');
-      if (animateUpTo > 0 && n <= animateUpTo) {
-        // Trigger clean staggered pop without layout thrash
-        void btn.offsetWidth;
-        btn.classList.add('pop');
-      }
     });
+    if (animateUpTo > 0) {
+      // Genau ein einziger Reflow für alle 5 Sterne statt 5x Layout-Thrash
+      void control.offsetWidth;
+      stars.forEach((btn) => {
+        if (Number(btn.dataset.rate) <= animateUpTo) btn.classList.add('pop');
+      });
+    }
     const summary = control.querySelector('.rating-summary');
     if (summary) {
       summary.classList.remove('is-preview');
@@ -4020,7 +4318,7 @@ function renderExplore() {
     .join('');
 
   byId('exploreStatusPills').innerHTML = ['ALL', ...state.facets.statuses]
-    .map((s) => `<button class="btn-chip${f.status === s ? ' active' : ''}" data-ex-status="${esc(s)}">${s === 'ALL' ? 'Alle' : statusLabel(s)}</button>`)
+    .map((s) => `<button class="btn-chip${f.status === s ? ' active' : ''}" data-ex-status="${esc(s)}">${s === 'ALL' ? 'Alle' : esc(statusLabel(s))}</button>`)
     .join('');
 
   document.querySelectorAll('[data-ex-style]').forEach((b) => b.addEventListener('click', () => { state.exploreFilters.style = b.dataset.exStyle; renderExplore(); }));
@@ -4141,9 +4439,9 @@ function renderArtworkCard(aw) {
   return `
     <article class="art-card" data-open-artwork="${esc(aw.id)}">
       <div class="art-card-img-wrap">
-        <img src="${esc(aw.image_url)}" alt="${esc(aw.title)} — ${esc(aw.style)} Street-Art${locationLabel ? ` (${esc(locationLabel)})` : ''}" loading="lazy" decoding="async" />
+        <img src="${esc(safeMediaUrl(aw.image_url))}" alt="${esc(aw.title)} — ${esc(aw.style)} Street-Art${locationLabel ? ` (${esc(locationLabel)})` : ''}" loading="lazy" decoding="async" />
         <div class="art-card-overlay">
-          <span class="status-badge status-${esc(aw.status)}">${statusLabel(aw.status)}</span>
+          <span class="status-badge status-${safeStatusClass(aw.status)}">${esc(statusLabel(aw.status))}</span>
           ${line ? `<span class="transit-code-badge" style="background:${safeCssColor(line.color)}">${esc(line.code)}</span>` : ''}
         </div>
         <div class="card-action-btns">
@@ -4366,6 +4664,15 @@ function renderMessages() {
             </div>
             ${renderChatTrustCompactHtml('Um den verschlüsselten Chat freizuschalten')}
             <div><button type="button" class="text-link" data-open-guide="manifest">Warum diese Regel? → Leitfaden lesen</button></div>
+            <div class="inline-legal-footer" style="margin-top:4px;padding-top:10px">
+              <button type="button" data-open-legal="privacy">Datenschutz</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" data-open-legal="terms">AGB</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+            </div>
           </div>
         </div>
       </div>
@@ -4516,6 +4823,15 @@ function renderMessages() {
               </div>
             `
             }
+            <div class="inline-legal-footer" style="margin-top:4px;padding-top:10px">
+              <button type="button" data-open-legal="privacy">Datenschutz</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" data-open-legal="terms">AGB</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+            </div>
           </div>
         </div>
       </div>
@@ -4660,6 +4976,13 @@ async function selectConversation(convId) {
 
 function renderActiveThread(convs) {
   const panel = byId('dmThreadPanel');
+  const prevScrollBox = byId('dmMessagesScroll');
+  const prevConvKey = prevScrollBox?.dataset?.convKey || '';
+  const prevScrollTop = prevScrollBox ? prevScrollBox.scrollTop : 0;
+  const wasNearBottom = prevScrollBox
+    ? prevScrollBox.scrollHeight - prevScrollBox.scrollTop - prevScrollBox.clientHeight < 100
+    : true;
+
   const current = state.draftChatRecipientId ? null : convs.find((c) => c.conv.id === state.activeConversationId);
   const draftUser = !current && state.draftChatRecipientId ? getUser(state.draftChatRecipientId) : null;
 
@@ -4670,6 +4993,7 @@ function renderActiveThread(convs) {
 
   const isDraft = Boolean(draftUser);
   const conv = current ? current.conv : null;
+  const nextConvKey = isDraft ? `draft:${draftUser.id}` : `conv:${conv.id}`;
   const isGroup = Boolean(conv && conv.is_group);
   const msgs = current ? current.msgs : [];
   const otherUser = !isGroup ? (current ? current.otherUser : draftUser) : null;
@@ -4682,7 +5006,7 @@ function renderActiveThread(convs) {
   const blockedByMe = !isGroup && otherUser ? isUserBlockedByMe(otherUser.id) : false;
   const sharedArtworksInChat = msgs.map((m) => (m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null)).filter(Boolean);
   const otherFollowers = otherUser ? getFollowerCount(otherUser.id) : 0;
-  const myGroupAdmin = isGroup && (isGroupAdmin(conv) || isModeratorUser());
+  const myGroupAdmin = isGroup && isGroupAdmin(conv);
   const groupMembers = isGroup ? (conv.participant_ids || []).map(getUser).filter(Boolean) : [];
   const participantIdsForE2ee = isGroup
     ? conv.participant_ids || []
@@ -4690,7 +5014,9 @@ function renderActiveThread(convs) {
       ? [state.activeUserId, otherUser.id]
       : [];
   const convKeyVer = Number(conv?.current_key_version || 0);
-  const e2eeActiveNow = (convKeyVer > 0 && state.e2ee.unlocked) || canEncryptForParticipants(participantIdsForE2ee);
+  const e2eeActiveNow =
+    (convKeyVer > 0 && state.e2ee.unlocked && Boolean(conv?.my_key_envelopes?.[String(convKeyVer)])) ||
+    (convKeyVer === 0 && canEncryptForParticipants(participantIdsForE2ee));
   const e2eeLockedForMe = (convKeyVer > 0 || msgs.some((m) => m.is_encrypted)) && !state.e2ee.unlocked;
   const e2eeStatusPill = e2eeActiveNow
     ? `<span class="e2ee-pill" title="Nachrichten werden lokal im Browser Ende-zu-Ende verschlüsselt (ECDH P-256 + AES-256-GCM)">${SVG.lock}<span>E2EE</span></span>`
@@ -4763,7 +5089,7 @@ function renderActiveThread(convs) {
 
     <div class="dm-thread-body-split">
       <div class="dm-thread-main">
-        <div class="dm-messages" id="dmMessagesScroll">
+        <div class="dm-messages" id="dmMessagesScroll" data-conv-key="${esc(nextConvKey)}">
           ${e2eeNoticeBannerHtml}
           ${
             msgs.length === 0
@@ -4776,7 +5102,7 @@ function renderActiveThread(convs) {
                   .map((m) => {
                     const mine = m.sender_id === state.activeUserId;
                     const senderUser = getUser(m.sender_id);
-                    const canDeleteMsg = mine || myGroupAdmin || isModeratorUser();
+                    const canDeleteMsg = mine || myGroupAdmin;
                     const dec = getDecryptedMessageState(m);
                     const sharedAw = m.shared_artwork_id ? getArtwork(m.shared_artwork_id) : null;
                     const sharedSpot = sharedAw && sharedAw.spot_id ? getSpot(sharedAw.spot_id) : null;
@@ -4810,10 +5136,10 @@ function renderActiveThread(convs) {
                           sharedAw
                             ? `
                           <button class="shared-artwork-card" data-jump-shared="${esc(sharedAw.id)}">
-                            <img src="${esc(sharedAw.thumbnail_url)}" alt="${esc(sharedAw.title)}" />
+                            <img src="${esc(safeMediaUrl(sharedAw.thumbnail_url))}" alt="${esc(sharedAw.title)}" />
                             <div class="shared-aw-info">
                               <div class="shared-aw-title">${esc(sharedAw.title)}</div>
-                              <div class="shared-aw-sub">${esc(locText)} · ${statusLabel(sharedAw.status)}</div>
+                              <div class="shared-aw-sub">${esc(locText)} · ${esc(statusLabel(sharedAw.status))}</div>
                             </div>
                           </button>
                         `
@@ -4952,7 +5278,7 @@ function renderActiveThread(convs) {
                 ? `<div class="muted">Noch keine Beiträge geteilt.</div>`
                 : `<div class="dm-media-grid">
                     ${sharedArtworksInChat
-                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
+                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
                       .join('')}
                   </div>`
             }
@@ -4996,7 +5322,7 @@ function renderActiveThread(convs) {
                 ? `<div class="muted">Noch keine Beiträge geteilt.</div>`
                 : `<div class="dm-media-grid">
                     ${sharedArtworksInChat
-                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
+                      .map((aw, idx) => `<button class="dm-media-tile" data-chat-media-idx="${idx}"><img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="${esc(aw.title)}" /><span>${esc(aw.title)}</span></button>`)
                       .join('')}
                   </div>`
             }
@@ -5018,7 +5344,13 @@ function renderActiveThread(convs) {
   `;
 
   const scrollBox = byId('dmMessagesScroll');
-  if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
+  if (scrollBox) {
+    if (prevConvKey !== nextConvKey || wasNearBottom) {
+      scrollBox.scrollTop = scrollBox.scrollHeight;
+    } else {
+      scrollBox.scrollTop = prevScrollTop;
+    }
+  }
 
   byId('threadHeaderUnlockBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openE2eeUnlockModal('unlock'); });
   byId('threadNoticeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
@@ -5061,8 +5393,11 @@ function renderActiveThread(convs) {
     if (isGroup) {
       byId('renameGroupForm')?.addEventListener('submit', async (e) => {
         e.preventDefault();
+        const form = e.currentTarget;
+        const submitBtn = form.querySelector('button[type="submit"]');
         const nextTitle = byId('renameGroupInput')?.value.trim() || '';
         if (nextTitle.length < 2) return toast('Gruppenname braucht mind. 2 Zeichen.', true);
+        if (submitBtn) submitBtn.disabled = true;
         try {
           const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
             method: 'PATCH',
@@ -5070,20 +5405,27 @@ function renderActiveThread(convs) {
           });
           applyBootstrap(res.state);
           toast('Gruppenname aktualisiert.');
-        } catch (err) { toast(err.message, true); }
+        } catch (err) {
+          toast(err.message, true);
+          if (submitBtn) submitBtn.disabled = false;
+        }
       });
       byId('dmAddGroupMemberBtn')?.addEventListener('click', () => openAddGroupMemberModal(conv.id));
       panel.querySelectorAll('[data-remove-grp-member]').forEach((btn) =>
         btn.addEventListener('click', async () => {
           const uid = btn.dataset.removeGrpMember;
+          btn.disabled = true;
           try {
             const res = await api(`/api/conversations/${encodeURIComponent(conv.id)}/members/${encodeURIComponent(uid)}`, {
               method: 'DELETE'
             });
             applyBootstrap(res.state);
-            await rotateGroupKeyAfterRemoval(conv.id);
-            toast('Mitglied entfernt & Gruppenschlüssel aktualisiert.');
-          } catch (err) { toast(err.message, true); }
+            const rotated = await rotateGroupKeyAfterRemoval(conv.id);
+            toast(rotated ? 'Mitglied entfernt & Gruppenschlüssel rotiert.' : 'Mitglied entfernt.');
+          } catch (err) {
+            toast(err.message, true);
+            btn.disabled = false;
+          }
         })
       );
       byId('dmLeaveGroupBtn')?.addEventListener('click', () =>
@@ -5102,9 +5444,14 @@ function renderActiveThread(convs) {
 
   byId('dmComposerForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const form = e.currentTarget;
+    if (form.dataset.submitting === '1') return;
     const input = byId('dmMessageInput');
+    const submitBtn = form.querySelector('button[type="submit"]');
     const body = input.value.trim();
     if (!body) return;
+    form.dataset.submitting = '1';
+    if (submitBtn) submitBtn.disabled = true;
     input.value = '';
     try {
       const res = await sendChatMessage({
@@ -5118,6 +5465,9 @@ function renderActiveThread(convs) {
     } catch (err) {
       input.value = body;
       toast(err.message, true);
+    } finally {
+      delete form.dataset.submitting;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 }
@@ -5135,8 +5485,8 @@ function openUserProfile(userId, { fromPopState = false } = {}) {
   state.profileUserId = userId;
   const ownCount = state.artworks.filter((aw) => isOwnArtwork(aw, userId)).length;
   state.profileTab = ownCount > 0 ? 'own' : 'found';
+  state.dirtyViews.add('profile');
   switchView('profile', { skipHistory: true });
-  renderProfile();
 
   if (!fromPopState && window.history?.pushState) {
     try {
@@ -5185,19 +5535,10 @@ function openForeignProfileOptionsModal(user) {
       openChatLockedModal('Um Profile im Chat zu teilen');
       return;
     }
-    const recipient = state.users.find((u) => u.id !== state.activeUserId && u.id !== user.id && !isUserBlocked(u.id));
-    if (!recipient) return toast('Kein Chat-Empfänger verfügbar.', true);
-    sendChatMessage({
-      recipientId: recipient.id,
-      plaintext: `Profil-Empfehlung: @${user.username}`
-    }).then((res) => {
-      state.draftChatRecipientId = null;
-      state.activeConversationId = res.conversation_id;
-      state.mobileThreadOpen = true;
-      applyBootstrap(res.state);
-      switchView('messages');
-      toast('Profil im Chat geteilt.');
-    }).catch((err) => toast(err.message, true));
+    state.openUserListModalState = { mode: 'shareProfile', sharedUserId: user.id, query: '' };
+    renderUserListModal();
+    byId('userListModal').classList.remove('hidden');
+    setTimeout(() => byId('userListSearchInput')?.focus(), 40);
   });
 
   byId('optMuteProfileBtn').addEventListener('click', () => {
@@ -5723,19 +6064,24 @@ function confirmDeleteAccount() {
         <input type="checkbox" id="deleteAccountUploadsCheck" checked />
         <span>Auch alle meine hochgeladenen Fotos & Bilddateien endgültig löschen</span>
       </label>
+      <p class="subtle-meta" style="margin-top:-6px">
+        Hinweis: Wenn du den Haken entfernst, bleiben deine Fotos anonym ohne Kontoverknüpfung im öffentlichen Archiv erhalten. Freiwillige Kontaktangaben aus Submit-Einreichungen und Meldungen werden in jedem Fall gelöscht bzw. anonymisiert.
+      </p>
       <div>
         <label class="mini-label">Passwort zur Bestätigung *</label>
         <input type="password" id="deleteAccountPassword" class="input-dark" required autocomplete="current-password" />
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
-        <button type="submit" class="btn btn-danger">Konto löschen</button>
+        <button type="submit" class="btn btn-danger" id="confirmDeleteAccountBtn">Konto löschen</button>
       </div>
     </form>
   `;
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
   byId('confirmDeleteAccountForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const btn = byId('confirmDeleteAccountBtn');
+    if (btn) btn.disabled = true;
     try {
       const prevUid = state.activeUserId;
       const res = await api('/api/users/me', {
@@ -5755,6 +6101,7 @@ function confirmDeleteAccount() {
       toast('Konto und Daten wurden dauerhaft gelöscht.');
     } catch (err) {
       toast(err.message, true);
+      if (btn) btn.disabled = false;
     }
   });
   byId('confirmModal').classList.remove('hidden');
@@ -5791,16 +6138,20 @@ async function startOrOpenChatWith(recipientId) {
 
 // ==================== GLOBAL SEARCH ====================
 let searchTimer = null;
+let globalSearchSeq = 0;
 function handleGlobalSearchInput(value) {
   clearTimeout(searchTimer);
   const dropdown = byId('searchDropdown');
   if (!value.trim()) {
+    globalSearchSeq++;
     dropdown.classList.add('hidden');
     return;
   }
+  const reqSeq = ++globalSearchSeq;
   searchTimer = setTimeout(async () => {
     try {
       const data = await api(`/api/search?q=${encodeURIComponent(value.trim())}`);
+      if (reqSeq !== globalSearchSeq) return;
       const q = value.trim().toLowerCase();
       const osmMatches = Array.from(state.osmTransitLines.values())
         .filter((l) => l.code.toLowerCase().includes(q) || l.name.toLowerCase().includes(q) || (l.operator || '').toLowerCase().includes(q))
@@ -5809,7 +6160,7 @@ function handleGlobalSearchInput(value) {
       const mergedLines = [...(data.lines || []), ...osmMatches.filter((o) => !(data.lines || []).some((d) => d.id === o.id))];
       renderSearchDropdown({ ...data, lines: mergedLines.slice(0, 6) });
     } catch (_) {}
-  }, 110);
+  }, 120);
 }
 
 function renderSearchDropdown(data) {
@@ -5916,7 +6267,7 @@ function renderSearchDropdown(data) {
         const loc = line ? `${line.city ? line.city + ' ' : ''}${line.code}` : spot ? spot.address_label.split(',')[0] : '';
         return `
           <button class="search-item" data-s-artwork="${esc(aw.id)}">
-            <img class="search-thumb" src="${esc(aw.thumbnail_url)}" alt="" />
+            <img class="search-thumb" src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="" />
             <div class="search-item-main">
               <div class="search-item-title">${esc(aw.title)}</div>
               <div class="search-item-sub">${esc(aw.style)} · ${esc(loc)}</div>
@@ -5972,7 +6323,6 @@ function openUploadModal(opts = {}) {
   // Pflichtbestätigungen niemals vorangekreuzt (BGH / EuGH Planet49: aktive Einwilligung erforderlich)
   byId('uploadPanoramaCheck').checked = false;
   byId('uploadNoPersonsCheck').checked = false;
-  if (startTransit) byId('uploadAnonymousCheck').checked = true;
 
   byId('artistDatalist').innerHTML = state.artists.map((a) => `<option value="${esc(a.name)}"></option>`).join('');
 
@@ -6041,8 +6391,8 @@ function initUploadMiniMap(lat, lng) {
   if (!hasMapConsent()) {
     container.innerHTML = `
       <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:14px;text-align:center">
-        <span class="muted" style="font-size:12px">Für die Karten-Vorschau werden Kacheln von CARTO geladen.</span>
-        <button type="button" class="btn btn-sm btn-ghost" id="miniMapConsentBtn">Karten-Vorschau laden</button>
+        <span class="muted" style="font-size:12px">Für die Karten-Vorschau werden Kartenkacheln von CARTO (Fastly CDN, USA) geladen — dabei wird deine IP-Adresse übertragen.</span>
+        <button type="button" class="btn btn-sm btn-ghost" id="miniMapConsentBtn">Karten-Vorschau für diese Sitzung laden</button>
       </div>
     `;
     byId('miniMapConsentBtn')?.addEventListener('click', () => {
@@ -6130,6 +6480,7 @@ function setUploadPreview(src, metaText = '') {
   }
 }
 
+let spotMatchSeq = 0;
 async function runSpotMatchingCheck() {
   const lat = parseFloat(byId('uploadLat').value);
   const lng = parseFloat(byId('uploadLng').value);
@@ -6137,8 +6488,10 @@ async function runSpotMatchingCheck() {
   const newSpotFields = byId('newSpotFields');
   if (Number.isNaN(lat) || Number.isNaN(lng)) return;
 
+  const reqSeq = ++spotMatchSeq;
   try {
     const res = await api(`/api/spots/nearby?lat=${lat}&lng=${lng}&radius=15`);
+    if (reqSeq !== spotMatchSeq) return;
     state.upload.nearbyMatches = res.matches;
     if (res.matches.length > 0) {
       const top = res.matches[0];
@@ -6149,7 +6502,7 @@ async function runSpotMatchingCheck() {
           <strong>Bekannte Wand in der Nähe (${top.distance_m} m)</strong>
         </div>
         <div class="match-card">
-          ${top.latest_artwork ? `<img src="${esc(top.latest_artwork.thumbnail_url)}" alt="" />` : ''}
+          ${top.latest_artwork ? `<img src="${esc(safeMediaUrl(top.latest_artwork.thumbnail_url))}" alt="" />` : ''}
           <div style="flex:1;min-width:0">
             <div style="font-weight:600">${esc(top.spot.address_label)}</div>
             <div class="subtle-meta">${top.artwork_count} vorhandene Bilder</div>
@@ -6193,7 +6546,7 @@ function openShareModal(artworkId) {
   const body = byId('shareModalBody');
   const previewHtml = `
     <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
-      <img src="${esc(aw.thumbnail_url)}" alt="" />
+      <img src="${esc(safeMediaUrl(aw.thumbnail_url))}" alt="" />
       <div class="shared-aw-info">
         <div class="shared-aw-title">${esc(aw.title)}</div>
         <div class="shared-aw-sub">${esc(line ? `${line.city ? line.city + ' · ' : ''}${line.code}` : spot ? spot.address_label : '')}</div>
@@ -6261,6 +6614,9 @@ function openShareModal(artworkId) {
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('shareModal').classList.add('hidden'));
   byId('shareArtworkForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const targetVal = byId('shareRecipientSelect').value;
       const res = await sendChatMessage({
@@ -6276,7 +6632,10 @@ function openShareModal(artworkId) {
       applyBootstrap(res.state);
       toast('Im Chat geteilt.');
       switchView('messages');
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      toast(err.message, true);
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
   byId('shareModal').classList.remove('hidden');
 }
@@ -6372,6 +6731,9 @@ function openReportModal(target = null) {
     body.querySelector('[data-close-modal]').addEventListener('click', () => byId('reportModal').classList.add('hidden'));
     byId('submitReportForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const form = e.currentTarget;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       try {
         let detailsText = byId('reportDetails').value.trim();
         if (target.messageQuote && byId('reportIncludeMsgQuoteCheck')?.checked) {
@@ -6398,7 +6760,10 @@ function openReportModal(target = null) {
         }
         byId('reportModal').classList.add('hidden');
         toast(`Meldung eingegangen (Ticket: ${res.receipt_id}). Die Moderation prüft den Hinweis zeitnah.`);
-      } catch (err) { toast(err.message, true); }
+      } catch (err) {
+        toast(err.message, true);
+        if (submitBtn) submitBtn.disabled = false;
+      }
     });
   } else {
     if (!requireSignedIn('Melde dich an, um deine Freigaben zu verwalten — Inhalte melden geht jederzeit auch ohne Konto über „Inhalt melden“.')) return;
@@ -6451,8 +6816,8 @@ function openReportModal(target = null) {
       byId('reportModal').classList.add('hidden');
       state.profileUserId = state.activeUserId;
       state.profileTab = 'safety';
+      state.dirtyViews.add('profile');
       switchView('profile');
-      renderProfile();
     });
     byId('openLegalFromNotifBtn').addEventListener('click', () => {
       byId('reportModal').classList.add('hidden');
@@ -6499,7 +6864,7 @@ async function loadAndRenderModerationQueue() {
                   <strong>${esc(reasonTxt)}</strong>
                   <span class="mod-status-pill${isOpen ? '' : ' resolved'}">${isOpen ? 'OFFEN' : esc(r.status)}</span>
                 </div>
-                <div class="subtle-meta">Ticket: <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${formatDateDE(r.created_at)}</div>
+                <div class="subtle-meta">Ticket: <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${esc(formatDateDE(r.created_at))}</div>
                 <div style="font-size:12.5px">${targetDesc}</div>
                 ${r.details ? `<div class="muted" style="font-size:12px">„${esc(r.details)}“</div>` : ''}
                 ${r.reporter_contact ? `<div class="subtle-meta">Kontakt: ${esc(r.reporter_contact)}</div>` : ''}
@@ -6606,9 +6971,13 @@ async function logoutCurrentUser() {
   }
 }
 
-function renderLegalTab(tab) {
+function renderLegalTab(tab, opts = {}) {
   const normalizedTab = ['privacy', 'terms', 'disclaimer', 'report'].includes(tab) ? tab : 'privacy';
-  document.querySelectorAll('[data-legal-tab]').forEach((b) => b.classList.toggle('active', b.dataset.legalTab === normalizedTab));
+  document.querySelectorAll('[data-legal-tab]').forEach((b) => {
+    const active = b.dataset.legalTab === normalizedTab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
   const box = byId('legalTabContent');
 
   if (normalizedTab === 'privacy') {
@@ -6621,20 +6990,26 @@ function renderLegalTab(tab) {
       <h3>Datenschutzerklärung (DSGVO & TDDDG) — Stand: Dezember 2026</h3>
 
       <h4>1. Grundsatz der Datensparsamkeit & Anonymität</h4>
-      <p>SPRAYMAP ist ein privates, nicht-kommerzielles Dokumentations- und Archivierungsprojekt für Kunst im öffentlichen Raum. Der reine Besuch zum Lesen und Entdecken ist ohne Konto möglich. Für ein freiwilliges Benutzerkonto werden ausschließlich ein frei gewähltes Pseudonym (<code>@Nutzername</code>) und ein kryptografisch mittels <code>scrypt</code> gehashtes Passwort benötigt — <strong>keine E-Mail-Adresse, kein Klarname, keine Telefonnummer</strong>.</p>
+      <p>SPRAYMAP ist ein privates, nicht-kommerzielles Dokumentations- und Archivierungsprojekt für Kunst im öffentlichen Raum. Der reine Besuch zum Lesen und Entdecken ist ohne Konto möglich. Für ein freiwilliges Benutzerkonto werden ausschließlich ein frei gewähltes Pseudonym (<code>@Nutzername</code>) und ein kryptografisch mittels <code>scrypt</code> gehashtes Passwort benötigt — <strong>keine E-Mail-Adresse, kein Klarname, keine Telefonnummer</strong>. Wenn du ein Foto „anonym“ hochlädst, wird dein Pseudonym öffentlich vollständig verborgen; intern bleibt die Zuordnung zu deinem Konto lediglich gespeichert, damit du das Foto später selbst bearbeiten oder löschen kannst.</p>
 
       <h4>2. Verantwortlichkeit & Kontaktstelle</h4>
-      <p>Für sämtliche Datenschutz-, Auskunfts- und Löschanträge (auch von Nicht-Nutzern und abgebildeten Personen) steht die integrierte elektronische <button type="button" class="text-link" data-switch-legal="report">Melde- und Kontaktstelle (ohne Konto)</button> zur Verfügung. <em>Hinweis: Die Website befindet sich aktuell im Ausbau; ein vollständiges Impressum nach § 5 DDG wird vor dem dauerhaften öffentlichen Vollbetrieb ergänzt.</em></p>
+      <p>Für sämtliche Datenschutz-, Auskunfts- und Löschanträge (auch von Nicht-Nutzern und abgebildeten Personen) steht die integrierte elektronische <button type="button" class="text-link" data-switch-legal="report">Melde- und Kontaktstelle (ohne Konto)</button> zur Verfügung. <em>Hinweis: Die Website befindet sich aktuell im passwortgeschützten Testbetrieb; Name, ladungsfähige Anschrift und direkte Kontakt-E-Mail nach § 5 DDG & Art. 13 DSGVO werden vor dem öffentlichen Livebetrieb ergänzt.</em></p>
 
       <h4>3. Verarbeitete Daten, Empfänger & Rechtsgrundlagen</h4>
       <ul>
         <li><strong>Hosting & Auslieferung (Netlify, Inc., USA):</strong> Beim Abruf der Website verarbeitet der Hostinganbieter technisch bedingt Server-Zugriffsdaten (u. a. IP-Adresse, Zeitpunkt, aufgerufene URL, Browser-Kennung) zur sicheren Auslieferung und Abwehr von Missbrauch (Art. 6 Abs. 1 lit. f DSGVO; Drittlandtransfer abgesichert über EU-US Data Privacy Framework / Standardvertragsklauseln).</li>
-        <li><strong>Datenbank (Neon Inc., Serverstandort EU — Frankfurt / <code>eu-central-1</code>):</strong> Speichert pseudonyme Kontodaten, Einwilligungszeitstempel (AGB-Version & Mindestalter), Beiträge, Kommentare, Bewertungen, gespeicherte Listen, verschlüsselte Chat-Nachrichten sowie Meldungen (Art. 6 Abs. 1 lit. b & f DSGVO).</li>
-        <li><strong>Ende-zu-Ende-Verschlüsselung für Chats & Gruppen (Web Crypto API):</strong> Direktnachrichten und Gruppen-Chats werden lokal im Browser über <code>ECDH P-256</code>, <code>HKDF-SHA-256</code> und <code>AES-256-GCM</code> Ende-zu-Ende verschlüsselt. Der Server speichert nur den unlesbaren Chiffretext, öffentliche Schlüssel sowie einen lokal mit deinem Passwort (<code>PBKDF2-SHA-256</code>) verschlüsselten Schlüssel-Tresor. Dein entsperrter privater Schlüssel wird lokal als nicht-exportierbarer <code>CryptoKey</code> in <code>IndexedDB</code> zwischengespeichert und beim Abmelden gelöscht. Bei Löschung eines Chats oder einer Nachricht werden die Daten dauerhaft aus der Datenbank entfernt.</li>
-        <li><strong>Bildspeicherung & doppelte EXIF-/GPS-Entfernung (Netlify Blobs, Region EU <code>eu-central-1</code>):</strong> Hochgeladene Fotos werden sowohl vorab im Browser als auch zusätzlich serverseitig auf Byte-Ebene vollständig von EXIF-, Kamera- und GPS-Metadaten befreit. Beim Löschen eines Beitrags oder Kontos werden auch die zugehörigen Bilddateien entfernt.</li>
-        <li><strong>Technisch notwendiges Sitzungscookie (<code>spraymap_sid</code>):</strong> Wird ausschließlich nach aktiver Anmeldung gesetzt (<code>HttpOnly</code>, <code>SameSite=Lax</code>, Laufzeit max. 30 Tage), um den Login-Status zu erhalten. Rechtsgrundlage: § 25 Abs. 2 Nr. 2 TDDDG, Art. 6 Abs. 1 lit. b DSGVO. Es werden <strong>keinerlei Analyse-, Marketing- oder Drittanbieter-Cookies</strong> gesetzt.</li>
-        <li><strong>Lokaler Browserspeicher (<code>localStorage</code>):</strong> Speichert nur deine freiwillige Karten-Einwilligung (<code>spraymap_map_consent_v1</code>) sowie ggf. einen temporären 24-Stunden-Cache für ÖPNV-Linien (§ 25 Abs. 2 Nr. 2 TDDDG).</li>
-        <li><strong>Externe Kartendienste — nur nach deiner Einwilligung (Art. 6 Abs. 1 lit. a DSGVO):</strong> Die Bibliothek MapLibre GL sowie 46 europäische ÖPNV-Netze werden direkt von unserem eigenen Server ausgeliefert (kein <code>unpkg.com</code>, keine Google Fonts). Erst wenn du aktiv auf „Karte laden“ klickst, werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code> / Fastly CDN, OpenStreetMap-Daten) sowie für Kleinstädte ggf. EU-Overpass-Server (<code>overpass-api.de</code>, <code>overpass.kumi.systems</code>) geladen. Dabei wird deine IP-Adresse an diese Dienste übermittelt.</li>
+        <li><strong>Datenbank (Neon Inc., Serverstandort EU — Frankfurt / <code>eu-central-1</code>):</strong> Speichert pseudonyme Kontodaten, Einwilligungszeitstempel (AGB-Version & Mindestalter), Beiträge, Kommentare, Bewertungen, gespeicherte Listen, verschlüsselte Chat-Nachrichten sowie Meldungen und Einreichungen (Art. 6 Abs. 1 lit. b & f DSGVO).</li>
+        <li><strong>Missbrauchs- & Rate-Limit-Schutz (gehashte IP-Schlüssel):</strong> Zur Abwehr von Brute-Force-Angriffen und Spam werden IP-Adressen für zeitlich begrenzte Rate-Limits ausschließlich als kryptografischer Einweg-Hash (<code>HMAC-SHA-256</code> mit täglich rotierendem Geheimnis) kurzzeitig verarbeitet — es werden <strong>keine Klartext-IP-Adressen</strong> in der Datenbank gespeichert (Art. 6 Abs. 1 lit. f DSGVO).</li>
+        <li><strong>Ende-zu-Ende-Verschlüsselung für Chats & Gruppen (Web Crypto API):</strong> Direktnachrichten und Gruppen-Chats werden lokal im Browser über <code>ECDH P-256</code>, <code>HKDF-SHA-256</code> und <code>AES-256-GCM</code> Ende-zu-Ende verschlüsselt. Der Server speichert nur den unlesbaren Chiffretext, öffentliche Schlüssel, einen lokal mit deinem Login- oder optionalen separaten Zero-Knowledge-Tresor-Passwort (<code>PBKDF2-SHA-256</code>) verschlüsselten Schlüssel-Tresor sowie technisch notwendige Metadaten (Absender-ID, Zeitstempel, Konversations-Teilnehmer). Dein entsperrter privater Schlüssel wird lokal als nicht-exportierbarer <code>CryptoKey</code> in <code>IndexedDB</code> (<code>spraymap_e2ee_v1</code>) zwischengespeichert und beim Abmelden gelöscht. Bei einer freiwilligen DSA-Meldung einer Nachricht kannst du das entschlüsselte Zitat bewusst zur Moderationsprüfung mitsenden.</li>
+        <li><strong>Einmal-Einladungscodes für den E2EE-Chat (<code>chat_invites</code>):</strong> Admins können zeitlich befristete Einmal-Codes erstellen; diese werden bei Einlösung sofort aus der Datenbank gelöscht.</li>
+        <li><strong>Bildspeicherung, sRGB-Normalisierung & doppelte EXIF-/GPS-Entfernung (Netlify Blobs, Region EU <code>eu-central-1</code>):</strong> Hochgeladene Fotos werden vorab im Browser in ein einheitliches sRGB-Profil normalisiert sowie zusätzlich serverseitig strikt (fail-closed) auf Byte-Ebene von sämtlichen EXIF-, Kamera-, Farbprofil- und GPS-Metadaten befreit. Beim Löschen eines Beitrags oder Kontos (mit gewählter Upload-Löschung) werden auch die zugehörigen Bilddateien dauerhaft entfernt.</li>
+        <li><strong>Technisch notwendige Cookies (§ 25 Abs. 2 Nr. 2 TDDDG):</strong>
+          (1) <code>spraymap_gate</code> (Sitzungscookie, <code>HttpOnly</code>, <code>SameSite=Lax</code>) für den passwortgeschützten Testmodus — wird beim Schließen des Browsers oder Klick auf „Test-Zugang sperren“ entfernt.
+          (2) <code>spraymap_sid</code> (<code>HttpOnly</code>, <code>SameSite=Lax</code>, Laufzeit max. 30 Tage) wird ausschließlich nach aktiver Anmeldung gesetzt, um den Login-Status zu erhalten (Art. 6 Abs. 1 lit. b DSGVO). Es werden <strong>keinerlei Analyse-, Marketing- oder Drittanbieter-Cookies</strong> gesetzt.</li>
+        <li><strong>Lokaler Browserspeicher (<code>localStorage</code> & <code>IndexedDB</code>):</strong> Nur wenn du eine dauerhafte Karten-Einwilligung wählst, speichern wir dein Einwilligungs-Flag (<code>spraymap_map_consent_v1</code>) sowie einen temporären <strong>7-Tage-Cache</strong> für nachgeladene ÖPNV-Linien (<code>spraymap_osm_transit_v3</code>) lokal im Browser (§ 25 Abs. 2 Nr. 2 TDDDG). Bei einmaliger Sitzungsfreigabe wird nichts dauerhaft geschrieben; beim Widerruf werden beide Einträge sofort gelöscht.</li>
+        <li><strong>Externe Kartendienste — nur nach deiner Einwilligung (Art. 6 Abs. 1 lit. a DSGVO):</strong> Die Bibliothek MapLibre GL sowie 48 vorgebündelte europäische ÖPNV-Netze werden direkt von unserem eigenen Server ausgeliefert (kein <code>unpkg.com</code>, keine Google Fonts). Erst wenn du aktiv auf „Karte laden“ klickst, werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code> / Fastly CDN, USA, OpenStreetMap-Daten) sowie für nicht vorgebündelte Kleinstädte ggf. EU-Overpass-Server (<code>overpass-api.de</code>, <code>overpass.kumi.systems</code>) geladen. Dabei wird deine IP-Adresse an diese Dienste übermittelt (bei CARTO/Fastly in die USA).</li>
+        <li><strong>Submit-Einreichungen (Shops, Halls of Fame & Feature-Ideen):</strong> Eingereichte Vorschläge sowie eine rein freiwillige Kontakt- oder Quellenangabe (<code>contact_info</code>) werden ausschließlich zur Prüfung und Weiterentwicklung der Plattform verarbeitet (Art. 6 Abs. 1 lit. f DSGVO). Bei Löschung deines Kontos werden deine freiwilligen Kontaktangaben entfernt und deine Einreichungen anonymisiert.</li>
+        <li><strong>Externe Routenlinks (Google Maps):</strong> Links zu „Route öffnen“ bei Shops oder Halls of Fame sind reine externe Verweise — eine Verbindung zu Google entsteht erst, wenn du den Link aktiv anklickst.</li>
         <li><strong>Optionale Browser-Standortabfrage (GPS):</strong> Erfolgt nur auf ausdrücklichen Klick auf „Mein Standort (GPS)“ und Browser-Freigabe (Art. 6 Abs. 1 lit. a DSGVO).</li>
         <li><strong>Melde- & Abhilfeverfahren (Art. 16 DSA):</strong> Bei Meldungen speichern wir die angegebenen Gründe, Details sowie eine rein freiwillige Kontaktangabe ausschließlich zur Prüfung und Bearbeitung des gemeldeten Verstoßes (Art. 6 Abs. 1 lit. c i.V.m. Art. 16 DSA und Art. 6 Abs. 1 lit. f DSGVO).</li>
       </ul>
@@ -6650,7 +7025,10 @@ function renderLegalTab(tab) {
       <p>Das Hochladen von Fotos mit erkennbaren Personen, Gesichtern oder Kfz-Kennzeichen ist <strong>strikt untersagt</strong>. Solltest du selbst oder eine andere Person dennoch erkennbar auf einem Foto zu sehen sein, melde das Bild bitte sofort (auch ohne Konto) im Tab <button type="button" class="text-link" data-switch-legal="report">Inhalt melden</button> — wir löschen das Foto inkl. Bilddatei schnellstmöglich.</p>
 
       <h4>5. Speicherdauer & Betroffenenrechte (Art. 15–21, 77 DSGVO)</h4>
-      <p>Du hast das Recht auf <strong>Auskunft</strong> (inkl. 1-Klick-JSON-Datenexport im Profil nach Art. 20 DSGVO), <strong>Berichtigung</strong>, <strong>unverzügliche Löschung</strong> einzelner Beiträge oder deines gesamten Kontos (Art. 17 DSGVO), <strong>Einschränkung der Verarbeitung</strong>, <strong>Widerspruch</strong>, <strong>jederzeitigen Widerruf</strong> erteilter Einwilligungen (Art. 7 Abs. 3 DSGVO) sowie auf <strong>Beschwerde bei einer Datenschutz-Aufsichtsbehörde</strong> (Art. 77 DSGVO).</p>
+      <ul>
+        <li><strong>Speicherdauern:</strong> Kontodaten, Beiträge, Kommentare und Chats bis zur eigenständigen Löschung durch dich oder Moderationsentfernung; Login-Sitzungen maximal 30 Tage; gehashte Rate-Limit-Einträge maximal 1 Stunde nach Ablauf des Zeitfensters; Admin-Einmal-Codes bis zur Einlösung oder automatischen Fristablauf; DSA-Meldungen bis zum Abschluss der Prüfung sowie im Rahmen gesetzlicher Nachweispflichten.</li>
+        <li><strong>Deine Rechte:</strong> Du hast das Recht auf <strong>Auskunft</strong> (inkl. 1-Klick-JSON-Datenexport im Profil nach Art. 15 & 20 DSGVO), <strong>Berichtigung</strong> (Art. 16), <strong>unverzügliche Löschung</strong> einzelner Beiträge oder deines gesamten Kontos (Art. 17 DSGVO), <strong>Einschränkung der Verarbeitung</strong> (Art. 18), <strong>Widerspruch</strong> (Art. 21), <strong>jederzeitigen Widerruf</strong> erteilter Einwilligungen (Art. 7 Abs. 3 DSGVO) sowie auf <strong>Beschwerde bei einer Datenschutz-Aufsichtsbehörde</strong> (Art. 77 DSGVO).</li>
+      </ul>
     `;
     byId('legalToggleMapConsentBtn')?.addEventListener('click', () => {
       if (hasMapConsent()) revokeMapConsent();
@@ -6664,10 +7042,11 @@ function renderLegalTab(tab) {
       <h4>§ 1 Charakter der Plattform & Geltungsbereich</h4>
       <p>SPRAYMAP ist ein kostenloses, privates und nicht-kommerzielles Dokumentations- und Archivierungsprojekt für Street-Art und Graffiti im öffentlichen Raum. Die Plattform stellt ausschließlich technischen Speicherplatz für von Nutzern eigenverantwortlich hochgeladene Inhalte bereit (neutraler Hosting-Dienst).</p>
 
-      <h4>§ 2 Mindestalter & Benutzerkonto</h4>
+      <h4>§ 2 Mindestalter, Benutzerkonto & E2EE-Chat-Zugang</h4>
       <ul>
         <li>Die Erstellung eines Benutzerkontos ist erst ab einem Mindestalter von <strong>16 Jahren</strong> gestattet (Art. 8 DSGVO).</li>
         <li>Es besteht kein Rechtsanspruch auf Registrierung oder dauerhafte Verfügbarkeit. Da keine E-Mail-Adresse gespeichert wird, ist ein vergessenes Passwort nicht wiederherstellbar.</li>
+        <li><strong>Vertrauensbasierter E2EE-Chat:</strong> Zum Schutz vor Missbrauch ist der Ende-zu-Ende-verschlüsselte Chat für neue Konten zunächst gesperrt und öffnet sich erst nach 14 Tagen Mitgliedschaft samt aktiver Community-Beteiligung oder durch einen persönlichen Einmal-Einladungscode eines Admins. Missbrauch führt zum sofortigen Entzug der Chat-Freigabe oder zur Kontosperrung.</li>
       </ul>
 
       <h4>§ 3 Strenge Bild- & Upload-Regeln (Keine erkennbaren Personen!)</h4>
@@ -6676,7 +7055,7 @@ function renderLegalTab(tab) {
       </div>
       <ul>
         <li><strong>Ausschließlich Eigenaufnahmen & Panoramafreiheit (§ 59 UrhG):</strong> Du darfst nur Fotos hochladen, die du selbst von öffentlich zugänglichen Straßen, Wegen oder Plätzen aus aufgenommen hast — ohne Hilfsmittel wie Leitern oder Drohnen über Privatgrundstücken.</li>
-        <li><strong>Kein Hausfriedensbruch & keine Gefährdung (§§ 123, 315 StGB):</strong> Es dürfen keine Fotos hochgeladen werden, die durch unbefugtes Betreten von Privatgrundstücken, Dächern, Baustellen oder Bahnanlagen/Gleisbereichen entstanden sind.</li>
+        <li><strong>Kein Hausfriedensbruch, ÖPNV-Hausrecht & keine Gefährdung (§§ 123, 315 StGB):</strong> Es dürfen keine Fotos hochgeladen werden, die durch unbefugtes Betreten von Privatgrundstücken, Dächern, Baustellen oder Bahnanlagen/Gleisbereichen entstanden sind. Beim Fotografieren im Bereich des öffentlichen Nahverkehrs ist das jeweilige Hausrecht der Verkehrsbetriebe zu beachten; Gleise dürfen niemals betreten werden.</li>
         <li><strong>Kein Aufruf zu Straftaten:</strong> Jegliche Aufforderung, Anleitung, Planung oder Verherrlichung von Sachbeschädigung (§ 303 StGB) oder anderen Straftaten ist streng verboten.</li>
       </ul>
 
@@ -6686,8 +7065,8 @@ function renderLegalTab(tab) {
         <li><strong>Ausdrückliche Distanzierung:</strong> SPRAYMAP und die Moderation identifizieren sich zu keinem Zeitpunkt mit solchen Inhalten und distanzieren sich ausdrücklich davon.</li>
       </ul>
 
-      <h4>§ 5 Nutzungsrechte an hochgeladenen Inhalten</h4>
-      <p>Du behältst sämtliche Rechte an deinen eigenen Fotos. Mit dem Upload räumst du SPRAYMAP lediglich ein einfaches, unentgeltliches, räumlich unbegrenztes Recht zur Speicherung, technischen Komprimierung und Darstellung auf der Plattform ein. Durch Löschen deines Beitrags widerrufst du diese Einräumung mit Wirkung für die Zukunft sofort.</p>
+      <h4>§ 5 Nutzungsrechte, Bildverarbeitung & Einreichungen</h4>
+      <p>Du behältst sämtliche Rechte an deinen eigenen Fotos. Mit dem Upload räumst du SPRAYMAP lediglich ein einfaches, unentgeltliches, räumlich unbegrenztes Recht zur Speicherung, technischen Verarbeitung (einschließlich automatischer <strong>sRGB-Farbnormalisierung/Color-Grading</strong>, Skalierung, WebP-/JPEG-Komprimierung, Thumbnail-Erzeugung sowie doppelter Entfernung von EXIF-, GPS- und Farbprofil-Metadaten) und Darstellung auf der Plattform ein. Durch Löschen deines Beitrags widerrufst du diese Einräumung mit Wirkung für die Zukunft sofort. Eingereichte Vorschläge für Shops, Halls of Fame oder Feature-Ideen dürfen unentgeltlich geprüft und zur Verbesserung des Karten- und Funktionsangebots genutzt werden.</p>
 
       <h4>§ 6 Moderation, sofortige Entfernung & Sperrung</h4>
       <p>Die Moderation prüft Hinweise und Auffälligkeiten nach bestem Wissen und Gewissen. Bei Verstößen gegen diese AGB, gegen Gesetze oder gegen Rechte Dritter (insbesondere bei Hassrede, verbotenen Symbolen oder erkennbaren Personen) ist die Moderation berechtigt, betroffene Beiträge, Bilddateien und Kommentare <strong>unverzüglich und ohne Vorankündigung</strong> zu entfernen sowie Nutzerkonten dauerhaft zu sperren.</p>
@@ -6723,20 +7102,24 @@ function renderLegalTab(tab) {
         <button type="button" class="btn btn-sm btn-primary" data-switch-legal="report">Jetzt Inhalt oder Verstoß melden (ohne Konto)</button>
       </div>
 
-      <h4>4. Haftung für externe Links & Kartendaten</h4>
-      <p>Externe Links (z. B. Routen-Links zu verzeichneten Graffiti-Shops) sowie externe Karten- und ÖPNV-Daten (OpenStreetMap / CARTO) liegen außerhalb unseres Einflussbereichs. Für fremde Inhalte übernehmen wir keine Gewähr; bei Bekanntwerden von Rechtsverstößen entfernen wir betroffene Verweise umgehend.</p>
+      <h4>4. Halls of Fame & Graffiti-Shops ohne Gewähr</h4>
+      <p>Alle auf der Karte verzeichneten <strong>Halls of Fame (legale Wände)</strong> und <strong>lokalen Graffiti-Shops</strong> werden nach bestem Wissen gepflegt, jedoch <strong>ohne Gewähr auf Vollständigkeit, Öffnungszeiten oder fortbestehende kommunale/private Freigabe</strong>. Der rechtliche Status einer Wand kann sich jederzeit durch Gemeinde- oder Eigentümerentscheidungen ändern — prüfe vor Ort zwingend stets die aktuelle Beschilderung und die genauen Wandgrenzen. Veraltete, gesperrte oder fehlerhafte Einträge können jederzeit (auch ohne Konto) gemeldet werden und werden zeitnah aktualisiert oder entfernt.</p>
 
-      <h4>5. Haftungsbegrenzung</h4>
+      <h4>5. Haftung für externe Links & Kartendaten</h4>
+      <p>Externe Links (z. B. Routen-Links zu Google Maps für verzeichnete Graffiti-Shops oder Halls) sowie externe Karten- und ÖPNV-Daten (OpenStreetMap / CARTO) liegen außerhalb unseres Einflussbereichs. Für fremde Inhalte übernehmen wir keine Gewähr; bei Bekanntwerden von Rechtsverstößen entfernen wir betroffene Verweise umgehend.</p>
+
+      <h4>6. Haftungsbegrenzung</h4>
       <p>Für unentgeltlich bereitgestellte Inhalte und Funktionen dieses Privatprojekts haften wir nur bei Vorsatz und grober Fahrlässigkeit sowie bei der Verletzung von Leben, Körper oder Gesundheit oder nach zwingenden gesetzlichen Vorschriften.</p>
 
-      <h4>6. Hinweis zum Impressum</h4>
-      <p class="subtle-meta">Diese Plattform befindet sich aktuell in der Überarbeitung; ein Impressum ist hier bewusst noch nicht hinterlegt und wird vor dem dauerhaften öffentlichen Livebetrieb gemäß § 5 DDG ergänzt.</p>
+      <h4>7. Hinweis zum Impressum</h4>
+      <p class="subtle-meta">Diese Plattform befindet sich aktuell im passwortgeschützten Testbetrieb; ein Impressum ist hier bewusst noch nicht hinterlegt und wird vor dem dauerhaften öffentlichen Livebetrieb gemäß § 5 DDG ergänzt.</p>
     `;
   } else {
+    const prefillDetails = typeof opts.prefillDetails === 'string' ? opts.prefillDetails : '';
     box.innerHTML = `
       <h3>Meldestelle für Rechtsverstöße & Löschanträge (Art. 16 DSA)</h3>
       <div class="legal-callout">
-        <strong>Für Nutzer & Nicht-Nutzer (kein Konto erforderlich):</strong> Melde hier erkennbare Personen oder Kfz-Kennzeichen (§ 22 KUG), Hassrede, verbotene Symbole, Urheberrechtsverstöße oder sonstige Rechtsverletzungen. Wir prüfen jede Meldung nach bestem Wissen und Gewissen und entfernen betroffene Inhalte inkl. Bilddateien unverzüglich.
+        <strong>Für Nutzer & Nicht-Nutzer (kein Konto erforderlich):</strong> Melde hier erkennbare Personen oder Kfz-Kennzeichen (§ 22 KUG), Hassrede, verbotene Symbole, Urheberrechtsverstöße, veraltete Hall-of-Fame-/Shop-Einträge oder sonstige Rechtsverletzungen. Wir prüfen jede Meldung nach bestem Wissen und Gewissen und entfernen betroffene Inhalte inkl. Bilddateien unverzüglich.
       </div>
       <form id="legalGeneralReportForm" style="display:flex;flex-direction:column;gap:12px;margin-top:4px">
         <div class="coord-row">
@@ -6751,7 +7134,7 @@ function renderLegalTab(tab) {
         </div>
         <div class="form-field">
           <label class="mini-label">Genaue Beschreibung des Hinweises / Löschwunschs *</label>
-          <textarea id="legalRepDetails" class="input-dark" rows="4" required minlength="10" placeholder="Bitte beschreibe kurz, welches Bild, welcher Kommentar oder welcher Nutzer betroffen ist und warum der Inhalt entfernt werden soll (z. B. erkennbare Person, Hassrede, Urheberrecht)…"></textarea>
+          <textarea id="legalRepDetails" class="input-dark" rows="4" required minlength="10" placeholder="Bitte beschreibe kurz, welches Bild, welcher Kommentar oder welcher Eintrag betroffen ist und warum er entfernt/korrigiert werden soll…">${esc(prefillDetails)}</textarea>
         </div>
         <div class="form-field">
           <label class="mini-label">Kontakt für Rückmeldung (freiwillig, z. B. E-Mail)</label>
@@ -6806,8 +7189,8 @@ function renderLegalTab(tab) {
   });
 }
 
-function openLegalModal(tab = 'privacy') {
-  renderLegalTab(tab);
+function openLegalModal(tab = 'privacy', opts = {}) {
+  renderLegalTab(tab, opts);
   byId('legalModal').classList.remove('hidden');
 }
 
@@ -6864,8 +7247,8 @@ function renderTopbar() {
 
   const topAvatar = byId('topUserAvatar');
   topAvatar.textContent = u.avatar_initials;
-  topAvatar.style.background = u.avatar_color;
-  topAvatar.style.color = u.avatar_text || '#101215';
+  topAvatar.style.background = safeCssColor(u.avatar_color, '#30a46c');
+  topAvatar.style.color = safeCssColor(u.avatar_text, '#101215');
   byId('topUserName').textContent = `@${u.username}`;
 
   const pendingCount = getMyPendingApprovals().length + (isMod ? state.moderationOpenCount : 0);
@@ -6874,6 +7257,10 @@ function renderTopbar() {
   badge.classList.toggle('hidden', pendingCount === 0);
 
   const menu = byId('userSwitcherMenu');
+  const closeMenu = () => {
+    menu.classList.add('hidden');
+    byId('userSwitcherBtn')?.setAttribute('aria-expanded', 'false');
+  };
   menu.innerHTML = `
     <div class="switcher-label">@${esc(u.username)}${isMod ? ` · ${esc(u.role)}` : ''}</div>
     <button class="switcher-item" id="menuMyProfileBtn">Mein Profil</button>
@@ -6884,29 +7271,29 @@ function renderTopbar() {
     <button class="switcher-item" id="menuLogoutBtn" style="color:var(--red)">Abmelden</button>
   `;
   byId('menuMyProfileBtn').addEventListener('click', () => {
-    menu.classList.add('hidden');
+    closeMenu();
     state.profileUserId = state.activeUserId;
     state.profileTab = 'found';
+    state.dirtyViews.add('profile');
     switchView('profile');
-    renderProfile();
   });
   byId('menuSettingsBtn').addEventListener('click', () => {
-    menu.classList.add('hidden');
+    closeMenu();
     state.profileUserId = state.activeUserId;
     state.profileTab = 'safety';
+    state.dirtyViews.add('profile');
     switchView('profile');
-    renderProfile();
   });
   byId('menuAdminCenterBtn')?.addEventListener('click', () => {
-    menu.classList.add('hidden');
+    closeMenu();
     switchView('admin');
   });
   byId('menuLegalBtn').addEventListener('click', () => {
-    menu.classList.add('hidden');
+    closeMenu();
     openLegalModal('privacy');
   });
   byId('menuLogoutBtn').addEventListener('click', () => {
-    menu.classList.add('hidden');
+    closeMenu();
     logoutCurrentUser();
   });
 }
@@ -7002,20 +7389,34 @@ function switchView(viewName, { skipHistory = false } = {}) {
   byId('appTopbar')?.classList.remove('mobile-search-open');
   document.querySelectorAll('.nav-btn, .tab-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
-  if (viewName === 'map' && state.map && !state.useFallbackMap) {
-    requestAnimationFrame(() => {
-      state.map.resize();
-      updateTransitMapLayers();
-      renderMapPins();
-    });
-  }
-  if (viewName === 'profile' && !state.profileUserId) {
-    state.profileUserId = state.activeUserId;
+  if (viewName === 'map') {
+    const wasDirty = state.dirtyViews.has('map');
+    flushDirtyView('map');
+    if (state.map && !state.useFallbackMap) {
+      requestAnimationFrame(() => {
+        state.map.resize();
+        if (!wasDirty) {
+          updateTransitMapLayers();
+          renderMapPins();
+        }
+      });
+    }
+  } else if (viewName === 'explore') {
+    if (state.dirtyViews.has('explore') || !byId('exploreGrid')?.children.length) {
+      state.dirtyViews.delete('explore');
+      renderExplore();
+    }
+  } else if (viewName === 'profile') {
+    if (!state.profileUserId) state.profileUserId = state.activeUserId;
+    state.dirtyViews.delete('profile');
     renderProfile();
-  }
-  if (viewName === 'messages') renderMessages();
-  if (viewName === 'guide') renderGuideView();
-  if (viewName === 'admin') {
+  } else if (viewName === 'messages') {
+    state.dirtyViews.delete('messages');
+    renderMessages();
+  } else if (viewName === 'guide') {
+    state.dirtyViews.delete('guide');
+    renderGuideView();
+  } else if (viewName === 'admin') {
     loadAdminOverview();
   }
   updateSeoMetaForCurrentState();
@@ -7029,7 +7430,15 @@ function switchView(viewName, { skipHistory = false } = {}) {
       if (viewName === 'guide' && state.guideTab && state.guideTab !== 'manifest') {
         url.searchParams.set('tab', state.guideTab);
       }
-      window.history.pushState({ view: viewName, profileUserId: viewName === 'profile' ? state.profileUserId : null }, '', url.toString());
+      window.history.pushState(
+        {
+          view: viewName,
+          profileUserId: viewName === 'profile' ? state.profileUserId : null,
+          guideTab: viewName === 'guide' ? state.guideTab : null
+        },
+        '',
+        url.toString()
+      );
     } catch (_) {}
   }
 }
@@ -7037,8 +7446,8 @@ function switchView(viewName, { skipHistory = false } = {}) {
 // ==================== VIEW 5: LEITFADEN (MANIFEST, GRAFFITI-KODEX & RECHTS-EINORDNUNG) ====================
 function openGuideView(tab = 'manifest') {
   state.guideTab = ['manifest', 'graffiti', 'legal'].includes(tab) ? tab : 'manifest';
+  state.dirtyViews.add('guide');
   switchView('guide');
-  renderGuideView();
 }
 
 function renderGuideView() {
@@ -7083,7 +7492,7 @@ function renderGuideView() {
             <li>Jeder Einkauf vor Ort stärkt echte Menschen in der Nachbarschaft statt zentraler Plattform-Monopole.</li>
           </ul>
           <div style="margin-top:6px">
-            <button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit: Shop oder Hall of Fame einreichen</button>
+            <button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit: Shop, Hall oder Feature einreichen</button>
           </div>
         </article>
 
@@ -7218,67 +7627,6 @@ function renderGuideView() {
         </article>
       </div>
     `;
-  } else if (state.admin.tab === 'invites') {
-    const allInvites = data?.chat_invites || [];
-    const filtered = allInvites.filter((inv) => {
-      if (!q) return true;
-      return (
-        String(inv.code || '').toLowerCase().includes(q) ||
-        String(inv.created_by_username || '').toLowerCase().includes(q)
-      );
-    });
-    tabBodyHtml = `
-      <div class="admin-toolbar">
-        <div class="muted">${filtered.length} aktive Einmal-Codes · Jeder Code ist 1× gültig und wird beim Einlösen sofort gelöscht.</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          ${
-            isAdmin
-              ? `
-                <select id="adminInviteTtlSelect" class="input-dark admin-inline-select" aria-label="Gültigkeitsdauer">
-                  <option value="7">7 Tage gültig</option>
-                  <option value="14">14 Tage gültig</option>
-                  <option value="30" selected>30 Tage gültig</option>
-                  <option value="90">90 Tage gültig</option>
-                </select>
-                <button type="button" class="btn btn-sm btn-primary" id="adminCreateInviteBtn">+ Einmal-Code erstellen</button>
-              `
-              : `<span class="subtle-meta">Nur Admins können Codes erstellen</span>`
-          }
-          <input type="search" id="adminSearchInput" class="input-dark" placeholder="Code oder @Admin suchen…" value="${esc(state.admin.query)}" />
-        </div>
-      </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine aktiven Einladungscodes vorhanden. Erstelle oben einen neuen Einmal-Code.</div>`
-            : filtered
-                .map((inv) => {
-                  const expMs = inv.expires_at ? Date.parse(inv.expires_at) : 0;
-                  const daysLeft = expMs ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
-                  return `
-                    <div class="admin-row">
-                      <div class="admin-row-main">
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            <code class="invite-code-val" style="font-size:14px">${esc(inv.code)}</code>
-                            <span class="status-pill-active">EINMAL-CODE</span>
-                          </div>
-                          <div class="subtle-meta">
-                            Erstellt von <strong>@${esc(inv.created_by_username || 'Admin')}</strong> · am ${formatDateDE(inv.created_at)} · Gültig bis ${formatDateDE(inv.expires_at)} (noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'})
-                          </div>
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        <button type="button" class="btn btn-sm btn-ghost" data-adm-inv-copy="${esc(inv.code)}">Kopieren</button>
-                        ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-adm-inv-del="${esc(inv.code)}">Löschen</button>` : ''}
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
-    `;
   } else {
     bodyHtml = `
       <div class="guide-disclaimer-box" role="note">
@@ -7378,9 +7726,9 @@ function renderGuideView() {
     </div>
 
     <div class="profile-tabs" role="tablist" aria-label="Leitfaden-Kapitel">
-      <button type="button" class="btn-chip${tab === 'manifest' ? ' active' : ''}" data-guide-tab="manifest">01 // Manifest & Werte</button>
-      <button type="button" class="btn-chip${tab === 'graffiti' ? ' active' : ''}" data-guide-tab="graffiti">02 // Graffiti-Leitfaden & Hierarchie</button>
-      <button type="button" class="btn-chip${tab === 'legal' ? ' active' : ''}" data-guide-tab="legal">03 // Rechts-Leitfaden (Einordnung)</button>
+      <button type="button" role="tab" aria-selected="${tab === 'manifest' ? 'true' : 'false'}" class="btn-chip${tab === 'manifest' ? ' active' : ''}" data-guide-tab="manifest">01 // Manifest & Werte</button>
+      <button type="button" role="tab" aria-selected="${tab === 'graffiti' ? 'true' : 'false'}" class="btn-chip${tab === 'graffiti' ? ' active' : ''}" data-guide-tab="graffiti">02 // Graffiti-Leitfaden & Hierarchie</button>
+      <button type="button" role="tab" aria-selected="${tab === 'legal' ? 'true' : 'false'}" class="btn-chip${tab === 'legal' ? ' active' : ''}" data-guide-tab="legal">03 // Rechts-Leitfaden (Einordnung)</button>
     </div>
 
     ${bodyHtml}
@@ -7477,6 +7825,7 @@ function openStoreSubmissionModal(initialKind = 'STORE') {
               <div class="form-field">
                 <label class="mini-label">Kontakt für Rückfragen (nur Admins, optional)</label>
                 <input type="text" id="stSubContact" class="input-dark" value="${state.currentUser ? '@' + esc(state.currentUser.username) : ''}" placeholder="z. B. @Nutzername oder optional frei lassen" maxlength="160" />
+                <span class="subtle-meta">Freiwillige Angabe — nur für Admins zur Prüfung einsehbar, wird bei Kontolöschung entfernt.</span>
               </div>
               <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
                 <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
@@ -7532,6 +7881,7 @@ function openStoreSubmissionModal(initialKind = 'STORE') {
               <div class="form-field">
                 <label class="mini-label">${isHof ? 'Quelle / Link / Kontakt zur Prüfung (nur Admins, optional)' : 'Website / Instagram / Kontakt zur Prüfung (nur Admins, optional)'}</label>
                 <input type="text" id="stSubContact" class="input-dark" placeholder="${isHof ? 'z. B. Link zur Stadt-Info oder Verein' : 'z. B. @meinshop oder Website-URL'}" maxlength="160" />
+                <span class="subtle-meta">Freiwillige Angabe — nur für Admins zur Prüfung einsehbar, wird bei Kontolöschung entfernt.</span>
               </div>
               <div class="legal-check-group">
                 <label class="inline-check legal-check">
@@ -7661,25 +8011,359 @@ function renderAdminView() {
     total_reports: 0
   };
   const isAdmin = isAdminUser();
-  const q = (state.admin.query || '').trim().toLowerCase();
+
+  const buildRowsForCurrentTab = () => {
+    const q = (state.admin.query || '').trim().toLowerCase();
+    if (state.admin.tab === 'reports') {
+      const allReports = data?.reports || [];
+      const filtered = allReports.filter((r) => {
+        if (state.admin.reportFilter === 'OPEN' && r.status !== 'OPEN') return false;
+        if (!q) return true;
+        return (
+          String(r.id).toLowerCase().includes(q) ||
+          String(r.reason).toLowerCase().includes(q) ||
+          String(r.details).toLowerCase().includes(q) ||
+          String(r.artwork_title || '').toLowerCase().includes(q) ||
+          String(r.reported_username || '').toLowerCase().includes(q) ||
+          String(r.comment_content || '').toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Keine passenden Meldungen vorhanden.</div>`
+          : filtered
+              .map((r) => {
+                const isOpen = r.status === 'OPEN';
+                const reasonTxt = REPORT_REASON_LABELS[r.reason] || r.reason;
+                const targetDesc =
+                  r.target_type === 'ARTWORK'
+                    ? `Foto/Beitrag: ${esc(r.artwork_title || r.artwork_id || 'bereits entfernt')}`
+                    : r.target_type === 'COMMENT'
+                      ? `Kommentar: „${esc((r.comment_content || 'bereits entfernt').slice(0, 140))}“`
+                      : r.target_type === 'USER'
+                        ? `Nutzer: @${esc(r.reported_username || r.reported_user_id || 'gelöscht')}`
+                        : `Allgemeiner Hinweis (${esc(r.target_url || 'Website')})`;
+                return `
+                  <div class="admin-row">
+                    <div class="admin-row-main">
+                      ${r.artwork_thumbnail_url ? `<img class="admin-thumb" src="${esc(safeMediaUrl(r.artwork_thumbnail_url))}" alt="" />` : ''}
+                      <div class="admin-row-info">
+                        <div class="admin-row-title">
+                          <span>${esc(reasonTxt)}</span>
+                          <span class="mod-status-pill${isOpen ? '' : ' resolved'}">${isOpen ? 'OFFEN' : esc(r.status)}</span>
+                        </div>
+                        <div class="subtle-meta">Ticket <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${esc(formatDateDE(r.created_at))}</div>
+                        <div style="font-size:13px">${targetDesc}</div>
+                        ${r.details ? `<div class="muted" style="font-size:12.5px">„${esc(r.details)}“</div>` : ''}
+                        ${r.reporter_contact ? `<div class="subtle-meta">Rückmelde-Kontakt: ${esc(r.reporter_contact)}</div>` : ''}
+                        ${r.resolution_note ? `<div class="subtle-meta">Notiz: ${esc(r.resolution_note)}</div>` : ''}
+                      </div>
+                    </div>
+                    <div class="admin-row-actions">
+                      ${
+                        isOpen && r.artwork_id
+                          ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_ARTWORK">Foto löschen & schließen</button>`
+                          : ''
+                      }
+                      ${
+                        isOpen && r.comment_id
+                          ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_COMMENT">Kommentar löschen</button>`
+                          : ''
+                      }
+                      ${
+                        isOpen && isAdmin && r.reported_user_id && r.reported_user_id !== state.activeUserId
+                          ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="SUSPEND_USER">Nutzer sperren</button>`
+                          : ''
+                      }
+                      ${
+                        isOpen
+                          ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-rep="${esc(r.id)}" data-adm-act="NONE">Als geprüft schließen</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+      return { countText: null, html };
+    }
+    if (state.admin.tab === 'artworks') {
+      const allArtworks = data?.artworks || [];
+      const filtered = allArtworks.filter((a) => {
+        if (!q) return true;
+        return (
+          String(a.title).toLowerCase().includes(q) ||
+          String(a.uploader_username || '').toLowerCase().includes(q) ||
+          String(a.spot_label || '').toLowerCase().includes(q) ||
+          String(a.transit_code || '').toLowerCase().includes(q) ||
+          String(a.style || '').toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Keine Uploads gefunden.</div>`
+          : filtered
+              .map((a) => {
+                const loc = a.transit_code
+                  ? `${a.transit_city ? a.transit_city + ' · ' : ''}${a.transit_code}`
+                  : a.spot_label
+                    ? `${a.spot_label}${a.spot_district ? ' (' + a.spot_district + ')' : ''}`
+                    : 'Spot';
+                return `
+                  <div class="admin-row">
+                    <div class="admin-row-main">
+                      <img class="admin-thumb" src="${esc(safeMediaUrl(a.thumbnail_url))}" alt="${esc(a.title)}" />
+                      <div class="admin-row-info">
+                        <div class="admin-row-title">
+                          <span>${esc(a.title)}</span>
+                          <span class="role-badge">${esc(a.style)}</span>
+                          ${a.surface ? `<span class="role-badge">${esc(a.surface)}</span>` : ''}
+                          ${a.anonymous_upload ? `<span class="role-badge">Anonym gepostet</span>` : ''}
+                        </div>
+                        <div class="subtle-meta">
+                          Uploader: <strong>${a.uploader_username ? '@' + esc(a.uploader_username) : 'gelöschtes Konto'}</strong>
+                          · ${esc(loc)} · ${esc(a.captured_at)} · ${a.comment_count} Kommentare
+                        </div>
+                      </div>
+                    </div>
+                    <div class="admin-row-actions">
+                      <select class="input-dark admin-inline-select" data-adm-aw-status="${esc(a.id)}" aria-label="Status ändern">
+                        ${['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']
+                          .map((st) => `<option value="${st}"${a.status === st ? ' selected' : ''}>${esc(statusLabel(st))}</option>`)
+                          .join('')}
+                      </select>
+                      <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-edit="${esc(a.id)}">${SVG.edit}<span>Bearbeiten</span></button>
+                      <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-open="${esc(a.id)}">Ansehen</button>
+                      <button type="button" class="btn btn-sm btn-danger" data-adm-aw-del="${esc(a.id)}">Runternehmen</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+      return { countText: `${filtered.length} von ${allArtworks.length} Uploads`, html };
+    }
+    if (state.admin.tab === 'users') {
+      const allUsers = data?.users || [];
+      const filtered = allUsers.filter((u) => {
+        if (!q) return true;
+        return (
+          String(u.username).toLowerCase().includes(q) ||
+          String(u.role).toLowerCase().includes(q) ||
+          String(u.bio || '').toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Keine Nutzer gefunden.</div>`
+          : filtered
+              .map((u) => {
+                const isSelf = u.id === state.activeUserId;
+                return `
+                  <div class="admin-row${u.is_suspended ? ' suspended' : ''}">
+                    <div class="admin-row-main">
+                      <button type="button" class="user-list-identity" style="flex:0 0 auto" data-open-profile="${esc(u.id)}">${avatarHtml(u, 'md')}</button>
+                      <div class="admin-row-info">
+                        <div class="admin-row-title">
+                          <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(u.id)}">@${esc(u.username)}</button>
+                          <span class="role-badge ${esc(u.role)}">${esc(u.role)}</span>
+                          <span class="${u.is_suspended ? 'status-pill-suspended' : 'status-pill-active'}">${u.is_suspended ? 'GESPERRT' : 'AKTIV'}</span>
+                          <span class="trust-badge ${u.chat_revoked ? 'revoked' : u.chat_trusted ? 'verified' : 'pending'}">${u.chat_revoked ? 'CHAT GESPERRT' : u.chat_trusted ? (u.chat_trust_reason === 'INVITED' ? 'E2EE EINGELADEN' : 'E2EE FREI') : 'E2EE NEU'}</span>
+                          ${isSelf ? `<span class="subtle-meta">(Du)</span>` : ''}
+                        </div>
+                        <div class="subtle-meta">
+                          ${u.artwork_count} Uploads · ${u.comment_count} Kommentare · ${u.times_reported}× gemeldet · Beigetreten: ${esc(formatDateDE(u.created_at))}${u.chat_invited_by_username ? ` · Eingeladen von @${esc(u.chat_invited_by_username)}` : ''}${u.terms_version ? ` · AGB ${esc(u.terms_version)}` : ''}
+                        </div>
+                        ${u.is_suspended && u.suspension_reason ? `<div class="subtle-meta" style="color:var(--red)">Sperrgrund: ${esc(u.suspension_reason)}</div>` : ''}
+                      </div>
+                    </div>
+                    <div class="admin-row-actions">
+                      ${
+                        isAdmin && !isSelf
+                          ? `
+                            <select class="input-dark admin-inline-select" data-adm-user-role="${esc(u.id)}" aria-label="Rolle ändern">
+                              <option value="USER"${u.role === 'USER' ? ' selected' : ''}>USER</option>
+                              <option value="MODERATOR"${u.role === 'MODERATOR' ? ' selected' : ''}>MODERATOR</option>
+                              <option value="ADMIN"${u.role === 'ADMIN' ? ' selected' : ''}>ADMIN</option>
+                            </select>
+                            <button type="button" class="btn btn-sm ${u.chat_trusted ? 'btn-ghost' : 'btn-primary'}" data-adm-user-chat-trust="${esc(u.id)}" data-next-trust="${u.chat_trusted ? '0' : '1'}">
+                              ${u.chat_trusted ? 'Chat sperren' : 'Chat freischalten'}
+                            </button>
+                            <button type="button" class="btn btn-sm ${u.is_suspended ? 'btn-primary' : 'btn-ghost'}" data-adm-user-suspend="${esc(u.id)}">
+                              ${u.is_suspended ? 'Entsperren' : 'Sperren'}
+                            </button>
+                            ${
+                              u.artwork_count > 0
+                                ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-user-wipe-uploads="${esc(u.id)}">Uploads löschen (${u.artwork_count})</button>`
+                                : ''
+                            }
+                            <button type="button" class="btn btn-sm btn-danger" data-adm-user-del="${esc(u.id)}">Konto löschen</button>
+                          `
+                          : `<span class="subtle-meta">${isSelf ? 'Eigenes Admin-Konto geschützt' : 'Nur für Admins bearbeitbar'}</span>`
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+      return { countText: `${filtered.length} von ${allUsers.length} registrierten Konten`, html };
+    }
+    if (state.admin.tab === 'comments') {
+      const allComments = data?.comments || [];
+      const filtered = allComments.filter((c) => {
+        if (!q) return true;
+        return (
+          String(c.content).toLowerCase().includes(q) ||
+          String(c.username).toLowerCase().includes(q) ||
+          String(c.artwork_title).toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Keine Kommentare gefunden.</div>`
+          : filtered
+              .map(
+                (c) => `
+                  <div class="admin-row">
+                    <div class="admin-row-info" style="flex:1">
+                      <div class="admin-row-title">
+                        <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(c.user_id)}">@${esc(c.username)}</button>
+                        <span class="subtle-meta">zu „${esc(c.artwork_title || c.artwork_id)}“ · ${esc(formatDateDE(c.created_at))}</span>
+                      </div>
+                      <div style="font-size:13px">${esc(c.content)}</div>
+                    </div>
+                    <div class="admin-row-actions">
+                      <button type="button" class="btn btn-sm btn-danger" data-adm-cmt-del="${esc(c.id)}">Löschen</button>
+                    </div>
+                  </div>
+                `
+              )
+              .join('');
+      return { countText: `${filtered.length} von ${allComments.length} Kommentaren`, html };
+    }
+    if (state.admin.tab === 'stores') {
+      const allSubs = data?.store_submissions || [];
+      const filtered = allSubs.filter((s) => {
+        if (!q) return true;
+        return (
+          String(s.name).toLowerCase().includes(q) ||
+          String(s.city).toLowerCase().includes(q) ||
+          String(s.address).toLowerCase().includes(q) ||
+          String(s.kind || 'STORE').toLowerCase().includes(q) ||
+          String(s.status).toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Noch keine Shop-, Hall- oder Feature-Einreichungen vorhanden.</div>`
+          : filtered
+              .map((s) => {
+                const isPending = s.status === 'PENDING';
+                const kindUp = String(s.kind || 'STORE').toUpperCase();
+                const isHof = kindUp === 'HOF';
+                const isFeature = kindUp === 'FEATURE';
+                const pillCls = s.status === 'APPROVED' ? 'status-pill-active' : s.status === 'REJECTED' ? 'status-pill-suspended' : 'mod-status-pill';
+                const kindBadge = isFeature
+                  ? `<span class="feature-tag-pill">FEATURE</span>`
+                  : isHof
+                    ? `<span class="hof-tag-pill">HALL OF FAME</span>`
+                    : `<span class="role-badge">SHOP</span>`;
+                return `
+                  <div class="admin-row">
+                    <div class="admin-row-main">
+                      <div class="admin-row-info">
+                        <div class="admin-row-title">
+                          ${kindBadge}
+                          <span>${esc(s.name)}</span>
+                          <span class="role-badge">${esc(s.city)}</span>
+                          ${isFeature && s.address ? `<span class="role-badge">${esc(s.address)}</span>` : ''}
+                          <span class="${pillCls}">${esc(s.status)}</span>
+                        </div>
+                        ${!isFeature ? `<div style="font-size:13px">${esc(s.address)}</div>` : ''}
+                        <div class="subtle-meta">
+                          ${!isFeature && s.hours ? `${esc(s.hours)} · ` : ''}${!isFeature && Array.isArray(s.brands) && s.brands.length ? `${esc(s.brands.join(', '))} · ` : ''}Eingereicht: ${esc(formatDateDE(s.created_at))} (${s.submitter_username ? '@' + esc(s.submitter_username) : 'Gast'})
+                        </div>
+                        ${s.description ? `<div class="${isFeature ? '' : 'muted'}" style="font-size:13px">${isFeature ? esc(s.description) : `„${esc(s.description)}“`}</div>` : ''}
+                        ${s.contact_info ? `<div class="subtle-meta">${isFeature ? 'Kontakt' : 'Prüf-Kontakt / Quelle'}: <strong>${esc(s.contact_info)}</strong></div>` : ''}
+                        ${s.review_note ? `<div class="subtle-meta">Notiz: ${esc(s.review_note)}</div>` : ''}
+                      </div>
+                    </div>
+                    <div class="admin-row-actions">
+                      ${
+                        isPending
+                          ? isFeature
+                            ? `
+                              <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Übernehmen / Geplant</button>
+                              <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
+                            `
+                            : `
+                              <div class="admin-store-coords">
+                                <input type="number" step="any" class="input-dark" id="admStLat_${esc(s.id)}" value="${s.lat !== null && s.lat !== undefined ? esc(String(s.lat)) : ''}" placeholder="Lat (z. B. 48.77)" aria-label="Breitengrad" />
+                                <input type="number" step="any" class="input-dark" id="admStLng_${esc(s.id)}" value="${s.lng !== null && s.lng !== undefined ? esc(String(s.lng)) : ''}" placeholder="Lng (z. B. 9.18)" aria-label="Längengrad" />
+                              </div>
+                              <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Auf Karte übernehmen</button>
+                              <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
+                            `
+                          : `<span class="subtle-meta">${s.status === 'APPROVED' ? (isFeature ? 'Geplant / Übernommen' : 'Live auf der Karte') : 'Abgelehnt'}</span>`
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+      return {
+        countText: `${filtered.length} Einreichungen (${stats.pending_store_submissions || 0} offen) · ${stats.total_stores || state.stores.length} Shops · ${stats.total_halls || state.halls.length} Halls live`,
+        html
+      };
+    }
+    if (state.admin.tab === 'invites') {
+      const allInvites = data?.chat_invites || [];
+      const filtered = allInvites.filter((inv) => {
+        if (!q) return true;
+        return (
+          String(inv.code || '').toLowerCase().includes(q) ||
+          String(inv.created_by_username || '').toLowerCase().includes(q)
+        );
+      });
+      const html =
+        filtered.length === 0
+          ? `<div class="muted" style="padding:18px;text-align:center">Keine aktiven Einladungscodes vorhanden. Erstelle oben einen neuen Einmal-Code.</div>`
+          : filtered
+              .map((inv) => {
+                const expMs = inv.expires_at ? Date.parse(inv.expires_at) : 0;
+                const daysLeft = expMs ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
+                return `
+                  <div class="admin-row">
+                    <div class="admin-row-main">
+                      <div class="admin-row-info">
+                        <div class="admin-row-title">
+                          <code class="invite-code-val" style="font-size:14px">${esc(inv.code)}</code>
+                          <span class="status-pill-active">EINMAL-CODE</span>
+                        </div>
+                        <div class="subtle-meta">
+                          Erstellt von <strong>@${esc(inv.created_by_username || 'Admin')}</strong> · am ${esc(formatDateDE(inv.created_at))} · Gültig bis ${esc(formatDateDE(inv.expires_at))} (noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'})
+                        </div>
+                      </div>
+                    </div>
+                    <div class="admin-row-actions">
+                      <button type="button" class="btn btn-sm btn-ghost" data-adm-inv-copy="${esc(inv.code)}">Kopieren</button>
+                      ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-adm-inv-del="${esc(inv.code)}">Löschen</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+      return {
+        countText: `${filtered.length} aktive Einmal-Codes · Jeder Code ist 1× gültig und wird beim Einlösen sofort gelöscht.`,
+        html
+      };
+    }
+    return { countText: null, html: '' };
+  };
 
   let tabBodyHtml = '';
   if (state.admin.loading && !data) {
     tabBodyHtml = `<div class="guest-empty-card"><p>Lade Admin-Übersicht…</p></div>`;
   } else if (state.admin.tab === 'reports') {
-    const allReports = data?.reports || [];
-    const filtered = allReports.filter((r) => {
-      if (state.admin.reportFilter === 'OPEN' && r.status !== 'OPEN') return false;
-      if (!q) return true;
-      return (
-        String(r.id).toLowerCase().includes(q) ||
-        String(r.reason).toLowerCase().includes(q) ||
-        String(r.details).toLowerCase().includes(q) ||
-        String(r.artwork_title || '').toLowerCase().includes(q) ||
-        String(r.reported_username || '').toLowerCase().includes(q) ||
-        String(r.comment_content || '').toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
         <div class="admin-subfilter-pills">
@@ -7688,332 +8372,44 @@ function renderAdminView() {
         </div>
         <input type="search" id="adminSearchInput" class="input-dark" placeholder="Meldungen durchsuchen…" value="${esc(state.admin.query)}" />
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine passenden Meldungen vorhanden.</div>`
-            : filtered
-                .map((r) => {
-                  const isOpen = r.status === 'OPEN';
-                  const reasonTxt = REPORT_REASON_LABELS[r.reason] || r.reason;
-                  const targetDesc =
-                    r.target_type === 'ARTWORK'
-                      ? `Foto/Beitrag: ${esc(r.artwork_title || r.artwork_id || 'bereits entfernt')}`
-                      : r.target_type === 'COMMENT'
-                        ? `Kommentar: „${esc((r.comment_content || 'bereits entfernt').slice(0, 140))}“`
-                        : r.target_type === 'USER'
-                          ? `Nutzer: @${esc(r.reported_username || r.reported_user_id || 'gelöscht')}`
-                          : `Allgemeiner Hinweis (${esc(r.target_url || 'Website')})`;
-                  return `
-                    <div class="admin-row">
-                      <div class="admin-row-main">
-                        ${r.artwork_thumbnail_url ? `<img class="admin-thumb" src="${esc(r.artwork_thumbnail_url)}" alt="" />` : ''}
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            <span>${esc(reasonTxt)}</span>
-                            <span class="mod-status-pill${isOpen ? '' : ' resolved'}">${isOpen ? 'OFFEN' : esc(r.status)}</span>
-                          </div>
-                          <div class="subtle-meta">Ticket <code>${esc(r.id)}</code> · Melder: ${r.reporter_username ? '@' + esc(r.reporter_username) : 'Nicht-Nutzer (Gast)'} · ${formatDateDE(r.created_at)}</div>
-                          <div style="font-size:13px">${targetDesc}</div>
-                          ${r.details ? `<div class="muted" style="font-size:12.5px">„${esc(r.details)}“</div>` : ''}
-                          ${r.reporter_contact ? `<div class="subtle-meta">Rückmelde-Kontakt: ${esc(r.reporter_contact)}</div>` : ''}
-                          ${r.resolution_note ? `<div class="subtle-meta">Notiz: ${esc(r.resolution_note)}</div>` : ''}
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        ${
-                          isOpen && r.artwork_id
-                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_ARTWORK">Foto löschen & schließen</button>`
-                            : ''
-                        }
-                        ${
-                          isOpen && r.comment_id
-                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="DELETE_COMMENT">Kommentar löschen</button>`
-                            : ''
-                        }
-                        ${
-                          isOpen && isAdmin && r.reported_user_id && r.reported_user_id !== state.activeUserId
-                            ? `<button type="button" class="btn btn-sm btn-danger" data-adm-rep="${esc(r.id)}" data-adm-act="SUSPEND_USER">Nutzer sperren</button>`
-                            : ''
-                        }
-                        ${
-                          isOpen
-                            ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-rep="${esc(r.id)}" data-adm-act="NONE">Als geprüft schließen</button>`
-                            : ''
-                        }
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else if (state.admin.tab === 'artworks') {
-    const allArtworks = data?.artworks || [];
-    const filtered = allArtworks.filter((a) => {
-      if (!q) return true;
-      return (
-        String(a.title).toLowerCase().includes(q) ||
-        String(a.uploader_username || '').toLowerCase().includes(q) ||
-        String(a.spot_label || '').toLowerCase().includes(q) ||
-        String(a.transit_code || '').toLowerCase().includes(q) ||
-        String(a.style || '').toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="muted">${filtered.length} von ${allArtworks.length} Uploads</div>
+        <div class="muted" id="adminCountLabel"></div>
         <input type="search" id="adminSearchInput" class="input-dark" placeholder="Titel, @Uploader, Ort, Linie suchen…" value="${esc(state.admin.query)}" />
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine Uploads gefunden.</div>`
-            : filtered
-                .map((a) => {
-                  const loc = a.transit_code
-                    ? `${a.transit_city ? a.transit_city + ' · ' : ''}${a.transit_code}`
-                    : a.spot_label
-                      ? `${a.spot_label}${a.spot_district ? ' (' + a.spot_district + ')' : ''}`
-                      : 'Spot';
-                  return `
-                    <div class="admin-row">
-                      <div class="admin-row-main">
-                        <img class="admin-thumb" src="${esc(a.thumbnail_url)}" alt="${esc(a.title)}" />
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            <span>${esc(a.title)}</span>
-                            <span class="role-badge">${esc(a.style)}</span>
-                            ${a.surface ? `<span class="role-badge">${esc(a.surface)}</span>` : ''}
-                            ${a.anonymous_upload ? `<span class="role-badge">Anonym gepostet</span>` : ''}
-                          </div>
-                          <div class="subtle-meta">
-                            Uploader: <strong>${a.uploader_username ? '@' + esc(a.uploader_username) : 'gelöschtes Konto'}</strong>
-                            · ${esc(loc)} · ${esc(a.captured_at)} · ${a.comment_count} Kommentare
-                          </div>
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        <select class="input-dark admin-inline-select" data-adm-aw-status="${esc(a.id)}" aria-label="Status ändern">
-                          ${['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED']
-                            .map((st) => `<option value="${st}"${a.status === st ? ' selected' : ''}>${esc(statusLabel(st))}</option>`)
-                            .join('')}
-                        </select>
-                        <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-edit="${esc(a.id)}">${SVG.edit}<span>Bearbeiten</span></button>
-                        <button type="button" class="btn btn-sm btn-ghost" data-adm-aw-open="${esc(a.id)}">Ansehen</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-adm-aw-del="${esc(a.id)}">Runternehmen</button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else if (state.admin.tab === 'users') {
-    const allUsers = data?.users || [];
-    const filtered = allUsers.filter((u) => {
-      if (!q) return true;
-      return (
-        String(u.username).toLowerCase().includes(q) ||
-        String(u.role).toLowerCase().includes(q) ||
-        String(u.bio || '').toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="muted">${filtered.length} von ${allUsers.length} registrierten Konten</div>
+        <div class="muted" id="adminCountLabel"></div>
         <input type="search" id="adminSearchInput" class="input-dark" placeholder="@Nutzername oder Rolle suchen…" value="${esc(state.admin.query)}" />
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine Nutzer gefunden.</div>`
-            : filtered
-                .map((u) => {
-                  const isSelf = u.id === state.activeUserId;
-                  return `
-                    <div class="admin-row${u.is_suspended ? ' suspended' : ''}">
-                      <div class="admin-row-main">
-                        <button type="button" class="user-list-identity" style="flex:0 0 auto" data-open-profile="${esc(u.id)}">${avatarHtml(u, 'md')}</button>
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(u.id)}">@${esc(u.username)}</button>
-                            <span class="role-badge ${esc(u.role)}">${esc(u.role)}</span>
-                            <span class="${u.is_suspended ? 'status-pill-suspended' : 'status-pill-active'}">${u.is_suspended ? 'GESPERRT' : 'AKTIV'}</span>
-                            <span class="trust-badge ${u.chat_revoked ? 'revoked' : u.chat_trusted ? 'verified' : 'pending'}">${u.chat_revoked ? 'CHAT GESPERRT' : u.chat_trusted ? (u.chat_trust_reason === 'INVITED' ? 'E2EE EINGELADEN' : 'E2EE FREI') : 'E2EE NEU'}</span>
-                            ${isSelf ? `<span class="subtle-meta">(Du)</span>` : ''}
-                          </div>
-                          <div class="subtle-meta">
-                            ${u.artwork_count} Uploads · ${u.comment_count} Kommentare · ${u.times_reported}× gemeldet · Beigetreten: ${formatDateDE(u.created_at)}${u.chat_invited_by_username ? ` · Eingeladen von @${esc(u.chat_invited_by_username)}` : ''}${u.terms_version ? ` · AGB ${esc(u.terms_version)}` : ''}
-                          </div>
-                          ${u.is_suspended && u.suspension_reason ? `<div class="subtle-meta" style="color:var(--red)">Sperrgrund: ${esc(u.suspension_reason)}</div>` : ''}
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        ${
-                          isAdmin && !isSelf
-                            ? `
-                              <select class="input-dark admin-inline-select" data-adm-user-role="${esc(u.id)}" aria-label="Rolle ändern">
-                                <option value="USER"${u.role === 'USER' ? ' selected' : ''}>USER</option>
-                                <option value="MODERATOR"${u.role === 'MODERATOR' ? ' selected' : ''}>MODERATOR</option>
-                                <option value="ADMIN"${u.role === 'ADMIN' ? ' selected' : ''}>ADMIN</option>
-                              </select>
-                              <button type="button" class="btn btn-sm ${u.chat_trusted ? 'btn-ghost' : 'btn-primary'}" data-adm-user-chat-trust="${esc(u.id)}" data-next-trust="${u.chat_trusted ? '0' : '1'}">
-                                ${u.chat_trusted ? 'Chat sperren' : 'Chat freischalten'}
-                              </button>
-                              <button type="button" class="btn btn-sm ${u.is_suspended ? 'btn-primary' : 'btn-ghost'}" data-adm-user-suspend="${esc(u.id)}">
-                                ${u.is_suspended ? 'Entsperren' : 'Sperren'}
-                              </button>
-                              ${
-                                u.artwork_count > 0
-                                  ? `<button type="button" class="btn btn-sm btn-ghost" data-adm-user-wipe-uploads="${esc(u.id)}">Uploads löschen (${u.artwork_count})</button>`
-                                  : ''
-                              }
-                              <button type="button" class="btn btn-sm btn-danger" data-adm-user-del="${esc(u.id)}">Konto löschen</button>
-                            `
-                            : `<span class="subtle-meta">${isSelf ? 'Eigenes Admin-Konto geschützt' : 'Nur für Admins bearbeitbar'}</span>`
-                        }
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else if (state.admin.tab === 'comments') {
-    const allComments = data?.comments || [];
-    const filtered = allComments.filter((c) => {
-      if (!q) return true;
-      return (
-        String(c.content).toLowerCase().includes(q) ||
-        String(c.username).toLowerCase().includes(q) ||
-        String(c.artwork_title).toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="muted">${filtered.length} von ${allComments.length} Kommentaren</div>
+        <div class="muted" id="adminCountLabel"></div>
         <input type="search" id="adminSearchInput" class="input-dark" placeholder="Kommentartext oder @Autor suchen…" value="${esc(state.admin.query)}" />
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine Kommentare gefunden.</div>`
-            : filtered
-                .map(
-                  (c) => `
-                    <div class="admin-row">
-                      <div class="admin-row-info" style="flex:1">
-                        <div class="admin-row-title">
-                          <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(c.user_id)}">@${esc(c.username)}</button>
-                          <span class="subtle-meta">zu „${esc(c.artwork_title || c.artwork_id)}“ · ${formatDateDE(c.created_at)}</span>
-                        </div>
-                        <div style="font-size:13px">${esc(c.content)}</div>
-                      </div>
-                      <div class="admin-row-actions">
-                        <button type="button" class="btn btn-sm btn-danger" data-adm-cmt-del="${esc(c.id)}">Löschen</button>
-                      </div>
-                    </div>
-                  `
-                )
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else if (state.admin.tab === 'stores') {
-    const allSubs = data?.store_submissions || [];
-    const filtered = allSubs.filter((s) => {
-      if (!q) return true;
-      return (
-        String(s.name).toLowerCase().includes(q) ||
-        String(s.city).toLowerCase().includes(q) ||
-        String(s.address).toLowerCase().includes(q) ||
-        String(s.kind || 'STORE').toLowerCase().includes(q) ||
-        String(s.status).toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="muted">${filtered.length} Einreichungen (${stats.pending_store_submissions || 0} offen) · ${stats.total_stores || state.stores.length} Shops · ${stats.total_halls || state.halls.length} Halls live</div>
+        <div class="muted" id="adminCountLabel"></div>
         <input type="search" id="adminSearchInput" class="input-dark" placeholder="Name, Stadt, Shop, Hall, Feature suchen…" value="${esc(state.admin.query)}" />
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Noch keine Shop-, Hall- oder Feature-Einreichungen vorhanden.</div>`
-            : filtered
-                .map((s) => {
-                  const isPending = s.status === 'PENDING';
-                  const kindUp = String(s.kind || 'STORE').toUpperCase();
-                  const isHof = kindUp === 'HOF';
-                  const isFeature = kindUp === 'FEATURE';
-                  const pillCls = s.status === 'APPROVED' ? 'status-pill-active' : s.status === 'REJECTED' ? 'status-pill-suspended' : 'mod-status-pill';
-                  const kindBadge = isFeature
-                    ? `<span class="feature-tag-pill">FEATURE</span>`
-                    : isHof
-                      ? `<span class="hof-tag-pill">HALL OF FAME</span>`
-                      : `<span class="role-badge">SHOP</span>`;
-                  return `
-                    <div class="admin-row">
-                      <div class="admin-row-main">
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            ${kindBadge}
-                            <span>${esc(s.name)}</span>
-                            <span class="role-badge">${esc(s.city)}</span>
-                            ${isFeature && s.address ? `<span class="role-badge">${esc(s.address)}</span>` : ''}
-                            <span class="${pillCls}">${esc(s.status)}</span>
-                          </div>
-                          ${!isFeature ? `<div style="font-size:13px">${esc(s.address)}</div>` : ''}
-                          <div class="subtle-meta">
-                            ${!isFeature && s.hours ? `${esc(s.hours)} · ` : ''}${!isFeature && Array.isArray(s.brands) && s.brands.length ? `${esc(s.brands.join(', '))} · ` : ''}Eingereicht: ${formatDateDE(s.created_at)} (${s.submitter_username ? '@' + esc(s.submitter_username) : 'Gast'})
-                          </div>
-                          ${s.description ? `<div class="${isFeature ? '' : 'muted'}" style="font-size:13px">${isFeature ? esc(s.description) : `„${esc(s.description)}“`}</div>` : ''}
-                          ${s.contact_info ? `<div class="subtle-meta">${isFeature ? 'Kontakt' : 'Prüf-Kontakt / Quelle'}: <strong>${esc(s.contact_info)}</strong></div>` : ''}
-                          ${s.review_note ? `<div class="subtle-meta">Notiz: ${esc(s.review_note)}</div>` : ''}
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        ${
-                          isPending
-                            ? isFeature
-                              ? `
-                                <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Übernehmen / Geplant</button>
-                                <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="FEATURE" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
-                              `
-                              : `
-                                <div class="admin-store-coords">
-                                  <input type="number" step="any" class="input-dark" id="admStLat_${esc(s.id)}" value="${s.lat !== null && s.lat !== undefined ? esc(String(s.lat)) : ''}" placeholder="Lat (z. B. 48.77)" aria-label="Breitengrad" />
-                                  <input type="number" step="any" class="input-dark" id="admStLng_${esc(s.id)}" value="${s.lng !== null && s.lng !== undefined ? esc(String(s.lng)) : ''}" placeholder="Lng (z. B. 9.18)" aria-label="Längengrad" />
-                                </div>
-                                <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Auf Karte übernehmen</button>
-                                <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-kind="${esc(kindUp)}" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
-                              `
-                            : `<span class="subtle-meta">${s.status === 'APPROVED' ? (isFeature ? 'Geplant / Übernommen' : 'Live auf der Karte') : 'Abgelehnt'}</span>`
-                        }
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else if (state.admin.tab === 'invites') {
-    const allInvites = data?.chat_invites || [];
-    const filtered = allInvites.filter((inv) => {
-      if (!q) return true;
-      return (
-        String(inv.code || '').toLowerCase().includes(q) ||
-        String(inv.created_by_username || '').toLowerCase().includes(q)
-      );
-    });
     tabBodyHtml = `
       <div class="admin-toolbar">
-        <div class="muted">${filtered.length} aktive Einmal-Codes · Jeder Code ist 1× gültig und wird beim Einlösen sofort gelöscht.</div>
+        <div class="muted" id="adminCountLabel"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           ${
             isAdmin
@@ -8031,37 +8427,7 @@ function renderAdminView() {
           <input type="search" id="adminSearchInput" class="input-dark" placeholder="Code oder @Admin suchen…" value="${esc(state.admin.query)}" />
         </div>
       </div>
-      <div class="admin-list">
-        ${
-          filtered.length === 0
-            ? `<div class="muted" style="padding:18px;text-align:center">Keine aktiven Einladungscodes vorhanden. Erstelle oben einen neuen Einmal-Code.</div>`
-            : filtered
-                .map((inv) => {
-                  const expMs = inv.expires_at ? Date.parse(inv.expires_at) : 0;
-                  const daysLeft = expMs ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
-                  return `
-                    <div class="admin-row">
-                      <div class="admin-row-main">
-                        <div class="admin-row-info">
-                          <div class="admin-row-title">
-                            <code class="invite-code-val" style="font-size:14px">${esc(inv.code)}</code>
-                            <span class="status-pill-active">EINMAL-CODE</span>
-                          </div>
-                          <div class="subtle-meta">
-                            Erstellt von <strong>@${esc(inv.created_by_username || 'Admin')}</strong> · am ${formatDateDE(inv.created_at)} · Gültig bis ${formatDateDE(inv.expires_at)} (noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'})
-                          </div>
-                        </div>
-                      </div>
-                      <div class="admin-row-actions">
-                        <button type="button" class="btn btn-sm btn-ghost" data-adm-inv-copy="${esc(inv.code)}">Kopieren</button>
-                        ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-adm-inv-del="${esc(inv.code)}">Löschen</button>` : ''}
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')
-        }
-      </div>
+      <div class="admin-list" id="adminRowsWrap"></div>
     `;
   } else {
     tabBodyHtml = `
@@ -8152,7 +8518,220 @@ function renderAdminView() {
     </div>
   `;
 
-  // Wire admin view events
+  const renderAdminRows = () => {
+    const rowsWrap = byId('adminRowsWrap');
+    if (!rowsWrap) return;
+    const { countText, html } = buildRowsForCurrentTab();
+    const countEl = byId('adminCountLabel');
+    if (countEl && countText !== null) countEl.textContent = countText;
+    rowsWrap.innerHTML = html;
+
+    // Report actions
+    rowsWrap.querySelectorAll('[data-adm-rep]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const repId = btn.dataset.admRep;
+        const action = btn.dataset.admAct;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/moderation/reports/${encodeURIComponent(repId)}/resolve`, {
+            method: 'POST',
+            body: JSON.stringify({
+              status: 'RESOLVED',
+              action,
+              resolution_note:
+                action === 'DELETE_ARTWORK'
+                  ? 'Beitrag inkl. Bilddatei durch Moderation entfernt'
+                  : action === 'DELETE_COMMENT'
+                    ? 'Kommentar durch Moderation entfernt'
+                    : action === 'SUSPEND_USER'
+                      ? 'Konto durch Moderation wegen Regelverstoß gesperrt'
+                      : 'Geprüft und abgeschlossen'
+            })
+          });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast('Meldung bearbeitet.');
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      })
+    );
+
+    // Artwork status / edit / open / delete
+    rowsWrap.querySelectorAll('[data-adm-aw-status]').forEach((sel) =>
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api(`/api/admin/artworks/${encodeURIComponent(sel.dataset.admAwStatus)}/status`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: sel.value })
+          });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast('Status aktualisiert.');
+        } catch (err) { toast(err.message, true); }
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-aw-edit]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwEdit) || getArtwork(btn.dataset.admAwEdit);
+        if (aw) openAdminEditArtworkModal(aw);
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-aw-open]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        openArtworkOnMap(btn.dataset.admAwOpen);
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-aw-del]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwDel);
+        if (aw) openAdminDeleteArtworkModal(aw);
+      })
+    );
+
+    // User role / chat-trust / suspend / wipe uploads / delete
+    rowsWrap.querySelectorAll('[data-adm-user-role]').forEach((sel) =>
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api(`/api/admin/users/${encodeURIComponent(sel.dataset.admUserRole)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ role: sel.value })
+          });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast(`Rolle auf ${sel.value} geändert.`);
+        } catch (err) { toast(err.message, true); loadAdminOverview(true); }
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-user-chat-trust]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const uid = btn.dataset.admUserChatTrust;
+        const enable = btn.dataset.nextTrust === '1';
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/admin/users/${encodeURIComponent(uid)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ chat_trusted: enable })
+          });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast(enable ? 'E2EE-Chat für dieses Konto freigeschaltet.' : 'E2EE-Chat für dieses Konto gesperrt.');
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-user-suspend]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserSuspend);
+        if (u) openAdminSuspendModal(u);
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-user-wipe-uploads]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserWipeUploads);
+        if (u) openAdminWipeUploadsModal(u);
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-user-del]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserDel);
+        if (u) openAdminDeleteUserModal(u);
+      })
+    );
+
+    // Store / Hall / Feature submission review
+    rowsWrap.querySelectorAll('[data-adm-store-act]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const subId = btn.dataset.admStoreId;
+        const decision = btn.dataset.admStoreAct;
+        const kindUp = btn.dataset.admStoreKind || 'STORE';
+        const isFeature = kindUp === 'FEATURE';
+        const lat = byId(`admStLat_${subId}`)?.value.trim() || '';
+        const lng = byId(`admStLng_${subId}`)?.value.trim() || '';
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/admin/store-submissions/${encodeURIComponent(subId)}/review`, {
+            method: 'POST',
+            body: JSON.stringify({
+              decision,
+              lat: isFeature ? undefined : lat,
+              lng: isFeature ? undefined : lng,
+              review_note:
+                decision === 'APPROVE'
+                  ? isFeature
+                    ? 'Als Feature-Idee übernommen / geplant'
+                    : 'Geprüft und auf der Karte freigeschaltet'
+                  : 'Nach Prüfung nicht aufgenommen'
+            })
+          });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast(
+            decision === 'APPROVE'
+              ? isFeature
+                ? 'Feature-Idee als geplant übernommen!'
+                : res.hall
+                  ? 'Hall of Fame freigegeben & live auf der Karte sichtbar!'
+                  : 'Shop freigegeben & live auf der Karte sichtbar!'
+              : 'Vorschlag abgelehnt.'
+          );
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      })
+    );
+
+    // Admin Chat-Codes row actions
+    rowsWrap.querySelectorAll('[data-adm-inv-copy]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const code = btn.dataset.admInvCopy;
+        if (code && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(code).then(() => toast(`Code ${code} kopiert.`)).catch(() => toast(code));
+        } else if (code) {
+          toast(`Code: ${code}`);
+        }
+      })
+    );
+    rowsWrap.querySelectorAll('[data-adm-inv-del]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const code = btn.dataset.admInvDel;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/admin/chat-invites/${encodeURIComponent(code)}`, { method: 'DELETE' });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast(`Einmal-Code ${code} gelöscht.`);
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      })
+    );
+
+    // Comment delete
+    rowsWrap.querySelectorAll('[data-adm-cmt-del]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/admin/comments/${encodeURIComponent(btn.dataset.admCmtDel)}`, { method: 'DELETE' });
+          applyBootstrap(res.state);
+          await loadAdminOverview(true);
+          toast('Kommentar gelöscht.');
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      })
+    );
+  };
+
+  renderAdminRows();
+
+  // Wire admin view shell events (input stays mounted & never loses focus/IME!)
   byId('adminRefreshBtn')?.addEventListener('click', () => loadAdminOverview());
   container.querySelectorAll('[data-admin-tab]').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -8167,168 +8746,12 @@ function renderAdminView() {
       renderAdminView();
     })
   );
-  const searchEl = byId('adminSearchInput');
-  if (searchEl) {
-    searchEl.addEventListener('input', (e) => {
-      const pos = e.target.selectionStart;
-      state.admin.query = e.target.value;
-      renderAdminView();
-      const again = byId('adminSearchInput');
-      if (again) {
-        again.focus();
-        try { again.setSelectionRange(pos, pos); } catch (_) {}
-      }
-    });
-  }
+  byId('adminSearchInput')?.addEventListener('input', (e) => {
+    state.admin.query = e.target.value;
+    renderAdminRows();
+  });
 
-  // Report actions
-  container.querySelectorAll('[data-adm-rep]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const repId = btn.dataset.admRep;
-      const action = btn.dataset.admAct;
-      try {
-        const res = await api(`/api/moderation/reports/${encodeURIComponent(repId)}/resolve`, {
-          method: 'POST',
-          body: JSON.stringify({
-            status: 'RESOLVED',
-            action,
-            resolution_note:
-              action === 'DELETE_ARTWORK'
-                ? 'Beitrag inkl. Bilddatei durch Moderation entfernt'
-                : action === 'DELETE_COMMENT'
-                  ? 'Kommentar durch Moderation entfernt'
-                  : action === 'SUSPEND_USER'
-                    ? 'Konto durch Moderation wegen Regelverstoß gesperrt'
-                    : 'Geprüft und abgeschlossen'
-          })
-        });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast('Meldung bearbeitet.');
-      } catch (err) { toast(err.message, true); }
-    })
-  );
-
-  // Artwork status / open / delete
-  container.querySelectorAll('[data-adm-aw-status]').forEach((sel) =>
-    sel.addEventListener('change', async () => {
-      try {
-        const res = await api(`/api/admin/artworks/${encodeURIComponent(sel.dataset.admAwStatus)}/status`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: sel.value })
-        });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast('Status aktualisiert.');
-      } catch (err) { toast(err.message, true); }
-    })
-  );
-  container.querySelectorAll('[data-adm-aw-edit]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwEdit) || getArtwork(btn.dataset.admAwEdit);
-      if (aw) openAdminEditArtworkModal(aw);
-    })
-  );
-  container.querySelectorAll('[data-adm-aw-open]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      openArtworkOnMap(btn.dataset.admAwOpen);
-    })
-  );
-  container.querySelectorAll('[data-adm-aw-del]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const aw = (data?.artworks || []).find((a) => a.id === btn.dataset.admAwDel);
-      if (aw) openAdminDeleteArtworkModal(aw);
-    })
-  );
-
-  // User role / suspend / wipe uploads / delete
-  container.querySelectorAll('[data-adm-user-role]').forEach((sel) =>
-    sel.addEventListener('change', async () => {
-      try {
-        const res = await api(`/api/admin/users/${encodeURIComponent(sel.dataset.admUserRole)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ role: sel.value })
-        });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast(`Rolle auf ${sel.value} geändert.`);
-      } catch (err) { toast(err.message, true); loadAdminOverview(true); }
-    })
-  );
-  container.querySelectorAll('[data-adm-user-chat-trust]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const uid = btn.dataset.admUserChatTrust;
-      const enable = btn.dataset.nextTrust === '1';
-      try {
-        const res = await api(`/api/admin/users/${encodeURIComponent(uid)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ chat_trusted: enable })
-        });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast(enable ? 'E2EE-Chat für dieses Konto freigeschaltet.' : 'E2EE-Chat für dieses Konto gesperrt.');
-      } catch (err) { toast(err.message, true); }
-    })
-  );
-  container.querySelectorAll('[data-adm-user-suspend]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserSuspend);
-      if (u) openAdminSuspendModal(u);
-    })
-  );
-  container.querySelectorAll('[data-adm-user-wipe-uploads]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserWipeUploads);
-      if (u) openAdminWipeUploadsModal(u);
-    })
-  );
-  container.querySelectorAll('[data-adm-user-del]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserDel);
-      if (u) openAdminDeleteUserModal(u);
-    })
-  );
-
-  // Store / Hall / Feature submission review
-  container.querySelectorAll('[data-adm-store-act]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const subId = btn.dataset.admStoreId;
-      const decision = btn.dataset.admStoreAct;
-      const kindUp = btn.dataset.admStoreKind || 'STORE';
-      const isFeature = kindUp === 'FEATURE';
-      const lat = byId(`admStLat_${subId}`)?.value.trim() || '';
-      const lng = byId(`admStLng_${subId}`)?.value.trim() || '';
-      try {
-        const res = await api(`/api/admin/store-submissions/${encodeURIComponent(subId)}/review`, {
-          method: 'POST',
-          body: JSON.stringify({
-            decision,
-            lat: isFeature ? undefined : lat,
-            lng: isFeature ? undefined : lng,
-            review_note:
-              decision === 'APPROVE'
-                ? isFeature
-                  ? 'Als Feature-Idee übernommen / geplant'
-                  : 'Geprüft und auf der Karte freigeschaltet'
-                : 'Nach Prüfung nicht aufgenommen'
-          })
-        });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast(
-          decision === 'APPROVE'
-            ? isFeature
-              ? 'Feature-Idee als geplant übernommen!'
-              : res.hall
-                ? 'Hall of Fame freigegeben & live auf der Karte sichtbar!'
-                : 'Shop freigegeben & live auf der Karte sichtbar!'
-            : 'Vorschlag abgelehnt.'
-        );
-      } catch (err) { toast(err.message, true); }
-    })
-  );
-
-  // Admin Chat-Codes (Einmal-Einladungen)
+  // Admin Chat-Codes create button
   byId('adminCreateInviteBtn')?.addEventListener('click', async () => {
     const btn = byId('adminCreateInviteBtn');
     const ttlDays = Number(byId('adminInviteTtlSelect')?.value || 30);
@@ -8350,43 +8773,6 @@ function renderAdminView() {
       if (btn) btn.disabled = false;
     }
   });
-  container.querySelectorAll('[data-adm-inv-copy]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const code = btn.dataset.admInvCopy;
-      if (code && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(code).then(() => toast(`Code ${code} kopiert.`)).catch(() => toast(code));
-      } else if (code) {
-        toast(`Code: ${code}`);
-      }
-    })
-  );
-  container.querySelectorAll('[data-adm-inv-del]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const code = btn.dataset.admInvDel;
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/admin/chat-invites/${encodeURIComponent(code)}`, { method: 'DELETE' });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast(`Einmal-Code ${code} gelöscht.`);
-      } catch (err) {
-        toast(err.message, true);
-        btn.disabled = false;
-      }
-    })
-  );
-
-  // Comment delete
-  container.querySelectorAll('[data-adm-cmt-del]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      try {
-        const res = await api(`/api/admin/comments/${encodeURIComponent(btn.dataset.admCmtDel)}`, { method: 'DELETE' });
-        applyBootstrap(res.state);
-        await loadAdminOverview(true);
-        toast('Kommentar gelöscht.');
-      } catch (err) { toast(err.message, true); }
-    })
-  );
 }
 
 function openAdminEditArtworkModal(aw) {
@@ -8409,7 +8795,7 @@ function openAdminEditArtworkModal(aw) {
   const body = byId('adminEditModalBody');
   body.innerHTML = `
     <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
-      <img src="${esc(fullAw.thumbnail_url || fullAw.image_url)}" alt="${esc(fullAw.title)}" />
+      <img src="${esc(safeMediaUrl(fullAw.thumbnail_url || fullAw.image_url))}" alt="${esc(fullAw.title)}" />
       <div class="shared-aw-info">
         <div class="shared-aw-title">${esc(fullAw.title)}</div>
         <div class="shared-aw-sub">
@@ -8577,14 +8963,19 @@ function openAdminDeleteArtworkModal(aw) {
     </div>
   `;
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
-  byId('admConfirmDelAwBtn').addEventListener('click', async () => {
+  byId('admConfirmDelAwBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await api(`/api/admin/artworks/${encodeURIComponent(aw.id)}`, { method: 'DELETE' });
       byId('confirmModal').classList.add('hidden');
       applyBootstrap(res.state);
       await loadAdminOverview(true);
       toast('Upload inkl. Bilddatei entfernt.');
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+    }
   });
   byId('confirmModal').classList.remove('hidden');
 }
@@ -8619,6 +9010,8 @@ function openAdminSuspendModal(u) {
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
   byId('admSuspendForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const reason = willSuspend ? (byId('admSuspendReason')?.value.trim() || '') : '';
       const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
@@ -8629,7 +9022,10 @@ function openAdminSuspendModal(u) {
       applyBootstrap(res.state);
       await loadAdminOverview(true);
       toast(willSuspend ? `@${u.username} wurde gesperrt.` : `@${u.username} wurde entsperrt.`);
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      toast(err.message, true);
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
   byId('confirmModal').classList.remove('hidden');
 }
@@ -8647,14 +9043,19 @@ function openAdminWipeUploadsModal(u) {
     </div>
   `;
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
-  byId('admConfirmWipeBtn').addEventListener('click', async () => {
+  byId('admConfirmWipeBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}/uploads`, { method: 'DELETE' });
       byId('confirmModal').classList.add('hidden');
       applyBootstrap(res.state);
       await loadAdminOverview(true);
       toast(`${res.deleted_count} Uploads von @${u.username} entfernt.`);
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+    }
   });
   byId('confirmModal').classList.remove('hidden');
 }
@@ -8680,6 +9081,8 @@ function openAdminDeleteUserModal(u) {
   body.querySelector('[data-close-modal]').addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
   byId('admDelUserForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
         method: 'DELETE',
@@ -8689,7 +9092,10 @@ function openAdminDeleteUserModal(u) {
       applyBootstrap(res.state);
       await loadAdminOverview(true);
       toast(`Konto @${u.username} wurde gelöscht.`);
-    } catch (err) { toast(err.message, true); }
+    } catch (err) {
+      toast(err.message, true);
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
   byId('confirmModal').classList.remove('hidden');
 }
@@ -8701,7 +9107,7 @@ function bindStaticEvents() {
       if (btn.dataset.view === 'profile') {
         state.profileReturnView = null;
         state.profileUserId = state.activeUserId;
-        renderProfile();
+        state.dirtyViews.add('profile');
       }
       if (btn.dataset.view === 'messages' && isMobile()) {
         state.mobileThreadOpen = false;
@@ -8723,7 +9129,9 @@ function bindStaticEvents() {
   // Map Filter Popover toggle
   byId('mapFilterToggleBtn').addEventListener('click', (e) => {
     e.stopPropagation();
-    byId('mapFilterPopover').classList.toggle('hidden');
+    const pop = byId('mapFilterPopover');
+    const isHidden = pop.classList.toggle('hidden');
+    byId('mapFilterToggleBtn').setAttribute('aria-expanded', isHidden ? 'false' : 'true');
   });
 
   // Main-Map Click-to-Place Pin Mode
@@ -8737,13 +9145,21 @@ function bindStaticEvents() {
 
   byId('userSwitcherBtn').addEventListener('click', (e) => {
     e.stopPropagation();
-    byId('userSwitcherMenu').classList.toggle('hidden');
+    const menu = byId('userSwitcherMenu');
+    const isHidden = menu.classList.toggle('hidden');
+    byId('userSwitcherBtn').setAttribute('aria-expanded', isHidden ? 'false' : 'true');
   });
 
   document.addEventListener('click', (e) => {
-    if (!byId('userSwitcherWrap').contains(e.target)) byId('userSwitcherMenu').classList.add('hidden');
+    if (!byId('userSwitcherWrap').contains(e.target)) {
+      byId('userSwitcherMenu').classList.add('hidden');
+      byId('userSwitcherBtn')?.setAttribute('aria-expanded', 'false');
+    }
     if (!byId('globalSearchWrap').contains(e.target)) byId('searchDropdown').classList.add('hidden');
-    if (!byId('mapFilterPopoverWrap').contains(e.target)) byId('mapFilterPopover').classList.add('hidden');
+    if (!byId('mapFilterPopoverWrap').contains(e.target)) {
+      byId('mapFilterPopover').classList.add('hidden');
+      byId('mapFilterToggleBtn')?.setAttribute('aria-expanded', 'false');
+    }
   });
 
   const searchInput = byId('globalSearchInput');
@@ -8777,22 +9193,57 @@ function bindStaticEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (state.lightbox.open) {
-      if (e.key === 'Escape') closeLightbox();
-      else if (e.key === 'ArrowLeft') stepLightbox(-1);
-      else if (e.key === 'ArrowRight') stepLightbox(1);
-      return;
-    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       searchInput.focus();
       searchInput.select();
+      return;
+    }
+    if (state.lightbox.open && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
+      if (openModals.length === 0) {
+        if (e.key === 'ArrowLeft') stepLightbox(-1);
+        else stepLightbox(1);
+        return;
+      }
     }
     if (e.key === 'Escape') {
-      if (state.pickingOnMainMap) setMainMapPickingMode(false);
-      byId('searchDropdown').classList.add('hidden');
-      byId('mapFilterPopover').classList.add('hidden');
-      document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+      // 1. Open popovers / menus / search dropdown
+      const userMenu = byId('userSwitcherMenu');
+      const filterPop = byId('mapFilterPopover');
+      const searchDrop = byId('searchDropdown');
+      if (
+        (userMenu && !userMenu.classList.contains('hidden')) ||
+        (filterPop && !filterPop.classList.contains('hidden')) ||
+        (searchDrop && !searchDrop.classList.contains('hidden'))
+      ) {
+        userMenu?.classList.add('hidden');
+        byId('userSwitcherBtn')?.setAttribute('aria-expanded', 'false');
+        filterPop?.classList.add('hidden');
+        byId('mapFilterToggleBtn')?.setAttribute('aria-expanded', 'false');
+        searchDrop?.classList.add('hidden');
+        return;
+      }
+      // 2. Topmost visible modal (highest z-index / last in DOM)
+      const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
+      if (openModals.length > 0) {
+        openModals[openModals.length - 1].classList.add('hidden');
+        return;
+      }
+      // 3. Lightbox
+      if (state.lightbox.open) {
+        closeLightbox();
+        return;
+      }
+      // 4. Spot / Hall / Store Drawer
+      if (state.drawerMode) {
+        closeSpotDrawer();
+        return;
+      }
+      // 5. Map Pin-Picking Mode
+      if (state.pickingOnMainMap) {
+        setMainMapPickingMode(false);
+      }
     }
   });
 
@@ -8859,7 +9310,12 @@ function bindStaticEvents() {
     renderMapPins();
   });
 
-  byId('exploreQueryInput').addEventListener('input', (e) => { state.exploreFilters.query = e.target.value; renderExplore(); });
+  let exploreQueryTimer = null;
+  byId('exploreQueryInput').addEventListener('input', (e) => {
+    state.exploreFilters.query = e.target.value;
+    clearTimeout(exploreQueryTimer);
+    exploreQueryTimer = setTimeout(() => renderExplore(), 150);
+  });
   byId('exploreMinRating').addEventListener('change', (e) => { state.exploreFilters.minRating = Number(e.target.value); renderExplore(); });
   byId('exploreSort').addEventListener('change', (e) => { state.exploreFilters.sort = e.target.value; renderExplore(); });
   byId('resetExploreFiltersBtn').addEventListener('click', () => jumpToExploreFilter({}));
@@ -8922,16 +9378,21 @@ function bindStaticEvents() {
   // Browser Zurück/Vorwärts nativ unterstützen
   window.addEventListener('popstate', (e) => {
     const st = e.state;
+    const params = new URLSearchParams(window.location.search);
+    const urlGuideTab = params.get('tab');
     if (st && st.view === 'profile' && st.profileUserId) {
       openUserProfile(st.profileUserId, { fromPopState: true });
       return;
     }
     if (st && st.view) {
       if (st.view === 'profile') state.profileUserId = state.activeUserId;
+      if (st.view === 'guide') {
+        const gt = st.guideTab || urlGuideTab || 'manifest';
+        state.guideTab = ['manifest', 'graffiti', 'legal'].includes(gt) ? gt : 'manifest';
+      }
       switchView(st.view, { skipHistory: true });
       return;
     }
-    const params = new URLSearchParams(window.location.search);
     const profName = params.get('profile');
     if (profName) {
       const target = state.users.find((u) => u.username.toLowerCase() === profName.toLowerCase());
@@ -8941,6 +9402,9 @@ function bindStaticEvents() {
       }
     }
     const v = params.get('view');
+    if (v === 'guide') {
+      state.guideTab = ['manifest', 'graffiti', 'legal'].includes(urlGuideTab) ? urlGuideTab : 'manifest';
+    }
     switchView(['map', 'explore', 'messages', 'profile', 'guide', 'admin'].includes(v) ? v : 'map', { skipHistory: true });
   });
 
@@ -8969,6 +9433,7 @@ function bindStaticEvents() {
         })
       });
       let finalState = res.state;
+      resetLocalE2eeMemory();
       // E2EE-Tresor nahtlos lokal entsperren (oder für Bestandsaccounts automatisch anlegen)
       if (hasE2eeSupport() && res.user) {
         try {
@@ -9037,6 +9502,7 @@ function bindStaticEvents() {
           encrypted_private_key: e2eeBundle ? e2eeBundle.encryptedPrivateKey : null
         })
       });
+      resetLocalE2eeMemory();
       if (e2eeBundle && res.user?.id) {
         await window.SprayMapE2EE.storePrivateKey(res.user.id, e2eeBundle.nonExtractablePrivateKey);
         state.e2ee.userId = res.user.id;
@@ -9066,6 +9532,12 @@ function bindStaticEvents() {
   const dropzone = byId('uploadDropzone');
   const fileInput = byId('uploadFileInput');
   dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
   byId('changePhotoBtn').addEventListener('click', (e) => { e.stopPropagation(); fileInput.click(); });
   dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
   dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
@@ -9110,12 +9582,16 @@ function bindStaticEvents() {
       toast('Bitte wähle zuerst ein Foto aus.', true);
       return;
     }
+    const isTransit = state.upload.targetMode === 'TRANSIT';
+    const selectedLineId = isTransit ? byId('uploadTransitLine').value : null;
+    if (isTransit && !selectedLineId) {
+      toast('Bitte wähle eine S-Bahn- oder U-Bahn-Linie aus.', true);
+      return;
+    }
     const submitBtn = byId('submitUploadBtn');
     submitBtn.disabled = true;
     submitBtn.textContent = 'Wird gespeichert…';
     try {
-      const isTransit = state.upload.targetMode === 'TRANSIT';
-      const selectedLineId = isTransit ? byId('uploadTransitLine').value : null;
       const osmLineObj = selectedLineId && state.osmTransitLines.has(selectedLineId) ? state.osmTransitLines.get(selectedLineId) : null;
 
       const payload = {
@@ -9173,10 +9649,15 @@ function bindStaticEvents() {
   });
 
   // Resize listener so MapLibre adapts smoothly on orientation change
+  let resizeRaf = 0;
   window.addEventListener('resize', () => {
-    if (state.map && !state.useFallbackMap && state.activeView === 'map') {
-      state.map.resize();
-    }
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      if (state.map && !state.useFallbackMap && state.activeView === 'map') {
+        state.map.resize();
+      }
+    });
   });
 }
 

@@ -49,7 +49,17 @@ export function validateMagicBytes(buffer) {
   if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return { mime: 'image/jpeg', ext: 'jpg' };
   }
-  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+  // Vollständige 8-Byte PNG-Signatur prüfen
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
     return { mime: 'image/png', ext: 'png' };
   }
   if (
@@ -62,8 +72,8 @@ export function validateMagicBytes(buffer) {
 }
 
 /**
- * Echtes binäres Entfernen von EXIF / GPS / XMP / IPTC / Kommentaren auf Byte-Ebene (Fail-Closed).
- * Läuft ohne native C++-Binaries 100% deterministisch auf macOS & AWS Lambda (Netlify).
+ * Echtes, strikt Fail-Closed binäres Entfernen von EXIF / GPS / XMP / IPTC / ICC / Kommentaren.
+ * Gibt bei beschädigten oder unvollständigen Dateien IMMER null/Fehler zurück (niemals Rohdaten!).
  */
 export function stripImageMetadata(buffer, mime) {
   try {
@@ -72,47 +82,70 @@ export function stripImageMetadata(buffer, mime) {
     else if (mime === 'image/png') stripped = stripPngMetadata(buffer);
     else if (mime === 'image/webp') stripped = stripWebpMetadata(buffer);
     if (!stripped || stripped.length < 16) {
-      return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als JPEG, PNG oder WebP speichern.' };
+      return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als gültiges JPEG, PNG oder WebP speichern.' };
     }
     return { ok: true, buffer: stripped };
   } catch (_) {
-    return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als JPEG, PNG oder WebP speichern.' };
+    return { ok: false, error: 'Bild-Metadaten konnten nicht sicher entfernt werden. Bitte als gültiges JPEG, PNG oder WebP speichern.' };
   }
 }
 
 function stripJpegMetadata(buf) {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return buf;
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
   const chunks = [buf.subarray(0, 2)]; // SOI
   let offset = 2;
+  let sawSos = false;
+  let sawEoi = false;
 
   while (offset < buf.length) {
-    if (buf[offset] !== 0xff) break;
+    if (buf[offset] !== 0xff) return null;
     while (offset < buf.length && buf[offset] === 0xff) offset++;
-    if (offset >= buf.length) break;
+    if (offset >= buf.length) return null;
     const marker = buf[offset];
     offset++;
 
-    // EOI oder Restart/Standalone-Marker ohne Länge
     if (marker === 0xd9) {
       chunks.push(Buffer.from([0xff, 0xd9]));
-      break;
+      sawEoi = true;
+      break; // Alles nach EOI (Trailing/Polyglot-Daten) wird verworfen
     }
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       chunks.push(Buffer.from([0xff, marker]));
       continue;
     }
-    if (offset + 2 > buf.length) break;
+    if (offset + 2 > buf.length) return null;
     const segLen = buf.readUInt16BE(offset);
-    if (segLen < 2 || offset + segLen > buf.length) break;
+    if (segLen < 2 || offset + segLen > buf.length) return null;
 
-    // SOS (Start of Scan): ab hier folgen nur noch Bilddaten bis Dateiende
     if (marker === 0xda) {
-      chunks.push(buf.subarray(offset - 2));
-      break;
+      // SOS (Start of Scan): Header behalten, danach Entropie-Daten bis zum nächsten echten Marker scannen
+      sawSos = true;
+      const sosStart = offset - 2;
+      offset += segLen;
+      let scanPos = offset;
+      while (scanPos < buf.length) {
+        if (buf[scanPos] === 0xff) {
+          let nextIdx = scanPos + 1;
+          while (nextIdx < buf.length && buf[nextIdx] === 0xff) nextIdx++;
+          if (nextIdx >= buf.length) return null;
+          const nextMarker = buf[nextIdx];
+          // 0x00 = byte-stuffed 0xFF; 0xD0..0xD7 = RSTn-Marker innerhalb des Scans
+          if (nextMarker === 0x00 || (nextMarker >= 0xd0 && nextMarker <= 0xd7)) {
+            scanPos = nextIdx + 1;
+            continue;
+          }
+          // Echter nächster Marker (z. B. EOI oder nächster Scan bei Progressive JPEG)
+          chunks.push(buf.subarray(sosStart, scanPos));
+          offset = scanPos;
+          break;
+        }
+        scanPos++;
+      }
+      if (scanPos >= buf.length) return null; // Fehlender EOI-Marker -> Fail-Closed!
+      continue;
     }
 
-    // Alle APP1..APP15 (EXIF, XMP, IPTC, ICC, GPS) und COM (0xFE) entfernen!
-    // Nur APP0 (JFIF-Header ohne GPS/EXIF) oder Bildstruktur-Marker behalten.
+    // Alle APP1..APP15 (EXIF, XMP, IPTC, ICC, GPS) und COM (0xFE) strikt entfernen!
     const isMetadataMarker = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
     if (!isMetadataMarker) {
       chunks.push(buf.subarray(offset - 2, offset + segLen));
@@ -120,49 +153,63 @@ function stripJpegMetadata(buf) {
     offset += segLen;
   }
 
+  if (!sawSos || !sawEoi) return null;
   const out = Buffer.concat(chunks);
-  return out.length >= 16 ? out : buf;
+  return out.length >= 16 ? out : null;
 }
 
 function stripPngMetadata(buf) {
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (buf.length < 12 || !buf.subarray(0, 8).equals(sig)) return buf;
+  if (!buf || buf.length < 33 || !buf.subarray(0, 8).equals(sig)) return null;
+  // iCCP, tEXt, zTXt, iTXt, eXIf, tIME usw. werden vollständig entfernt; nur reine Bild-/sRGB-Chunks bleiben
   const keepTypes = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'sRGB', 'cHRM']);
   const chunks = [sig];
   let offset = 8;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
 
   while (offset + 12 <= buf.length) {
     const length = buf.readUInt32BE(offset);
     const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
     const total = 12 + length;
-    if (offset + total > buf.length) break;
+    if (offset + total > buf.length) return null; // Abgeschnittener Chunk -> Fail-Closed!
+    if (type === 'IHDR') sawIhdr = true;
+    if (type === 'IDAT') sawIdat = true;
     if (keepTypes.has(type)) {
       chunks.push(buf.subarray(offset, offset + total));
     }
     offset += total;
-    if (type === 'IEND') break;
+    if (type === 'IEND') {
+      sawIend = true;
+      break; // Trailing-Daten nach IEND werden verworfen
+    }
   }
 
+  if (!sawIhdr || !sawIdat || !sawIend) return null;
   const out = Buffer.concat(chunks);
-  return out.length >= 32 ? out : buf;
+  return out.length >= 33 ? out : null;
 }
 
 function stripWebpMetadata(buf) {
-  if (buf.length < 16 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
-    return buf;
+  if (!buf || buf.length < 16 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    return null;
   }
   // EXIF, XMP und fremde ICC-Farbprofile (ICCP) strippen -> einheitliches sRGB ohne Kamera-Metadaten
   const dropTypes = new Set(['EXIF', 'XMP ', 'ICCP']);
+  const imageChunks = new Set(['VP8 ', 'VP8L', 'ALPH', 'ANMF']);
   const kept = [];
   let offset = 12;
+  let sawImageData = false;
 
   while (offset + 8 <= buf.length) {
     const fourcc = buf.subarray(offset, offset + 4).toString('ascii');
     const size = buf.readUInt32LE(offset + 4);
     const padded = 8 + size + (size % 2);
-    if (offset + 8 + size > buf.length) break;
+    if (offset + 8 + size > buf.length) return null; // Abgeschnittener Chunk -> Fail-Closed!
 
     if (!dropTypes.has(fourcc)) {
+      if (imageChunks.has(fourcc)) sawImageData = true;
       const slice = Buffer.from(buf.subarray(offset, Math.min(offset + padded, buf.length)));
       // In VP8X-Header die ICC (bit 5 = 0x20), EXIF (bit 3 = 0x08) und XMP (bit 2 = 0x04) Flags löschen
       if (fourcc === 'VP8X' && slice.length >= 12) {
@@ -173,7 +220,7 @@ function stripWebpMetadata(buf) {
     offset += padded;
   }
 
-  if (kept.length === 0) return buf;
+  if (!sawImageData || kept.length === 0) return null;
   const body = Buffer.concat(kept);
   const header = Buffer.alloc(12);
   header.write('RIFF', 0, 'ascii');
@@ -236,41 +283,53 @@ export async function saveUploadedImage(dataUrl, prefix = 'art') {
   };
 }
 
+const SAFE_MEDIA_KEY_RE = /^(art|thumb)_\d+_[a-f0-9]{12}\.(jpg|png|webp)$/;
+const ALLOWED_MEDIA_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function safeMimeFromKey(key, fallback = '') {
+  if (ALLOWED_MEDIA_MIMES.has(fallback)) return fallback;
+  const ext = path.extname(key).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  return 'application/octet-stream';
+}
+
 export async function readMediaObject(rawKey) {
   const key = String(rawKey || '').trim();
-  if (!/^[a-zA-Z0-9_.-]{6,120}$/.test(key) || key.includes('..')) return null;
+  if (!SAFE_MEDIA_KEY_RE.test(key)) return null;
 
   if (isNetlifyRuntime()) {
     const store = await getNetlifyBlobStore('spraymap-media');
     const entry = await store.getWithMetadata(key, { type: 'arrayBuffer' });
     if (entry === null) return null;
-    const contentType = entry.metadata?.contentType || 'application/octet-stream';
+    const contentType = safeMimeFromKey(key, entry.metadata?.contentType || '');
     return { data: Buffer.from(entry.data), contentType };
   }
 
   const dir = getLocalUploadsDir();
   const fullPath = path.join(dir, key);
   if (!fs.existsSync(fullPath)) return null;
-  let contentType = 'application/octet-stream';
+  try {
+    if (!fs.statSync(fullPath).isFile()) return null;
+  } catch (_) {
+    return null;
+  }
+  let metaMime = '';
   const metaPath = path.join(dir, `${key}.meta.json`);
   if (fs.existsSync(metaPath)) {
     try {
-      contentType = JSON.parse(fs.readFileSync(metaPath, 'utf8')).contentType || contentType;
+      metaMime = JSON.parse(fs.readFileSync(metaPath, 'utf8')).contentType || '';
     } catch (_) {}
-  } else {
-    const ext = path.extname(key).toLowerCase();
-    if (ext === '.jpg' || ext === '.jpeg') contentType = 'image/jpeg';
-    else if (ext === '.png') contentType = 'image/png';
-    else if (ext === '.webp') contentType = 'image/webp';
-    else if (ext === '.gif') contentType = 'image/gif';
   }
+  const contentType = safeMimeFromKey(key, metaMime);
   return { data: fs.readFileSync(fullPath), contentType };
 }
 
 export function extractMediaKey(urlOrKey) {
   const raw = String(urlOrKey || '').trim();
   const key = raw.startsWith('/api/media/') ? raw.slice('/api/media/'.length) : raw;
-  if (!/^[a-zA-Z0-9_.-]{6,120}$/.test(key) || key.includes('..')) return null;
+  if (!SAFE_MEDIA_KEY_RE.test(key)) return null;
   return key;
 }
 

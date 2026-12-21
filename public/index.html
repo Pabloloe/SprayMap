@@ -115,7 +115,7 @@
   </script>
 
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=30" />
+  <link rel="stylesheet" href="/styles.css?v=31" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -186,12 +186,12 @@
         </button>
 
         <div class="user-switcher hidden" id="userSwitcherWrap">
-          <button class="user-pill" id="userSwitcherBtn" title="Account-Menü">
+          <button class="user-pill" id="userSwitcherBtn" title="Account-Menü" aria-expanded="false" aria-haspopup="menu">
             <span class="avatar-circle sm" id="topUserAvatar"></span>
             <span class="user-pill-name" id="topUserName"></span>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="6 9 12 15 18 9"/></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <div class="switcher-menu hidden" id="userSwitcherMenu"></div>
+          <div class="switcher-menu hidden" id="userSwitcherMenu" role="menu"></div>
         </div>
 
         <button class="icon-btn mobile-only-btn" id="mobileGuideBtn" data-open-guide="manifest" title="Leitfaden, Graffiti-Kodex & Rechts-Einordnung" aria-label="Leitfaden öffnen">
@@ -229,12 +229,12 @@
               <div class="map-consent-badge">Datenschutz & Transparenz</div>
               <h2>Interaktive Stadtkarte laden</h2>
               <p>
-                Für die Kartendarstellung werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code>, OpenStreetMap-Daten) geladen.
-                Dabei wird deine IP-Adresse an den Kartendienst übertragen. SPRAYMAP setzt <strong>keine Werbe- oder Tracking-Cookies</strong>.
+                Für die Kartendarstellung werden Kartenkacheln von <strong>CARTO</strong> (<code>basemaps.cartocdn.com</code> über Fastly CDN, u. a. Server in den USA) sowie außerhalb unserer 48 lokal gespeicherten Städte ggf. EU-Overpass-Abfragen (<code>overpass-api.de</code>, <code>overpass.kumi.systems</code>) geladen.
+                Dabei wird deine IP-Adresse an diese Dienste übertragen. SPRAYMAP setzt <strong>keine Werbe- oder Tracking-Cookies</strong>.
               </p>
               <p class="subtle-meta">
+                Mit „Karte laden (merken)“ wird deine Einwilligung lokal im Browser gespeichert (inkl. ÖPNV-Cache). Bei „Nur für diese Sitzung“ wird nichts dauerhaft im Browser gespeichert.
                 Ohne Zustimmung werden keinerlei Verbindungen zu externen Kartendiensten aufgebaut — du kannst die Seite auch über „Entdecken“ nutzen.
-                Deine Wahl lässt sich jederzeit in den Datenschutz-Einstellungen widerrufen.
               </p>
               <div class="map-consent-actions">
                 <button type="button" class="btn btn-primary" id="acceptMapPersistBtn">Karte laden (merken)</button>
@@ -413,7 +413,7 @@
             </div>
 
             <div class="facet-group">
-              <label class="facet-label">Suche</label>
+              <label class="facet-label" for="exploreQueryInput">Suche</label>
               <input type="search" id="exploreQueryInput" class="input-dark" placeholder="Ort, Linie, Künstler…" />
             </div>
 
@@ -433,7 +433,7 @@
             </div>
 
             <div class="facet-group">
-              <label class="facet-label">Bewertung</label>
+              <label class="facet-label" for="exploreMinRating">Bewertung</label>
               <select id="exploreMinRating" class="input-dark">
                 <option value="0">Alle Bewertungen</option>
                 <option value="3.5">Ab 3,5 Sterne</option>
@@ -443,7 +443,7 @@
             </div>
 
             <div class="facet-group">
-              <label class="facet-label">Sortierung</label>
+              <label class="facet-label" for="exploreSort">Sortierung</label>
               <select id="exploreSort" class="input-dark">
                 <option value="newest">Neueste zuerst</option>
                 <option value="rating">Beste Bewertung</option>
@@ -552,10 +552,10 @@
   </div>
 
   <!-- ==================== MODAL: UPLOAD (SIMPLIFIED & INTUITIVE) ==================== -->
-  <div class="modal-backdrop hidden" id="uploadModal">
+  <div class="modal-backdrop hidden" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h2>Beitrag erstellen</h2>
+        <h2 id="uploadModalTitle">Beitrag erstellen</h2>
         <button class="icon-close" data-close-modal="uploadModal" aria-label="Schließen">✕</button>
       </div>
 
@@ -563,9 +563,9 @@
         <!-- LEFT: PHOTO + LOCATION -->
         <div class="upload-col">
           <div class="form-field">
-            <label class="field-label">1. Foto</label>
-            <div class="dropzone" id="uploadDropzone">
-              <input type="file" id="uploadFileInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
+            <label class="field-label" for="uploadFileInput">1. Foto</label>
+            <div class="dropzone" id="uploadDropzone" role="button" tabindex="0" aria-label="Foto auswählen oder hier ablegen">
+              <input type="file" id="uploadFileInput" accept="image/jpeg,image/png,image/webp" hidden />
               <div class="dropzone-preview hidden" id="uploadPreviewWrap">
                 <img id="uploadPreviewImg" alt="Vorschau" />
                 <button type="button" class="btn-chip preview-change-btn" id="changePhotoBtn">Ändern</button>
@@ -657,13 +657,13 @@
           <label class="field-label">3. Angaben</label>
 
           <div class="form-field">
-            <label class="mini-label">Titel *</label>
+            <label class="mini-label" for="uploadTitle">Titel *</label>
             <input type="text" id="uploadTitle" class="input-dark" placeholder="Kurzer Titel für das Bild" required />
           </div>
 
           <div class="coord-row">
             <div class="form-field" id="uploadStyleWrap">
-              <label class="mini-label">Style</label>
+              <label class="mini-label" for="uploadStyle">Style</label>
               <select id="uploadStyle" class="input-dark">
                 <option value="Wildstyle">Wildstyle</option>
                 <option value="Throw-up">Throw-up</option>
@@ -674,7 +674,7 @@
               </select>
             </div>
             <div class="form-field" id="uploadSurfaceWrap">
-              <label class="mini-label">Untergrund</label>
+              <label class="mini-label" for="uploadSurface">Untergrund</label>
               <select id="uploadSurface" class="input-dark">
                 <option value="Betonwand">Betonwand</option>
                 <option value="Hall of Fame">Hall of Fame</option>
@@ -688,18 +688,18 @@
 
           <div class="coord-row">
             <div class="form-field">
-              <label class="mini-label">Künstler / Crew (optional)</label>
+              <label class="mini-label" for="uploadArtist">Künstler / Crew (optional)</label>
               <input type="text" id="uploadArtist" class="input-dark" list="artistDatalist" placeholder="Name oder leer lassen" />
               <datalist id="artistDatalist"></datalist>
             </div>
             <div class="form-field">
-              <label class="mini-label">Aufnahmedatum</label>
+              <label class="mini-label" for="uploadCapturedAt">Aufnahmedatum</label>
               <input type="date" id="uploadCapturedAt" class="input-dark" required />
             </div>
           </div>
 
           <div class="form-field">
-            <label class="mini-label">Beschreibung (optional)</label>
+            <label class="mini-label" for="uploadDescription">Beschreibung (optional)</label>
             <textarea id="uploadDescription" class="input-dark" rows="2" placeholder="Kurze Notiz zum Bild…"></textarea>
           </div>
 
@@ -747,10 +747,10 @@
   </div>
 
   <!-- ==================== MODAL: SHARE TO CHAT ==================== -->
-  <div class="modal-backdrop hidden" id="shareModal">
+  <div class="modal-backdrop hidden" id="shareModal" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
-        <h2>Beitrag teilen</h2>
+        <h2 id="shareModalTitle">Beitrag teilen</h2>
         <button class="icon-close" data-close-modal="shareModal" aria-label="Schließen">✕</button>
       </div>
       <div class="modal-body" id="shareModalBody"></div>
@@ -758,7 +758,7 @@
   </div>
 
   <!-- ==================== MODAL: REPORT & APPROVALS ==================== -->
-  <div class="modal-backdrop hidden" id="reportModal">
+  <div class="modal-backdrop hidden" id="reportModal" role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
         <h2 id="reportModalTitle">Meldungen & Freigaben</h2>
@@ -769,7 +769,7 @@
   </div>
 
   <!-- ==================== MODAL: FULLSCREEN LIGHTBOX ==================== -->
-  <div class="lightbox-backdrop hidden" id="lightboxModal">
+  <div class="lightbox-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
     <div class="lightbox-topbar">
       <div class="lightbox-counter" id="lightboxCounter">1 / 1</div>
       <div class="lightbox-meta-title" id="lightboxTitle"></div>
@@ -789,7 +789,7 @@
   </div>
 
   <!-- ==================== MODAL: CONFIRMATION ==================== -->
-  <div class="modal-backdrop hidden" id="confirmModal">
+  <div class="modal-backdrop hidden" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
         <h2 id="confirmTitle">Bestätigen</h2>
@@ -800,10 +800,10 @@
   </div>
 
   <!-- ==================== MODAL: SAVE TO LIST ==================== -->
-  <div class="modal-backdrop hidden" id="saveListModal">
+  <div class="modal-backdrop hidden" id="saveListModal" role="dialog" aria-modal="true" aria-labelledby="saveListModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
-        <h2>Speichern</h2>
+        <h2 id="saveListModalTitle">Speichern</h2>
         <button class="icon-close" data-close-modal="saveListModal" aria-label="Schließen">✕</button>
       </div>
       <div class="modal-body" id="saveListBody"></div>
@@ -811,7 +811,7 @@
   </div>
 
   <!-- ==================== MODAL: PROFILE OPTIONS ==================== -->
-  <div class="modal-backdrop hidden" id="profileOptionsModal">
+  <div class="modal-backdrop hidden" id="profileOptionsModal" role="dialog" aria-modal="true" aria-labelledby="profileOptionsTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
         <h2 id="profileOptionsTitle">Optionen</h2>
@@ -822,7 +822,7 @@
   </div>
 
   <!-- ==================== MODAL: ADMIN UPLOAD BEARBEITEN ==================== -->
-  <div class="modal-backdrop hidden" id="adminEditModal">
+  <div class="modal-backdrop hidden" id="adminEditModal" role="dialog" aria-modal="true" aria-labelledby="adminEditModalTitle">
     <div class="modal modal-md">
       <div class="modal-header">
         <h2 id="adminEditModalTitle">Upload bearbeiten</h2>
@@ -833,7 +833,7 @@
   </div>
 
   <!-- ==================== MODAL: USER LIST (FOLLOWER / FOLGT / NEUER CHAT / GRUPPE) ==================== -->
-  <div class="modal-backdrop hidden" id="userListModal">
+  <div class="modal-backdrop hidden" id="userListModal" role="dialog" aria-modal="true" aria-labelledby="userListModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
         <h2 id="userListModalTitle">Nutzer</h2>
@@ -844,7 +844,7 @@
   </div>
 
   <!-- ==================== MODAL: AUTH (ANMELDEN / REGISTRIEREN) ==================== -->
-  <div class="modal-backdrop hidden" id="authModal">
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
         <h2 id="authModalTitle">Anmelden</h2>
@@ -859,11 +859,11 @@
 
         <form id="authLoginForm" style="display:flex;flex-direction:column;gap:12px">
           <div class="form-field">
-            <label class="mini-label">Pseudonym (@Nutzername)</label>
+            <label class="mini-label" for="loginUsername">Pseudonym (@Nutzername)</label>
             <input type="text" id="loginUsername" class="input-dark" placeholder="z. B. urban_lens" autocomplete="username" required />
           </div>
           <div class="form-field">
-            <label class="mini-label">Passwort</label>
+            <label class="mini-label" for="loginPassword">Passwort</label>
             <input type="password" id="loginPassword" class="input-dark" placeholder="Dein Passwort" autocomplete="current-password" required />
           </div>
           <button type="submit" class="btn btn-primary" id="loginSubmitBtn" style="width:100%;margin-top:4px">Anmelden</button>
@@ -877,19 +877,19 @@
             <strong>Wichtig – keine Passwort-Wiederherstellung:</strong> Dein Konto ist aus Datenschutzgründen mit <strong>keiner E-Mail-Adresse</strong> und keinem Klarnamen verknüpft. Wenn du dein Passwort vergisst, gibt es <strong>keine Möglichkeit, es wiederherzustellen oder zurückzusetzen</strong> – bewahre es deshalb sicher auf (z. B. im Passwort-Manager).
           </div>
           <div class="form-field">
-            <label class="mini-label">Pseudonym (@Nutzername) *</label>
+            <label class="mini-label" for="regUsername">Pseudonym (@Nutzername) *</label>
             <input type="text" id="regUsername" class="input-dark" placeholder="3–24 Zeichen (Buchstaben, Zahlen, _ . -)" autocomplete="username" required />
           </div>
           <div class="form-field">
-            <label class="mini-label">Passwort (mind. 8 Zeichen) *</label>
+            <label class="mini-label" for="regPassword">Passwort (mind. 8 Zeichen) *</label>
             <input type="password" id="regPassword" class="input-dark" placeholder="Sicheres Passwort wählen" autocomplete="new-password" minlength="8" required />
           </div>
           <div class="form-field">
-            <label class="mini-label">Kurz-Bio (optional)</label>
+            <label class="mini-label" for="regBio">Kurz-Bio (optional)</label>
             <input type="text" id="regBio" class="input-dark" placeholder="z. B. Fotografiert Wände & Züge" maxlength="240" />
           </div>
           <div class="form-field">
-            <label class="mini-label">Einladungscode für E2EE-Chat (optional)</label>
+            <label class="mini-label" for="regInviteCode">Einladungscode für E2EE-Chat (optional)</label>
             <input type="text" id="regInviteCode" class="input-dark" placeholder="z. B. SM-7K9P-2X4M (schaltet E2EE-Chat sofort frei)" maxlength="24" autocomplete="off" />
           </div>
           <div class="form-field">
@@ -932,25 +932,25 @@
   </footer>
 
   <!-- ==================== MODAL: LEGAL (DATENSCHUTZ / AGB / DISCLAIMER / MELDESTELLE) ==================== -->
-  <div class="modal-backdrop hidden" id="legalModal">
+  <div class="modal-backdrop hidden" id="legalModal" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h2>Datenschutz, AGB, Disclaimer & Meldestelle</h2>
+        <h2 id="legalModalTitle">Datenschutz, AGB, Disclaimer & Meldestelle</h2>
         <button class="icon-close" data-close-modal="legalModal" aria-label="Schließen">✕</button>
       </div>
       <div class="modal-body">
-        <div class="profile-tabs" style="margin-bottom:14px">
-          <button type="button" class="btn-chip active" data-legal-tab="privacy">Datenschutz (DSGVO)</button>
-          <button type="button" class="btn-chip" data-legal-tab="terms">AGB & Regeln</button>
-          <button type="button" class="btn-chip" data-legal-tab="disclaimer">Disclaimer & Moderation</button>
-          <button type="button" class="btn-chip" data-legal-tab="report">Inhalt melden (ohne Konto)</button>
+        <div class="profile-tabs" role="tablist" aria-label="Rechtliche Bereiche" style="margin-bottom:14px">
+          <button type="button" class="btn-chip active" role="tab" aria-selected="true" data-legal-tab="privacy">Datenschutz (DSGVO)</button>
+          <button type="button" class="btn-chip" role="tab" aria-selected="false" data-legal-tab="terms">AGB & Regeln</button>
+          <button type="button" class="btn-chip" role="tab" aria-selected="false" data-legal-tab="disclaimer">Disclaimer & Moderation</button>
+          <button type="button" class="btn-chip" role="tab" aria-selected="false" data-legal-tab="report">Inhalt melden (ohne Konto)</button>
         </div>
         <div id="legalTabContent" class="legal-content"></div>
       </div>
     </div>
   </div>
 
-  <div id="toastStack" class="toast-stack"></div>
+  <div id="toastStack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <noscript>
     <div style="max-width:720px;margin:40px auto;padding:24px;background:#ffffff;border:1px solid #111317;font-family:system-ui,sans-serif;color:#0d0f12">
@@ -961,7 +961,7 @@
   </noscript>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/e2ee.js?v=30"></script>
-  <script src="/app.js?v=30"></script>
+  <script src="/e2ee.js?v=31"></script>
+  <script src="/app.js?v=31"></script>
 </body>
 </html>

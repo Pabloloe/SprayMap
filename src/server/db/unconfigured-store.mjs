@@ -1,6 +1,6 @@
 /**
  * SPRAYMAP — Graceful Read-Only Fallback when deployed on Netlify before `DATABASE_URL` is configured.
- * Karte, alle 46 ÖPNV-Netze & alle 14 Graffiti-Shops funktionieren sofort — Schreibaktionen geben 503 mit klarer Anleitung.
+ * Karte, alle 48 ÖPNV-Netze & alle 14 Graffiti-Shops funktionieren sofort — Schreibaktionen geben 503 mit klarer Anleitung.
  */
 import { VERIFIED_STORES } from '../stores-data.mjs';
 import { VERIFIED_HALLS } from '../halls-data.mjs';
@@ -42,6 +42,8 @@ export class UnconfiguredStore {
       saved_artworks: [],
       follows: [],
       muted_conversation_ids: [],
+      my_chat_invites: [],
+      moderation_open_count: 0,
       safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
       facets: {
         styles: ['Train', 'Wildstyle', 'Piece', 'Throw-up', 'Mural', 'Stencil', 'Tag'],
@@ -87,6 +89,13 @@ export class UnconfiguredStore {
   async addComment() { throw dbMissingError(); }
   async toggleSaveArtwork() { throw dbMissingError(); }
   async sendMessage() { throw dbMissingError(); }
+  async ensureDirectConversation() { throw dbMissingError(); }
+  async deleteMessage() { throw dbMissingError(); }
+  async createGroupConversation() { throw dbMissingError(); }
+  async updateGroupConversation() { throw dbMissingError(); }
+  async setConversationKeys() { throw dbMissingError(); }
+  async addGroupMembers() { throw dbMissingError(); }
+  async removeGroupMember() { throw dbMissingError(); }
   async markConversationRead() { throw dbMissingError(); }
   async setConversationMuted() { throw dbMissingError(); }
   async deleteConversationForUser() { throw dbMissingError(); }
@@ -102,10 +111,12 @@ export class UnconfiguredStore {
   async adminUpdateUser() { throw dbMissingError(); }
   async adminDeleteUserUploads() { throw dbMissingError(); }
   async adminSetArtworkStatus() { throw dbMissingError(); }
+  async adminUpdateArtwork() { throw dbMissingError(); }
   async getUserChatTrust() { return { trusted: false, reason: 'GUEST' }; }
+  async listActiveChatInvites() { return []; }
   async createChatInvite() { throw dbMissingError(); }
+  async deleteChatInvite() { throw dbMissingError(); }
   async redeemChatInvite() { throw dbMissingError(); }
-  async vouchUserForChat() { throw dbMissingError(); }
   async createStoreSubmission() { throw dbMissingError(); }
   async reviewStoreSubmission() { throw dbMissingError(); }
 }
