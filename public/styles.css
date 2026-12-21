@@ -3438,21 +3438,26 @@ body[data-active-view="messages"] .legal-corner-bar { display: none; }
     font-size: 16px;
   }
 
-  /* Map Overlays Mobile */
+  /* Map Overlays Mobile: Stadt / Halls / Shops / Filter über Alle & Train */
   .map-overlay-top {
     top: 8px;
     left: 8px;
     right: 8px;
-    flex-direction: column;
+    flex-direction: column-reverse;
     align-items: stretch;
     gap: 6px;
   }
   .map-filter-controls {
+    position: relative;
+    z-index: 20;
     width: 100%;
     justify-content: space-between;
   }
+  .filter-chips {
+    align-self: flex-start;
+  }
   .map-filter-controls .compact-select { flex: 1; min-width: 0; text-overflow: ellipsis; }
-  .map-popover { width: min(260px, calc(100vw - 20px)); right: 0; }
+  .map-popover { width: min(260px, calc(100dvw - 20px)); right: 0; }
   .map-overlay-bottom { bottom: 10px; left: 8px; right: 8px; gap: 8px; }
   .map-fab span { display: none; }
   .map-fab { width: 42px; height: 42px; padding: 0; justify-content: center; }
