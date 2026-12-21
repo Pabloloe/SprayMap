@@ -5,8 +5,7 @@
 const TRANSIT_MIN_ZOOM = 8.8;
 const OSM_FETCH_MIN_ZOOM = 9.2;
 const STORES_MIN_ZOOM = 11.5;
-const HALLS_MIN_ZOOM = 5.0;
-const HALLS_LABEL_ZOOM = 10.2;
+const HALLS_MIN_ZOOM = STORES_MIN_ZOOM;
 const OSM_CACHE_KEY = 'spraymap_osm_transit_v3';
 const OSM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -2325,11 +2324,10 @@ function renderMapPins() {
     }
   }
 
-  // 4. Legale Halls of Fame (ab Zoom >= HALLS_MIN_ZOOM; kompakt rausgezoomt, mit Namen ab Stadt-Zoom)
+  // 4. Legale Halls of Fame (exakt wie Shops: nur ab Zoom >= HALLS_MIN_ZOOM sichtbar)
   if (state.mapFilters.showHalls && zoom >= HALLS_MIN_ZOOM) {
-    const compact = zoom < HALLS_LABEL_ZOOM;
     for (const hall of state.halls) {
-      const el = createHallPinElement(hall, compact);
+      const el = createHallPinElement(hall);
       const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
         .setLngLat([hall.lng, hall.lat])
         .addTo(state.map);
@@ -2338,15 +2336,15 @@ function renderMapPins() {
   }
 }
 
-function createHallPinElement(hall, compact = false) {
+function createHallPinElement(hall) {
   const el = document.createElement('div');
   const isSelected = state.drawerMode === 'HOF' && state.selectedHallId === hall.id;
   const shortName = hall.name.split('—')[0].split('/')[0].trim();
-  el.className = `hof-pin${compact && !isSelected ? ' compact' : ''}${isSelected ? ' selected' : ''}`;
+  el.className = `hof-pin${isSelected ? ' selected' : ''}`;
   el.title = `Legale Hall of Fame: ${hall.name} (${hall.city})`;
   el.innerHTML = `
     <div class="hof-pin-inner">
-      <div class="hof-pin-badge">${compact && !isSelected ? 'HOF' : `HOF · ${esc(shortName)}`}</div>
+      <div class="hof-pin-badge">HOF · ${esc(shortName)}</div>
       <div class="hof-pin-tip"></div>
     </div>
   `;
