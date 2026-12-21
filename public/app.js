@@ -6953,10 +6953,10 @@ function renderGuideView() {
     bodyHtml = `
       <div class="guide-principle-banner">
         <span class="guide-eyebrow">00 // Oberster Grundsatz</span>
-        <strong>Künstlerische Entfaltung zuerst — frei, inklusiv und für Menschen statt für Geld und Macht.</strong>
+        <strong>Künstlerische Entfaltung zuerst — frei, offen und für alle Menschen.</strong>
         <p>
-          Im Mittelpunkt von SPRAYMAP stehen die freie Entwicklung, Sichtbarkeit und Entfaltung urbaner Kunst im öffentlichen Raum — getragen von echtem Austausch, Kreativität und positiven Impulsen für die Gesellschaft.
-          Kunst und diese Plattform gehören allen Menschen gleichermaßen: niemand wird benachteiligt oder ausgeschlossen, und das Wohl der Menschen steht immer vor Profit, Reichweite oder Macht.
+          Im Mittelpunkt von SPRAYMAP stehen die freie Entwicklung, Sichtbarkeit und Entfaltung urbaner Kunst im öffentlichen Raum — getragen von kreativem Austausch und einem positiven Mehrwert für die Gesellschaft.
+          Kunst und diese Plattform gehören allen Menschen gleichermaßen: niemand wird benachteiligt oder ausgeschlossen, und das Wohl der Menschen steht immer vor Profit, Geld oder Macht.
         </p>
       </div>
 
