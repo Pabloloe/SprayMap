@@ -5,6 +5,8 @@
 const TRANSIT_MIN_ZOOM = 8.8;
 const OSM_FETCH_MIN_ZOOM = 9.2;
 const STORES_MIN_ZOOM = 11.5;
+const HALLS_MIN_ZOOM = 5.0;
+const HALLS_LABEL_ZOOM = 10.2;
 const OSM_CACHE_KEY = 'spraymap_osm_transit_v3';
 const OSM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -103,6 +105,7 @@ const state = {
   osmLoadingCity: '',
   focusedCityCenter: null,
   stores: [],
+  halls: [],
   artworks: [],
   ratings: [],
   comments: [],
@@ -122,14 +125,17 @@ const state = {
   savedArtworks: [],
   follows: [],
   mutedConversationIds: [],
+  myChatInvites: [],
+  guideTab: 'manifest',
   safety: { blocked_ids: [], blocked_by_ids: [], muted_ids: [] },
   facets: { styles: [], surfaces: [], statuses: [] },
 
   activeView: 'map',
-  drawerMode: null, // 'SPOT' | 'TRANSIT' | 'STORE' | null
+  drawerMode: null, // 'SPOT' | 'TRANSIT' | 'STORE' | 'HOF' | null
   selectedSpotId: null,
   selectedTransitLineId: null,
   selectedStoreId: null,
+  selectedHallId: null,
   selectedArtworkId: null,
   compareMode: false,
   comparePercent: 50,
@@ -142,7 +148,8 @@ const state = {
     style: 'ALL',
     status: 'ALL',
     historyOnly: false,
-    showStores: true
+    showStores: true,
+    showHalls: true
   },
   mapZoom: 12.2,
 
@@ -220,6 +227,7 @@ function getUser(id) { return state.users.find((u) => u.id === id); }
 function getArtist(id) { return state.artists.find((a) => a.id === id); }
 function getSpot(id) { return state.spots.find((s) => s.id === id); }
 function getStore(id) { return state.stores.find((s) => s.id === id); }
+function getHall(id) { return state.halls.find((h) => h.id === id); }
 function getArtwork(id) { return state.artworks.find((a) => a.id === id); }
 
 function getLineCenterCoord(line) {
@@ -435,6 +443,10 @@ function openFollowListModal(userId, tab = 'followers') {
 
 function openNewChatModal(initialMode = 'newChat') {
   if (!requireSignedIn('Melde dich an, um einen Chat oder eine Gruppe zu starten.')) return;
+  if (!isMyChatTrusted()) {
+    openChatLockedModal('Um einen neuen Chat oder eine Gruppe zu starten');
+    return;
+  }
   state.openUserListModalState = {
     mode: initialMode === 'createGroup' ? 'createGroup' : 'newChat',
     query: '',
@@ -449,6 +461,10 @@ function openNewChatModal(initialMode = 'newChat') {
 
 function openAddGroupMemberModal(convId) {
   if (!requireSignedIn()) return;
+  if (!isMyChatTrusted()) {
+    openChatLockedModal('Um Mitglieder hinzuzufügen');
+    return;
+  }
   state.openUserListModalState = {
     mode: 'addGroupMember',
     convId,
@@ -931,7 +947,7 @@ function formatTimeShort(iso) {
 }
 
 function avatarHtml(user, sizeClass = '') {
-  if (!user) return `<span class="avatar-circle ${sizeClass}" style="background:#262d3d;color:#939db0">?</span>`;
+  if (!user) return `<span class="avatar-circle ${sizeClass}" style="background:#e2e8f0;color:#475569">?</span>`;
   return `<span class="avatar-circle ${sizeClass}" style="background:${safeCssColor(user.avatar_color, '#30a46c')};color:${safeCssColor(user.avatar_text, '#101215')}">${esc(user.avatar_initials)}</span>`;
 }
 
@@ -991,6 +1007,41 @@ function requireSignedIn(hintText = 'Melde dich an oder erstelle ein anonymes Ko
   return false;
 }
 
+function isMyChatTrusted() {
+  if (!state.currentUser) return false;
+  if (state.currentUser.chat_trust) return Boolean(state.currentUser.chat_trust.trusted);
+  return Boolean(state.currentUser.chat_trusted);
+}
+
+function formatMemberDuration(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(String(iso).slice(0, 10) + 'T00:00:00Z');
+  if (!Number.isFinite(ts)) return '';
+  const days = Math.max(0, Math.floor((Date.now() - ts) / 86400000));
+  if (days === 0) return 'seit heute';
+  if (days === 1) return 'seit 1 Tag';
+  if (days < 30) return `seit ${days} Tagen`;
+  const months = Math.floor(days / 30);
+  if (months === 1) return 'seit 1 Monat';
+  if (months < 12) return `seit ${months} Monaten`;
+  const years = Math.floor(months / 12);
+  return years === 1 ? 'seit 1 Jahr' : `seit ${years} Jahren`;
+}
+
+function chatTrustBadgeHtml(user) {
+  if (!user) return '';
+  const reason = user.chat_trust?.reason || user.chat_trust_reason || (user.chat_trusted ? 'ESTABLISHED' : 'NEW_ACCOUNT');
+  const trusted = user.chat_trust ? Boolean(user.chat_trust.trusted) : Boolean(user.chat_trusted);
+  if (reason === 'REVOKED') {
+    return `<span class="trust-badge revoked" title="E2EE-Chat administrativ gesperrt">Chat gesperrt</span>`;
+  }
+  if (trusted) {
+    const label = reason === 'STAFF' ? '✓ Team · E2EE frei' : reason === 'INVITED' ? '✓ Eingeladen · E2EE frei' : '✓ Vertrauenswürdig · E2EE frei';
+    return `<span class="trust-badge verified" title="Vertrauensstatus aktiv: darf Ende-zu-Ende-verschlüsselte Chats nutzen">${label}</span>`;
+  }
+  return `<span class="trust-badge pending" title="Neues Konto: E2EE-Chat nach Bewährung (14 Tage + Interaktionen) oder Einladung">E2EE-Chat noch gesperrt</span>`;
+}
+
 function applyBootstrap(data) {
   state.currentUser = data.currentUser || null;
   state.activeUserId = data.currentUser ? data.currentUser.id : null;
@@ -999,6 +1050,7 @@ function applyBootstrap(data) {
   state.spots = data.spots || [];
   state.transitLines = data.transit_lines || [];
   state.stores = data.stores || [];
+  state.halls = data.halls || [];
   state.artworks = data.artworks || [];
   state.ratings = data.ratings || [];
   state.comments = data.comments || [];
@@ -1010,6 +1062,7 @@ function applyBootstrap(data) {
   state.savedArtworks = data.saved_artworks || [];
   state.follows = data.follows || [];
   state.mutedConversationIds = data.muted_conversation_ids || [];
+  state.myChatInvites = data.my_chat_invites || [];
   state.safety = data.safety || { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
   state.facets = data.facets || { styles: [], surfaces: [], statuses: [] };
 
@@ -1023,6 +1076,7 @@ function applyBootstrap(data) {
   renderExplore();
   renderMessages();
   renderProfile();
+  if (state.activeView === 'guide') renderGuideView();
   syncE2eeSessionAndDecrypt();
 }
 
@@ -1470,12 +1524,15 @@ async function init() {
       initMap();
     }
 
-    // Optionaler Deep-Link ?profile=username
+    // Optionaler Deep-Link ?profile=username oder ?view=guide
     const params = new URLSearchParams(window.location.search);
     const profName = params.get('profile');
+    const viewParam = params.get('view');
     if (profName) {
       const target = state.users.find((u) => u.username.toLowerCase() === profName.toLowerCase());
       if (target) openUserProfile(target.id);
+    } else if (viewParam && ['explore', 'messages', 'profile', 'guide', 'admin'].includes(viewParam)) {
+      switchView(viewParam, { skipHistory: true });
     }
   } catch (err) {
     toast(`Verbindungsfehler: ${err.message}`, true);
@@ -1910,7 +1967,7 @@ function initMap() {
   try {
     const map = new window.maplibregl.Map({
       container: mapEl,
-      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
       center: CITY_VIEWS.berlin.center,
       zoom: CITY_VIEWS.berlin.zoom,
       attributionControl: true
@@ -2032,6 +2089,25 @@ function setupTransitMapLayers() {
   state.map.addSource('transit-lines', { type: 'geojson', data: buildTransitGeoJson() });
 
   state.map.addLayer({
+    id: 'transit-lines-casing',
+    type: 'line',
+    source: 'transit-lines',
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: {
+      'line-color': '#ffffff',
+      'line-width': [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        8.8, ['case', ['==', ['get', 'selected'], 1], 5.6, ['==', ['get', 'emphasized'], 1], 4.0, 2.8],
+        12.5, ['case', ['==', ['get', 'selected'], 1], 7.8, ['==', ['get', 'emphasized'], 1], 5.8, 4.2],
+        15.0, ['case', ['==', ['get', 'selected'], 1], 9.2, ['==', ['get', 'emphasized'], 1], 6.8, 5.2]
+      ],
+      'line-opacity': ['case', ['==', ['get', 'selected'], 1], 0.96, ['==', ['get', 'emphasized'], 1], 0.9, 0.72]
+    }
+  });
+
+  state.map.addLayer({
     id: 'transit-lines-core',
     type: 'line',
     source: 'transit-lines',
@@ -2087,7 +2163,7 @@ function updateTransitMapLayers() {
     (state.mapFilters.style === 'ALL' || state.mapFilters.style === 'Train');
   const vis = showLines ? 'visible' : 'none';
 
-  ['transit-lines-core', 'transit-lines-hit'].forEach((layerId) => {
+  ['transit-lines-casing', 'transit-lines-core', 'transit-lines-hit'].forEach((layerId) => {
     if (state.map.getLayer(layerId)) state.map.setLayoutProperty(layerId, 'visibility', vis);
   });
 }
@@ -2248,6 +2324,37 @@ function renderMapPins() {
       state.mapMarkers.push(marker);
     }
   }
+
+  // 4. Legale Halls of Fame (ab Zoom >= HALLS_MIN_ZOOM; kompakt rausgezoomt, mit Namen ab Stadt-Zoom)
+  if (state.mapFilters.showHalls && zoom >= HALLS_MIN_ZOOM) {
+    const compact = zoom < HALLS_LABEL_ZOOM;
+    for (const hall of state.halls) {
+      const el = createHallPinElement(hall, compact);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
+        .setLngLat([hall.lng, hall.lat])
+        .addTo(state.map);
+      state.mapMarkers.push(marker);
+    }
+  }
+}
+
+function createHallPinElement(hall, compact = false) {
+  const el = document.createElement('div');
+  const isSelected = state.drawerMode === 'HOF' && state.selectedHallId === hall.id;
+  const shortName = hall.name.split('—')[0].split('/')[0].trim();
+  el.className = `hof-pin${compact && !isSelected ? ' compact' : ''}${isSelected ? ' selected' : ''}`;
+  el.title = `Legale Hall of Fame: ${hall.name} (${hall.city})`;
+  el.innerHTML = `
+    <div class="hof-pin-inner">
+      <div class="hof-pin-badge">${compact && !isSelected ? 'HOF' : `HOF · ${esc(shortName)}`}</div>
+      <div class="hof-pin-tip"></div>
+    </div>
+  `;
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openHallDrawer(hall.id);
+  });
+  return el;
 }
 
 function createStorePinElement(store) {
@@ -2331,13 +2438,13 @@ function renderFallbackMapPins(filtered) {
 
 function renderMapFilters() {
   const chips = byId('mapStyleChips');
-  const styles = ['ALL', 'Train', ...state.facets.styles.filter((s) => s !== 'Train')];
-  chips.innerHTML = styles
-    .map((st) => {
-      const label = st === 'ALL' ? 'Alle' : st;
-      const active = state.mapFilters.style === st ? ' active' : '';
-      return `<button class="btn-chip${active}" data-map-style="${esc(st)}">${esc(label)}</button>`;
-    })
+  const isTrain = state.mapFilters.style === 'Train';
+  const primaryModes = [
+    { key: 'ALL', label: 'Alle', active: !isTrain },
+    { key: 'Train', label: 'Train', active: isTrain }
+  ];
+  chips.innerHTML = primaryModes
+    .map((m) => `<button class="btn-chip${m.active ? ' active' : ''}" data-map-style="${esc(m.key)}">${esc(m.label)}</button>`)
     .join('');
 
   chips.querySelectorAll('[data-map-style]').forEach((btn) => {
@@ -2358,9 +2465,20 @@ function renderMapFilters() {
     });
   });
 
-  byId('toggleStoresBtn').classList.toggle('active', state.mapFilters.showStores);
+  const styleSelect = byId('mapStyleFilter');
+  if (styleSelect) {
+    const subStyles = state.facets.styles.filter((s) => s !== 'Train');
+    styleSelect.innerHTML = `<option value="ALL">Alle Styles</option>${subStyles
+      .map((s) => `<option value="${esc(s)}">${esc(s)}</option>`)
+      .join('')}`;
+    styleSelect.value = state.mapFilters.style !== 'Train' && subStyles.includes(state.mapFilters.style) ? state.mapFilters.style : 'ALL';
+  }
+
+  byId('toggleHallsBtn')?.classList.toggle('active', state.mapFilters.showHalls);
+  byId('toggleStoresBtn')?.classList.toggle('active', state.mapFilters.showStores);
   byId('toggleHistoryOnlyCheck').checked = state.mapFilters.historyOnly;
-  const filterActive = state.mapFilters.status !== 'ALL' || state.mapFilters.historyOnly;
+  const subStyleActive = state.mapFilters.style !== 'ALL' && state.mapFilters.style !== 'Train';
+  const filterActive = state.mapFilters.status !== 'ALL' || state.mapFilters.historyOnly || subStyleActive;
   byId('mapFilterToggleBtn').classList.toggle('active', filterActive);
 }
 
@@ -2426,6 +2544,7 @@ function openSpotDrawer(spotId, artworkId = null) {
   state.selectedSpotId = spotId;
   state.selectedTransitLineId = null;
   state.selectedStoreId = null;
+  state.selectedHallId = null;
   state.selectedArtworkId =
     artworkId && spotArtworks.some((a) => a.id === artworkId)
       ? artworkId
@@ -2471,6 +2590,7 @@ function openTransitLineDrawer(lineId, artworkId = null) {
   state.selectedTransitLineId = lineId;
   state.selectedSpotId = null;
   state.selectedStoreId = null;
+  state.selectedHallId = null;
   state.selectedArtworkId =
     artworkId && lineArtworks.some((a) => a.id === artworkId)
       ? artworkId
@@ -2514,6 +2634,7 @@ function openStoreDrawer(storeId) {
   state.selectedStoreId = storeId;
   state.selectedSpotId = null;
   state.selectedTransitLineId = null;
+  state.selectedHallId = null;
   state.selectedArtworkId = null;
 
   const switchedFromOtherView = state.activeView !== 'map';
@@ -2540,11 +2661,47 @@ function openStoreDrawer(storeId) {
   }
 }
 
+function openHallDrawer(hallId) {
+  const hall = getHall(hallId);
+  if (!hall) return;
+
+  state.drawerMode = 'HOF';
+  state.selectedHallId = hallId;
+  state.selectedStoreId = null;
+  state.selectedSpotId = null;
+  state.selectedTransitLineId = null;
+  state.selectedArtworkId = null;
+
+  const switchedFromOtherView = state.activeView !== 'map';
+  if (switchedFromOtherView) switchView('map');
+
+  byId('spotDrawer').classList.remove('hidden');
+  document.querySelector('.map-container-wrap')?.classList.add('drawer-open');
+  updateTransitMapLayers();
+  renderActiveDrawer();
+
+  if (state.map && !state.useFallbackMap) {
+    requestAnimationFrame(() => {
+      state.map.resize();
+      state.map.flyTo({
+        center: [hall.lng, hall.lat],
+        zoom: Math.max(state.map.getZoom(), 14.0),
+        padding: getMapPadding(),
+        duration: 620
+      });
+      renderMapPins();
+    });
+  } else {
+    renderMapPins();
+  }
+}
+
 function closeSpotDrawer() {
   state.drawerMode = null;
   state.selectedSpotId = null;
   state.selectedTransitLineId = null;
   state.selectedStoreId = null;
+  state.selectedHallId = null;
   state.selectedArtworkId = null;
   byId('spotDrawer').classList.add('hidden');
   document.querySelector('.map-container-wrap')?.classList.remove('drawer-open');
@@ -2557,6 +2714,108 @@ function renderActiveDrawer() {
   if (state.drawerMode === 'TRANSIT') renderTransitDrawerContent();
   else if (state.drawerMode === 'SPOT') renderSpotDrawerContent();
   else if (state.drawerMode === 'STORE') renderStoreDrawerContent();
+  else if (state.drawerMode === 'HOF') renderHallDrawerContent();
+}
+
+// ==================== HALL OF FAME DRAWER ====================
+function renderHallDrawerContent() {
+  const hall = getHall(state.selectedHallId);
+  if (!hall) return;
+
+  const fullDest = `${hall.name}, ${hall.address}`;
+  const mapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(fullDest)}`;
+
+  // Finde dokumentierte Werke im Umkreis von ca. 350 m dieser Hall
+  const nearbyArtworks = state.artworks
+    .filter((aw) => {
+      if (!aw.spot_id || isArtworkHiddenBySafety(aw)) return false;
+      const sp = getSpot(aw.spot_id);
+      if (!sp) return false;
+      const dLat = (sp.lat - hall.lat) * 111000;
+      const dLng = (sp.lng - hall.lng) * 111000 * Math.cos((hall.lat * Math.PI) / 180);
+      return Math.hypot(dLat, dLng) <= 350;
+    })
+    .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
+    .slice(0, 8);
+
+  byId('drawerSpotMeta').textContent = `Legale Hall of Fame · ${hall.city}`;
+  byId('drawerSpotAddress').textContent = hall.name;
+
+  const container = byId('drawerContent');
+  container.innerHTML = `
+    <div class="info-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span class="hof-tag-pill">Legale Wand / Hall of Fame</span>
+        <span class="subtle-meta">${hall.lat.toFixed(4)}, ${hall.lng.toFixed(4)}</span>
+      </div>
+      <div style="font-weight:600;margin-top:2px">${esc(hall.address)}</div>
+      ${hall.surface ? `<div class="muted">${esc(hall.surface)}</div>` : ''}
+      ${hall.description ? `<p class="muted">${esc(hall.description)}</p>` : ''}
+    </div>
+
+    <div class="hof-rules-box">
+      <strong>Hinweis vor Ort:</strong> ${esc(hall.rules || 'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.')}
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <button type="button" class="btn btn-primary" id="uploadAtHallBtn" style="width:100%">+ Foto an dieser Hall hochladen</button>
+      <a href="${mapsDirUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="width:100%;text-decoration:none">
+        Route in Google Maps öffnen
+      </a>
+    </div>
+
+    <div class="timeline-card">
+      <div class="timeline-title" style="margin-bottom:8px">Dokumentierte Werke hier (${nearbyArtworks.length})</div>
+      ${
+        nearbyArtworks.length === 0
+          ? `<div class="muted" style="font-size:12.5px">An dieser Hall wurden noch keine Werke hochgeladen — mach den Anfang!</div>`
+          : `<div class="timeline-strip">
+              ${nearbyArtworks
+                .map(
+                  (aw) => `
+                <button class="timeline-node" data-open-hall-aw="${esc(aw.id)}">
+                  <img src="${esc(aw.thumbnail_url)}" alt="${esc(aw.title)}" />
+                  <div class="timeline-date">${formatDateDE(aw.captured_at)}</div>
+                  <div class="timeline-status"><span>${esc(aw.title.slice(0, 14))}</span></div>
+                </button>
+              `
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+
+    <div class="timeline-card">
+      <div class="timeline-title" style="margin-bottom:8px">Weitere Halls of Fame</div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        ${state.halls
+          .filter((h) => h.id !== hall.id)
+          .slice(0, 6)
+          .map(
+            (h) => `
+          <button class="safety-list-item" style="cursor:pointer;text-align:left;width:100%;color:var(--text)" data-jump-hall="${esc(h.id)}">
+            <div>
+              <div style="font-weight:500;font-size:13px">${esc(h.name)}</div>
+              <div class="subtle-meta">${esc(h.city)}</div>
+            </div>
+            <span class="subtle-meta">→</span>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div class="info-box">
+      <div style="font-weight:700;font-size:13px">Fehlt eine Hall oder ein Shop?</div>
+      <p class="muted" style="font-size:12px">Reiche vergessene legale Halls of Fame oder lokale Shops über Submit ein — wir prüfen und ergänzen sie auf der Karte.</p>
+      <div><button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="HOF">+ Hall / Shop einreichen (Submit)</button></div>
+    </div>
+  `;
+
+  byId('uploadAtHallBtn')?.addEventListener('click', () => openUploadModal({ presetHall: hall }));
+  container.querySelectorAll('[data-open-hall-aw]').forEach((btn) => btn.addEventListener('click', () => openArtworkOnMap(btn.dataset.openHallAw)));
+  container.querySelectorAll('[data-jump-hall]').forEach((btn) => btn.addEventListener('click', () => openHallDrawer(btn.dataset.jumpHall)));
 }
 
 // ==================== STORE DRAWER ====================
@@ -2613,6 +2872,12 @@ function renderStoreDrawerContent() {
           )
           .join('')}
       </div>
+    </div>
+
+    <div class="info-box">
+      <div style="font-weight:700;font-size:13px">Fehlt ein Shop oder eine Hall?</div>
+      <p class="muted" style="font-size:12px">Reiche fehlende lokale Läden oder legale Halls of Fame über Submit ein — wir prüfen und schalten sie auf der Karte frei.</p>
+      <div><button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit (Shop / Hall)</button></div>
     </div>
   `;
 
@@ -3713,26 +3978,370 @@ function getMyConversations() {
     .sort((a, b) => (b.lastMsg ? b.lastMsg.created_at : b.conv.created_at).localeCompare(a.lastMsg ? a.lastMsg.created_at : a.conv.created_at));
 }
 
-function renderMessages() {
+function renderChatTrustCompactHtml(contextLabel = 'Um den E2EE-Chat zu nutzen') {
   if (!isSignedIn()) {
-    byId('unreadBadge').classList.add('hidden');
-    byId('mobileUnreadBadge').classList.add('hidden');
-    byId('dmLayout').classList.remove('mobile-thread-open');
-    byId('dmConversationList').innerHTML = `<div class="muted" style="padding:18px">Melde dich an, um Nachrichten zu schreiben.</div>`;
-    byId('dmThreadPanel').innerHTML = `
-      <div class="guest-empty-card">
-        <h2>Private Nachrichten & Gruppen</h2>
-        <p>Tausche dich anonym unter deinem Pseudonym aus, erstelle Gruppen mit Freunden und teile Spots direkt im Chat.</p>
-        <div class="guest-empty-actions">
-          <button type="button" class="btn btn-primary" id="dmGuestRegisterBtn">Konto erstellen</button>
-          <button type="button" class="btn btn-ghost" id="dmGuestLoginBtn">Anmelden</button>
+    return `
+      <div class="trust-compact-box">
+        <div class="trust-summary-banner">
+          <div>
+            <div class="trust-summary-count">E2EE-CHAT FÜR GÄSTE & NEUE KONTEN GESPERRT</div>
+            <div class="subtle-meta" style="margin-top:2px">${esc(contextLabel)}, brauchst du ein freigeschaltetes Konto.</div>
+          </div>
+        </div>
+        <div class="trust-compact-list">
+          <div class="trust-compact-row"><span>1. Konto anlegen & mind. 14 Tage Mitglied sein</span><span class="stat">14 Tage</span></div>
+          <div class="trust-compact-row"><span>2. 1 öffentlicher Upload ODER 3 Kommentare</span><span class="stat">Aktivität</span></div>
+          <div class="trust-compact-row"><span>3. Mind. 5 Community-Punkte sammeln</span><span class="stat">5 Punkte</span></div>
+          <div class="trust-compact-row"><span>Oder sofort: Einladungscode eines Mitglieds</span><span class="stat">Sofort</span></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+          <button type="button" class="btn btn-sm btn-primary" data-trust-action="register">Konto erstellen</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-trust-action="login">Anmelden</button>
         </div>
       </div>
     `;
-    byId('dmGuestRegisterBtn')?.addEventListener('click', () => openAuthModal('register'));
-    byId('dmGuestLoginBtn')?.addEventListener('click', () => openAuthModal('login'));
+  }
+
+  const myTrust = state.currentUser?.chat_trust || {};
+  if (myTrust.revoked) {
+    return `
+      <div class="trust-compact-box">
+        <div class="trust-summary-banner revoked">
+          <div>
+            <div class="trust-summary-count">CHAT ADMINISTRATIV GESPERRT</div>
+            <div class="subtle-meta" style="margin-top:2px">${myTrust.revoked_reason ? esc(myTrust.revoked_reason) : 'Dein Zugang zum E2EE-Chat wurde durch die Moderation gesperrt.'}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const ageDone = (myTrust.account_age_days || 0) >= (myTrust.min_age_days || 14);
+  const activityDone = Boolean(myTrust.meets_activity_min);
+  const pointsDone = (myTrust.interaction_points || 0) >= (myTrust.min_points || 5);
+  const doneCount = (ageDone ? 1 : 0) + (activityDone ? 1 : 0) + (pointsDone ? 1 : 0);
+  const daysLeft = Math.max(0, (myTrust.min_age_days || 14) - (myTrust.account_age_days || 0));
+  const ptsLeft = Math.max(0, (myTrust.min_points || 5) - (myTrust.interaction_points || 0));
+
+  return `
+    <div class="trust-compact-box">
+      <div class="trust-summary-banner">
+        <div>
+          <div class="trust-summary-count">E2EE-CHAT GESPERRT · STAND: ${doneCount} / 3 SCHRITTEN</div>
+          <div class="subtle-meta" style="margin-top:2px">${esc(contextLabel)}, erfülle die 3 Punkte oder löse einen Einladungscode ein:</div>
+        </div>
+      </div>
+
+      <div class="trust-compact-list">
+        <div class="trust-compact-row${ageDone ? ' done' : ''}">
+          <span>${ageDone ? '✓' : '1.'} Mind. ${myTrust.min_age_days || 14} Tage Mitglied${ageDone ? '' : ` (noch ${daysLeft} T.)`}</span>
+          <span class="stat">${myTrust.account_age_days || 0} / ${myTrust.min_age_days || 14} T.</span>
+        </div>
+        <div class="trust-compact-row${activityDone ? ' done' : ''}">
+          <span>${activityDone ? '✓' : '2.'} 1 öffentl. Upload ODER 3 Kommentare</span>
+          <span class="stat">${myTrust.public_uploads || 0}/1 · ${myTrust.comments || 0}/3</span>
+        </div>
+        <div class="trust-compact-row${pointsDone ? ' done' : ''}">
+          <span>${pointsDone ? '✓' : '3.'} Mind. ${myTrust.min_points || 5} Punkte${pointsDone ? '' : ` (noch ${ptsLeft} Pkt)`}</span>
+          <span class="stat">${myTrust.interaction_points || 0} / ${myTrust.min_points || 5} Pkt</span>
+        </div>
+      </div>
+
+      <div class="trust-points-inline">
+        <span>Upload +3</span>
+        <span>Kommentar +1</span>
+        <span>Bewertung +1</span>
+        <span>Follower +1</span>
+      </div>
+
+      <form class="trust-invite-form" data-compact-redeem-form="1">
+        <input type="text" class="input-dark" data-compact-redeem-input="1" placeholder="Einladungscode: SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
+        <button type="submit" class="btn btn-sm btn-primary">Freischalten</button>
+      </form>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm btn-ghost" data-trust-action="upload">+ Upload</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-trust-action="explore">Entdecken</button>
+        </div>
+        <button type="button" class="text-link" data-trust-action="open-chat">Details im Chat →</button>
+      </div>
+    </div>
+  `;
+}
+
+function wireChatTrustCompactHandlers(container, { closeModalId = null, onUnlocked = null } = {}) {
+  if (!container) return;
+  const closeNow = () => {
+    if (closeModalId) byId(closeModalId)?.classList.add('hidden');
+  };
+  container.querySelector('[data-trust-action="register"]')?.addEventListener('click', () => {
+    closeNow();
+    openAuthModal('register');
+  });
+  container.querySelector('[data-trust-action="login"]')?.addEventListener('click', () => {
+    closeNow();
+    openAuthModal('login');
+  });
+  container.querySelector('[data-trust-action="upload"]')?.addEventListener('click', () => {
+    closeNow();
+    openUploadModal();
+  });
+  container.querySelector('[data-trust-action="explore"]')?.addEventListener('click', () => {
+    closeNow();
+    switchView('explore');
+  });
+  container.querySelector('[data-trust-action="open-chat"]')?.addEventListener('click', () => {
+    closeNow();
+    switchView('messages');
+  });
+  const form = container.querySelector('[data-compact-redeem-form]');
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = form.querySelector('[data-compact-redeem-input]');
+    const btn = form.querySelector('button[type="submit"]');
+    const code = input?.value.trim() || '';
+    if (!code) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/chat-invites/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ code })
+      });
+      applyBootstrap(res.state);
+      toast('Einladung eingelöst — dein E2EE-Chat ist ab sofort freigeschaltet!');
+      if (typeof onUnlocked === 'function') {
+        onUnlocked();
+      } else {
+        closeNow();
+      }
+    } catch (err) {
+      toast(err.message, true);
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+function openChatLockedModal(contextLabel = 'Um im Chat zu schreiben') {
+  byId('confirmTitle').textContent = 'E2EE-Chat noch gesperrt';
+  const body = byId('confirmBody');
+  body.innerHTML = renderChatTrustCompactHtml(contextLabel);
+  wireChatTrustCompactHandlers(body, { closeModalId: 'confirmModal' });
+  byId('confirmModal').classList.remove('hidden');
+}
+
+function renderMessages() {
+  const dmLayout = byId('dmLayout');
+  if (!isSignedIn()) {
+    dmLayout.classList.add('trust-locked', 'mobile-thread-open');
+    byId('unreadBadge').classList.add('hidden');
+    byId('mobileUnreadBadge').classList.add('hidden');
+    byId('dmThreadPanel').innerHTML = `
+      <div style="overflow-y:auto;height:100%">
+        <div class="trust-gate-wrap wide">
+          <div class="trust-gate-card">
+            <span class="trust-badge pending" style="align-self:flex-start">E2EE-Chat geschützt</span>
+            <div>
+              <h2>Vertrauensbasierte E2EE-Chats</h2>
+              <p style="margin-top:6px">
+                Zum Schutz vor Missbrauch sind verschlüsselte Chats für Gäste und ganz neue Konten zunächst gesperrt. Nach dem Erstellen eines Kontos schaltet sich der Chat automatisch frei — oder sofort per Einladung.
+              </p>
+            </div>
+            ${renderChatTrustCompactHtml('Um den verschlüsselten Chat freizuschalten')}
+            <div><button type="button" class="text-link" data-open-guide="manifest">Warum diese Regel? → Leitfaden lesen</button></div>
+          </div>
+        </div>
+      </div>
+    `;
+    wireChatTrustCompactHandlers(byId('dmThreadPanel'));
     return;
   }
+
+  // E2EE-Chat-Vertrauens-Sperre: übersichtliche Checkliste mit Live-Stand & Direkt-Aktionen
+  const myTrust = state.currentUser?.chat_trust;
+  if (myTrust && !myTrust.trusted) {
+    dmLayout.classList.add('trust-locked', 'mobile-thread-open');
+    byId('unreadBadge').classList.add('hidden');
+    byId('mobileUnreadBadge').classList.add('hidden');
+
+    const ageDone = myTrust.account_age_days >= myTrust.min_age_days;
+    const activityDone = Boolean(myTrust.meets_activity_min);
+    const pointsDone = myTrust.interaction_points >= myTrust.min_points;
+    const completedSteps = (ageDone ? 1 : 0) + (activityDone ? 1 : 0) + (pointsDone ? 1 : 0);
+    const agePct = Math.min(100, Math.round((myTrust.account_age_days / Math.max(1, myTrust.min_age_days)) * 100));
+    const ptsPct = Math.min(100, Math.round((myTrust.interaction_points / Math.max(1, myTrust.min_points)) * 100));
+    const daysLeft = Math.max(0, myTrust.min_age_days - myTrust.account_age_days);
+    const ptsLeft = Math.max(0, myTrust.min_points - myTrust.interaction_points);
+    const commentsNeeded = Math.max(0, 3 - myTrust.comments);
+
+    byId('dmThreadPanel').innerHTML = `
+      <div style="overflow-y:auto;height:100%">
+        <div class="trust-gate-wrap wide">
+          <div class="trust-gate-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <span class="trust-badge ${myTrust.revoked ? 'revoked' : 'pending'}">${myTrust.revoked ? 'Chat administrativ gesperrt' : 'E2EE-Chat noch gesperrt'}</span>
+              <span class="subtle-meta">@${esc(state.currentUser.username)} · Beigetreten ${esc(formatDateDE(state.currentUser.created_at))}</span>
+            </div>
+
+            <div>
+              <h2>${myTrust.revoked ? 'Dein Chat-Zugang wurde gesperrt' : 'So schaltest du den E2EE-Chat frei'}</h2>
+              <p style="margin-top:5px">
+                ${
+                  myTrust.revoked
+                    ? `Dein Zugang zum verschlüsselten Chat wurde von der Moderation gesperrt${myTrust.revoked_reason ? ` (${esc(myTrust.revoked_reason)})` : ''}. Karte, Archiv und Leitfaden bleiben vollständig nutzbar.`
+                    : 'Erfülle <strong>Weg A (alle 3 Punkte)</strong> für die automatische Freischaltung oder nutze <strong>Weg B (Einladung)</strong> für sofortigen Zugriff.'
+                }
+              </p>
+            </div>
+
+            ${
+              !myTrust.revoked
+                ? `
+              <div class="trust-summary-banner">
+                <div>
+                  <div class="trust-summary-count">AKTUELLER STAND: ${completedSteps} VON 3 SCHRITTEN ERLEDIGT</div>
+                  <div class="subtle-meta" style="margin-top:2px">
+                    ${
+                      completedSteps === 0
+                        ? 'Starte mit einem öffentlichen Foto oder 3 Kommentaren — oder löse rechts einen Code ein.'
+                        : completedSteps < 3
+                          ? 'Du bist auf dem Weg — unten siehst du genau, was noch offen ist.'
+                          : 'Alle Bedingungen erfüllt — lade kurz neu.'
+                    }
+                  </div>
+                </div>
+                <span class="trust-badge pending">${Math.round((completedSteps / 3) * 100)}%</span>
+              </div>
+
+              <div class="trust-two-paths">
+                <div class="trust-path-col">
+                  <span class="trust-path-eyebrow">WEG A // AUTOMATISCH (3 PUNKTE)</span>
+
+                  <div class="trust-checklist">
+                    <div class="trust-step${ageDone ? ' done' : ''}">
+                      <div class="trust-step-head">
+                        <span class="trust-step-title">
+                          <span class="trust-step-check">${ageDone ? '✓' : '1'}</span>
+                          <span>Mindestens ${myTrust.min_age_days} Tage Mitglied</span>
+                        </span>
+                        <span class="trust-step-stat">${myTrust.account_age_days} / ${myTrust.min_age_days} Tage</span>
+                      </div>
+                      <div class="trust-meter-bar"><div class="trust-meter-fill${ageDone ? ' done' : ''}" style="width:${agePct}%"></div></div>
+                      <span class="subtle-meta">${ageDone ? 'Erledigt.' : `Noch ${daysLeft} ${daysLeft === 1 ? 'Tag' : 'Tage'} offen.`}</span>
+                    </div>
+
+                    <div class="trust-step${activityDone ? ' done' : ''}">
+                      <div class="trust-step-head">
+                        <span class="trust-step-title">
+                          <span class="trust-step-check">${activityDone ? '✓' : '2'}</span>
+                          <span>1 öffentlicher Upload ODER 3 Kommentare</span>
+                        </span>
+                        <span class="trust-step-stat">${myTrust.public_uploads}/1 Upload · ${myTrust.comments}/3 Komm.</span>
+                      </div>
+                      <span class="subtle-meta">
+                        ${
+                          activityDone
+                            ? 'Erledigt.'
+                            : `Noch offen: 1 sichtbares Foto (nicht anonym) oder ${commentsNeeded} ${commentsNeeded === 1 ? 'Kommentar' : 'Kommentare'}.`
+                        }
+                      </span>
+                      ${
+                        !activityDone
+                          ? `<div class="trust-step-actions">
+                              <button type="button" class="btn btn-sm btn-primary" id="dmTrustUploadBtn">+ Hochladen</button>
+                              <button type="button" class="btn btn-sm btn-ghost" id="dmTrustExploreBtn">Zu Entdecken</button>
+                            </div>`
+                          : ''
+                      }
+                    </div>
+
+                    <div class="trust-step${pointsDone ? ' done' : ''}">
+                      <div class="trust-step-head">
+                        <span class="trust-step-title">
+                          <span class="trust-step-check">${pointsDone ? '✓' : '3'}</span>
+                          <span>Mindestens ${myTrust.min_points} Community-Punkte</span>
+                        </span>
+                        <span class="trust-step-stat">${myTrust.interaction_points} / ${myTrust.min_points} Punkte</span>
+                      </div>
+                      <div class="trust-meter-bar"><div class="trust-meter-fill${pointsDone ? ' done' : ''}" style="width:${ptsPct}%"></div></div>
+                      <div class="trust-points-inline">
+                        <span>Upload +3: <strong>${myTrust.public_uploads * 3}</strong></span>
+                        <span>Komm. +1: <strong>${myTrust.comments}</strong></span>
+                        <span>Bew. +1: <strong>${myTrust.ratings}</strong></span>
+                        <span>Follower +1: <strong>${myTrust.followers}</strong></span>
+                      </div>
+                      <span class="subtle-meta">${pointsDone ? 'Erledigt.' : `Noch ${ptsLeft} ${ptsLeft === 1 ? 'Punkt' : 'Punkte'} offen (anonyme Uploads zählen nicht).`}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="trust-path-col">
+                  <span class="trust-path-eyebrow">WEG B // SOFORT PER EINLADUNG</span>
+                  <div class="trust-invite-box">
+                    <strong style="font-size:13px">Einladungscode einlösen</strong>
+                    <p class="muted" style="font-size:12px">Einmal-Code eines freigeschalteten Mitglieds eingeben:</p>
+                    <form id="dmRedeemInviteForm" class="trust-invite-form">
+                      <input type="text" id="dmRedeemInviteInput" class="input-dark" placeholder="SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
+                      <button type="submit" class="btn btn-primary" id="dmRedeemInviteBtn" style="width:100%">Jetzt freischalten</button>
+                    </form>
+                  </div>
+
+                  <div class="info-box">
+                    <strong style="font-size:13px">Direkt auf deinem Profil einladen lassen</strong>
+                    <p class="muted" style="font-size:12px">Teile deinen Profil-Link mit einem freigeschalteten Mitglied für eine 1-Klick-Freischaltung.</p>
+                    <div><button type="button" class="btn btn-sm btn-ghost" id="dmCopyMyProfileBtn">Profil-Link kopieren</button></div>
+                  </div>
+
+                  <div style="margin-top:auto;padding-top:4px">
+                    <button type="button" class="text-link" data-open-guide="manifest">Warum diese Regel? → Leitfaden</button>
+                  </div>
+                </div>
+              </div>
+            `
+                : `
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn btn-sm btn-ghost" data-open-guide="manifest">Leitfaden lesen</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="dmTrustExploreBtn">Zu Entdecken</button>
+              </div>
+            `
+            }
+          </div>
+        </div>
+      </div>
+    `;
+    byId('dmTrustUploadBtn')?.addEventListener('click', () => openUploadModal());
+    byId('dmTrustExploreBtn')?.addEventListener('click', () => switchView('explore'));
+    byId('dmCopyMyProfileBtn')?.addEventListener('click', () => {
+      const link = `${window.location.origin}/?profile=${encodeURIComponent(state.currentUser.username)}`;
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(link).then(() => toast('Dein Profil-Link wurde kopiert!')).catch(() => toast(link));
+      } else {
+        toast(link);
+      }
+    });
+    byId('dmRedeemInviteForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = byId('dmRedeemInviteInput').value.trim();
+      const btn = byId('dmRedeemInviteBtn');
+      if (!code) return;
+      btn.disabled = true;
+      try {
+        const res = await api('/api/chat-invites/redeem', {
+          method: 'POST',
+          body: JSON.stringify({ code })
+        });
+        applyBootstrap(res.state);
+        toast('Einladung eingelöst — dein E2EE-Chat ist ab sofort freigeschaltet!');
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    return;
+  }
+
+  dmLayout.classList.remove('trust-locked');
 
   const convs = getMyConversations();
   const totalUnread = convs.reduce((sum, c) => sum + c.unread, 0);
@@ -4369,7 +4978,10 @@ function openForeignProfileOptionsModal(user) {
 
   byId('optShareProfileDmBtn').addEventListener('click', () => {
     byId('profileOptionsModal').classList.add('hidden');
-    if (!requireSignedIn('Melde dich an, um Profile im Chat zu teilen.')) return;
+    if (!isSignedIn() || !isMyChatTrusted()) {
+      openChatLockedModal('Um Profile im Chat zu teilen');
+      return;
+    }
     const recipient = state.users.find((u) => u.id !== state.activeUserId && u.id !== user.id && !isUserBlocked(u.id));
     if (!recipient) return toast('Kein Chat-Empfänger verfügbar.', true);
     sendChatMessage({
@@ -4488,6 +5100,10 @@ function renderProfile() {
             ${linkedArtist ? `<span class="pill-tag" style="cursor:default">${esc(linkedArtist.name)}</span>` : ''}
           </div>
           <p class="muted" style="margin-top:4px;max-width:520px">${linkifyUserMentionsHtml(user.bio)}</p>
+          <div class="profile-meta-row">
+            <span class="profile-joined-tag" title="Beitrittsdatum">Beigetreten am ${esc(formatDateDE(user.created_at))}${formatMemberDuration(user.created_at) ? ` · ${esc(formatMemberDuration(user.created_at))}` : ''}</span>
+            ${chatTrustBadgeHtml(user)}
+          </div>
         </div>
       </div>
 
@@ -4510,7 +5126,14 @@ function renderProfile() {
               ? `<button class="btn btn-primary btn-sm" id="profileUploadBtn">Beitrag erstellen</button>`
               : `
                 ${followButtonHtml(user.id)}
-                ${!blockedAny && user.allow_dms !== 'NONE' ? `<button class="btn btn-ghost btn-sm" id="messageProfileUserBtn">Nachricht</button>` : ''}
+                ${!blockedAny && isMyChatTrusted() && !user.chat_trusted ? `<button class="btn btn-primary btn-sm" id="vouchProfileUserBtn" title="Dieses Mitglied direkt für den E2EE-Chat einladen">Für E2EE-Chat einladen</button>` : ''}
+                ${
+                  !blockedAny && user.allow_dms !== 'NONE' && isMyChatTrusted() && user.chat_trusted
+                    ? `<button class="btn btn-ghost btn-sm" id="messageProfileUserBtn">Nachricht</button>`
+                    : !blockedAny && user.allow_dms !== 'NONE' && isSignedIn() && !isMyChatTrusted()
+                      ? `<button class="btn btn-ghost btn-sm" id="lockedMessageProfileBtn" title="E2EE-Chat noch gesperrt — klicken für Freischalt-Stand">${SVG.lock}<span>Nachricht</span></button>`
+                      : ''
+                }
                 <button class="btn btn-ghost btn-sm" id="openForeignOptionsBtn" aria-label="Optionen">${SVG.more}<span>Optionen</span></button>
               `
           }
@@ -4564,6 +5187,10 @@ function renderProfile() {
     }
 
     <div class="inline-legal-footer">
+      <button type="button" data-open-guide="manifest">Leitfaden</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-store-submit="1">Submit</button>
+      <span aria-hidden="true">·</span>
       <button type="button" data-open-legal="privacy">Datenschutz</button>
       <span aria-hidden="true">·</span>
       <button type="button" data-open-legal="terms">AGB</button>
@@ -4581,6 +5208,14 @@ function renderProfile() {
   if (artGrid) wireCardGridActions(artGrid, visibleArtList);
 
   byId('messageProfileUserBtn')?.addEventListener('click', () => startOrOpenChatWith(user.id));
+  byId('lockedMessageProfileBtn')?.addEventListener('click', () => openChatLockedModal(`Um @${user.username} im E2EE-Chat zu schreiben`));
+  byId('vouchProfileUserBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await api(`/api/users/${encodeURIComponent(user.id)}/vouch-chat`, { method: 'POST', body: '{}' });
+      applyBootstrap(res.state);
+      toast(`@${user.username} wurde für den E2EE-Chat eingeladen und freigeschaltet.`);
+    } catch (err) { toast(err.message, true); }
+  });
   byId('profileBackBtn')?.addEventListener('click', () => {
     const dest = state.profileReturnView || 'map';
     state.profileReturnView = null;
@@ -4661,6 +5296,39 @@ function renderProfile() {
   byId('settingsE2eeSetupBtn')?.addEventListener('click', () => openE2eeUnlockModal('setup'));
   byId('settingsE2eeUnlockBtn')?.addEventListener('click', () => openE2eeUnlockModal('unlock'));
   byId('settingsE2eeRewrapBtn')?.addEventListener('click', () => openE2eeSeparatePassphraseModal());
+  byId('settingsCreateInviteBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/chat-invites', { method: 'POST', body: '{}' });
+      applyBootstrap(res.state);
+      if (res.invite?.code && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(res.invite.code).catch(() => {});
+      }
+      toast(`Einladungscode ${res.invite?.code || ''} erstellt & kopiert!`);
+    } catch (err) { toast(err.message, true); }
+  });
+  container.querySelectorAll('[data-copy-invite]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.copyInvite;
+      if (code && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(code).then(() => toast(`Code ${code} kopiert.`)).catch(() => toast(code));
+      } else if (code) {
+        toast(`Code: ${code}`);
+      }
+    })
+  );
+  byId('settingsRedeemInviteForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const code = byId('settingsRedeemInviteInput')?.value.trim();
+    if (!code) return;
+    try {
+      const res = await api('/api/chat-invites/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ code })
+      });
+      applyBootstrap(res.state);
+      toast('Einladungscode eingelöst — E2EE-Chat freigeschaltet!');
+    } catch (err) { toast(err.message, true); }
+  });
 
   byId('settingsLegalBtn')?.addEventListener('click', () => openLegalModal('privacy'));
   byId('settingsExportDataBtn')?.addEventListener('click', async () => {
@@ -4780,6 +5448,62 @@ function renderSafetySettingsHtml(user, myPendingApprovals) {
       </div>
 
       <div class="safety-card">
+        <h3>E2EE-Chat-Vertrauen & Einladungen</h3>
+        ${
+          user.chat_trust?.trusted
+            ? `
+              <p class="muted" style="font-size:12px">
+                Dein Account ist für den verschlüsselten Chat freigeschaltet. Du kannst vertrauenswürdige Freunde direkt auf deren Profil einladen oder einen Einmal-Code erstellen.
+              </p>
+              <div class="subtle-meta">
+                Verbleibende Einladungen: <strong>${user.chat_trust.reason === 'STAFF' ? 'Unbegrenzt (Team)' : `${user.chat_trust.invites_remaining} / ${user.chat_trust.invites_max}`}</strong>
+              </div>
+              <div>
+                <button type="button" class="btn btn-sm btn-primary" id="settingsCreateInviteBtn"${user.chat_trust.reason !== 'STAFF' && user.chat_trust.invites_remaining <= 0 ? ' disabled' : ''}>+ Einladungscode erstellen</button>
+              </div>
+              ${
+                (state.myChatInvites || []).length > 0
+                  ? `<div class="invite-code-list">
+                      ${state.myChatInvites
+                        .slice(0, 8)
+                        .map(
+                          (inv) => `
+                        <div class="invite-code-row">
+                          <span class="${inv.used_by ? 'invite-code-used' : 'invite-code-val'}">${esc(inv.code)}</span>
+                          ${
+                            inv.used_by
+                              ? `<span class="subtle-meta">eingelöst von @${esc(inv.used_by_username || 'nutzer')}</span>`
+                              : `<button type="button" class="btn btn-sm btn-ghost" data-copy-invite="${esc(inv.code)}">Kopieren</button>`
+                          }
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            `
+            : `
+              <p class="muted" style="font-size:12px">
+                ${
+                  user.chat_trust?.revoked
+                    ? 'Dein Chat-Zugang wurde administrativ gesperrt.'
+                    : `Fortschritt: ${user.chat_trust?.account_age_days || 0}/${user.chat_trust?.min_age_days || 14} Tage Mitglied · ${user.chat_trust?.interaction_points || 0}/${user.chat_trust?.min_points || 5} Community-Punkte.`
+                }
+              </p>
+              ${
+                !user.chat_trust?.revoked
+                  ? `<form id="settingsRedeemInviteForm" class="trust-invite-form">
+                       <input type="text" id="settingsRedeemInviteInput" class="input-dark" placeholder="SM-XXXX-XXXX" maxlength="24" required autocomplete="off" />
+                       <button type="submit" class="btn btn-sm btn-primary">Einlösen</button>
+                     </form>`
+                  : ''
+              }
+            `
+        }
+      </div>
+
+      <div class="safety-card">
         <h3>Passwort ändern</h3>
         <p class="muted" style="font-size:12px">Hinweis: Da dein Konto mit keiner E-Mail-Adresse verknüpft ist, kann ein vergessenes Passwort nicht wiederhergestellt werden. Merke dir dein neues Passwort gut.</p>
         <form id="changePasswordForm" style="display:flex;flex-direction:column;gap:10px">
@@ -4879,6 +5603,10 @@ function confirmDeleteAccount() {
 
 async function startOrOpenChatWith(recipientId) {
   if (!requireSignedIn('Melde dich an, um Direktnachrichten zu senden.')) return;
+  if (!isMyChatTrusted()) {
+    openChatLockedModal('Um Direktnachrichten zu senden');
+    return;
+  }
   if (!recipientId || recipientId === state.activeUserId) return;
   let existing = state.conversations.find(
     (c) => !c.is_group && c.participant_ids.includes(state.activeUserId) && c.participant_ids.includes(recipientId)
@@ -4927,7 +5655,7 @@ function handleGlobalSearchInput(value) {
 
 function renderSearchDropdown(data) {
   const dropdown = byId('searchDropdown');
-  const hasAny = data.users.length || (data.lines && data.lines.length) || (data.stores && data.stores.length) || data.categories.length || data.artworks.length;
+  const hasAny = data.users.length || (data.lines && data.lines.length) || (data.stores && data.stores.length) || (data.halls && data.halls.length) || data.categories.length || data.artworks.length;
   if (!hasAny) {
     dropdown.innerHTML = `<div class="search-empty">Keine Treffer für „${esc(data.query)}“.</div>`;
     dropdown.classList.remove('hidden');
@@ -4935,6 +5663,23 @@ function renderSearchDropdown(data) {
   }
 
   let html = '';
+
+  if (data.halls && data.halls.length) {
+    html += `<div class="search-section-title"><span>Halls of Fame (legal)</span><span>${data.halls.length}</span></div>`;
+    html += data.halls
+      .map(
+        (h) => `
+      <button class="search-item" data-s-hall="${esc(h.id)}">
+        <span class="transit-code-badge" style="background:#14532d">HOF</span>
+        <div class="search-item-main">
+          <div class="search-item-title">${esc(h.name)}</div>
+          <div class="search-item-sub">${esc(h.city)} · ${esc(h.address)}</div>
+        </div>
+      </button>
+    `
+      )
+      .join('');
+  }
 
   if (data.stores && data.stores.length) {
     html += `<div class="search-section-title"><span>Graffiti-Shops</span><span>${data.stores.length}</span></div>`;
@@ -5030,6 +5775,7 @@ function renderSearchDropdown(data) {
     dropdown.classList.add('hidden');
     byId('appTopbar')?.classList.remove('mobile-search-open');
   };
+  dropdown.querySelectorAll('[data-s-hall]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openHallDrawer(btn.dataset.sHall); }));
   dropdown.querySelectorAll('[data-s-store]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openStoreDrawer(btn.dataset.sStore); }));
   dropdown.querySelectorAll('[data-s-line]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openTransitLineDrawer(btn.dataset.sLine); }));
   dropdown.querySelectorAll('[data-s-user]').forEach((btn) => btn.addEventListener('click', () => { closeMobileSearch(); openUserProfile(btn.dataset.sUser); }));
@@ -5084,7 +5830,14 @@ function openUploadModal(opts = {}) {
 
   let initLat = 52.5120;
   let initLng = 13.4050;
-  if (opts.presetCoords) {
+  if (opts.presetHall) {
+    initLat = opts.presetHall.lat;
+    initLng = opts.presetHall.lng;
+    byId('uploadAddress').value = opts.presetHall.name;
+    byId('uploadDistrict').value = opts.presetHall.city || '';
+    const surfEl = byId('uploadSurface');
+    if (surfEl) surfEl.value = 'Hall of Fame';
+  } else if (opts.presetCoords) {
     initLat = opts.presetCoords.lat;
     initLng = opts.presetCoords.lng;
   } else if (opts.presetSpot) {
@@ -5152,14 +5905,14 @@ function initUploadMiniMap(lat, lng) {
 
   const mini = new window.maplibregl.Map({
     container,
-    style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+    style: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
     center: [lng, lat],
     zoom: 14.2,
     attributionControl: false
   });
 
   const pinEl = document.createElement('div');
-  pinEl.innerHTML = `<div style="width:18px;height:18px;border-radius:50%;background:var(--accent);border:3px solid #0e1014;box-shadow:0 3px 10px rgba(0,0,0,0.7)"></div>`;
+  pinEl.innerHTML = `<div style="width:16px;height:16px;border-radius:1px;transform:rotate(45deg);background:var(--accent);border:2.5px solid #ffffff;box-shadow:0 0 0 1.5px var(--text),0 4px 12px rgba(17,19,23,0.32)"></div>`;
   const marker = new window.maplibregl.Marker({ element: pinEl, draggable: true })
     .setLngLat([lng, lat])
     .addTo(mini);
@@ -5273,15 +6026,35 @@ async function runSpotMatchingCheck() {
 
 // ==================== SHARE & REPORT MODALS ====================
 function openShareModal(artworkId) {
-  if (!requireSignedIn('Melde dich an, um Beiträge privat im Chat zu teilen.')) return;
   const aw = getArtwork(artworkId);
   const spot = aw && aw.spot_id ? getSpot(aw.spot_id) : null;
   const line = aw && aw.transit_line_id ? getTransitLine(aw.transit_line_id) : null;
   if (!aw) return;
 
+  const body = byId('shareModalBody');
+  const previewHtml = `
+    <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
+      <img src="${esc(aw.thumbnail_url)}" alt="" />
+      <div class="shared-aw-info">
+        <div class="shared-aw-title">${esc(aw.title)}</div>
+        <div class="shared-aw-sub">${esc(line ? `${line.city ? line.city + ' · ' : ''}${line.code}` : spot ? spot.address_label : '')}</div>
+      </div>
+    </div>
+  `;
+
+  // Wenn Gast oder Chat noch gesperrt: direkt im Teilen-Fenster zeigen, was zur Freischaltung nötig ist + Live-Stand!
+  if (!isSignedIn() || !isMyChatTrusted()) {
+    body.innerHTML = `${previewHtml}${renderChatTrustCompactHtml('Um diesen Beitrag im Chat zu teilen')}`;
+    wireChatTrustCompactHandlers(body, {
+      closeModalId: 'shareModal',
+      onUnlocked: () => openShareModal(artworkId)
+    });
+    byId('shareModal').classList.remove('hidden');
+    return;
+  }
+
   const myGroups = state.conversations.filter((c) => c.is_group && c.participant_ids.includes(state.activeUserId));
   const recipients = sortUsersByFriendship(state.users.filter((u) => u.id !== state.activeUserId && !isUserBlocked(u.id) && u.allow_dms !== 'NONE'));
-  const body = byId('shareModalBody');
   if (myGroups.length === 0 && recipients.length === 0) {
     body.innerHTML = `
       <p class="muted" style="margin-bottom:14px">Aktuell sind noch keine Gruppen oder anderen Nutzer für Nachrichten verfügbar.</p>
@@ -5295,13 +6068,7 @@ function openShareModal(artworkId) {
   }
 
   body.innerHTML = `
-    <div class="shared-artwork-card" style="cursor:default;margin-bottom:14px">
-      <img src="${esc(aw.thumbnail_url)}" alt="" />
-      <div class="shared-aw-info">
-        <div class="shared-aw-title">${esc(aw.title)}</div>
-        <div class="shared-aw-sub">${esc(line ? `${line.city ? line.city + ' · ' : ''}${line.code}` : spot ? spot.address_label : '')}</div>
-      </div>
-    </div>
+    ${previewHtml}
     <form id="shareArtworkForm" style="display:flex;flex-direction:column;gap:12px">
       <div>
         <label class="mini-label">An Gruppe oder Kontakt</label>
@@ -5895,10 +6662,24 @@ function renderTopbar() {
   const mobileAdminBtn = byId('mobileAdminTabBtn');
   const adminBadge = byId('adminOpenBadge');
   const mobileAdminBadge = byId('mobileAdminBadge');
+  const chatLockBadge = byId('desktopChatLockBadge');
+  const mobileChatLockBadge = byId('mobileChatLockBadge');
+  const desktopChatNavBtn = byId('desktopChatNavBtn');
+  const mobileChatTabBtn = byId('mobileChatTabBtn');
 
   const isMod = isModeratorUser();
+  const chatLocked = Boolean(u && !isMyChatTrusted());
   desktopAdminBtn?.classList.toggle('hidden', !isMod);
   mobileAdminBtn?.classList.toggle('hidden', !isMod);
+  chatLockBadge?.classList.toggle('hidden', !chatLocked);
+  mobileChatLockBadge?.classList.toggle('hidden', !chatLocked);
+  desktopChatNavBtn?.classList.toggle('chat-locked', chatLocked);
+  mobileChatTabBtn?.classList.toggle('chat-locked', chatLocked);
+  if (desktopChatNavBtn) {
+    desktopChatNavBtn.title = chatLocked
+      ? 'E2EE-Chat noch gesperrt — klicken für Freischalt-Stand & Anforderungen'
+      : 'Nachrichten & Gruppen';
+  }
 
   if (adminBadge) {
     adminBadge.textContent = String(state.moderationOpenCount || 0);
@@ -5994,6 +6775,7 @@ function switchView(viewName, { skipHistory = false } = {}) {
     renderProfile();
   }
   if (viewName === 'messages') renderMessages();
+  if (viewName === 'guide') renderGuideView();
   if (viewName === 'admin') {
     loadAdminOverview();
   }
@@ -6008,6 +6790,452 @@ function switchView(viewName, { skipHistory = false } = {}) {
   }
 }
 
+// ==================== VIEW 5: LEITFADEN (MANIFEST, GRAFFITI-KODEX & RECHTS-EINORDNUNG) ====================
+function openGuideView(tab = 'manifest') {
+  state.guideTab = ['manifest', 'graffiti', 'legal'].includes(tab) ? tab : 'manifest';
+  switchView('guide');
+  renderGuideView();
+}
+
+function renderGuideView() {
+  const container = byId('guideContainer');
+  if (!container) return;
+  const tab = state.guideTab || 'manifest';
+
+  let bodyHtml = '';
+  if (tab === 'manifest') {
+    bodyHtml = `
+      <div class="guide-principle-banner">
+        <span class="guide-eyebrow">00 // Oberster Grundsatz</span>
+        <strong>Künstlerische Entfaltung zuerst — frei, inklusiv und für Menschen statt für Geld und Macht.</strong>
+        <p>
+          Im Mittelpunkt von SPRAYMAP stehen die freie Entwicklung, Sichtbarkeit und Entfaltung urbaner Kunst im öffentlichen Raum — getragen von echtem Austausch, Kreativität und positiven Impulsen für die Gesellschaft.
+          Kunst und diese Plattform gehören allen Menschen gleichermaßen: niemand wird benachteiligt oder ausgeschlossen, und das Wohl der Menschen steht immer vor Profit, Reichweite oder Macht.
+        </p>
+      </div>
+
+      <div class="guide-grid">
+        <article class="guide-card">
+          <span class="guide-chapter-num">01 // HALTUNG ZU STRAFTATEN</span>
+          <h3>Entfaltung von Kunst — keine Förderung von Straftaten</h3>
+          <p>
+            SPRAYMAP versteht sich als offenes, zeitgeschichtliches Dokumentations- und Kulturarchiv für urbane Kunst im öffentlichen Raum.
+            Wir <strong>befürworten oder fördern keine Straftaten, keine Sachbeschädigung und kein unbefugtes Betreten</strong> von Privat- oder Betriebsgeländen.
+          </p>
+          <p>
+            Unser Fokus liegt auf künstlerischer Weiterentwicklung, Austausch, legalen <strong>Halls of Fame</strong>, genehmigten Wandflächen und der fotografischen Bewahrung vergänglicher Kunstwerke im Stadtbild.
+          </p>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">02 // SUPPORT YOUR LOCAL</span>
+          <h3>Lokale Geschäfte statt großer Online-Konzerne</h3>
+          <p>
+            Auf der Karte findest du bewusst handverlesene, <strong>echte lokale Graffiti- und Künstlerbedarf-Läden vor Ort</strong> — und keine Affiliate-Links zu anonymen Online-Riesen.
+          </p>
+          <ul>
+            <li>Lokale Läden sind lebendige Treffpunkte, teilen Fachwissen und beraten persönlich.</li>
+            <li>Sie fördern lokale Jams, Nachwuchs-Workshops und unabhängige Kunstprojekte in deiner Stadt.</li>
+            <li>Jeder Einkauf vor Ort stärkt echte Menschen in der Nachbarschaft statt zentraler Plattform-Monopole.</li>
+          </ul>
+          <div style="margin-top:6px">
+            <button type="button" class="btn btn-sm btn-primary" data-open-store-submit="STORE">+ Submit: Shop oder Hall of Fame einreichen</button>
+          </div>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">03 // INKLUSION & RESPEKT</span>
+          <h3>Offene Kunst für alle — Null Toleranz für Ausgrenzung</h3>
+          <p>
+            Graffiti und Street-Art leben von Vielfalt, Kreativität und gegenseitigem Respekt. Auf SPRAYMAP gelten klare Grenzen:
+          </p>
+          <ul>
+            <li><strong>Keine Benachteiligung & keine Ausgrenzung:</strong> Rassismus, Antisemitismus, Sexismus, Queerfeindlichkeit, Mobbing, Gewaltverherrlichung und verfassungsfeindliche Symbole werden konsequent entfernt.</li>
+            <li><strong>Schutz unbeteiligter Menschen:</strong> Keine erkennbaren Personen und keine Kfz-Kennzeichen auf Fotos (§ 22 KUG / DSGVO).</li>
+            <li><strong>Offene Meldestelle:</strong> Auch Menschen ohne Konto können jederzeit Inhalte melden (DSA Art. 16).</li>
+          </ul>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">04 // VERTRAUEN IM E2EE-CHAT</span>
+          <h3>Warum verschlüsselte Chats erst nach Bewährung öffnen</h3>
+          <p>
+            Echte Ende-zu-Ende-Verschlüsselung schützt die Privatsphäre der Kunst-Community — bedeutet aber auch, dass der Betreiber Inhalte nicht mitlesen kann.
+          </p>
+          <p>
+            Damit der E2EE-Chat nicht für sachfremde oder illegale Zwecke missbraucht wird, ist er für neue und rein anonyme Accounts zunächst gesperrt und öffnet sich erst nach <strong>14 Tagen Mitgliedschaft + aktiver positiver Beteiligung</strong> oder durch <strong>persönliche Einladung</strong> eines vertrauenswürdigen Mitglieds.
+          </p>
+        </article>
+      </div>
+    `;
+  } else if (tab === 'graffiti') {
+    const levels = [
+      {
+        rank: '01',
+        name: 'Tag',
+        sub: 'Basis · Handschrift & Flow',
+        desc: 'Deine persönliche Signatur mit Marker oder Dose. Klingt simpel, ist aber das Herzstück: Hier entwickelst du Linienführung, Rhythmus, Flow und echte Can-Control — viele feilen ein ganzes Leben daran.',
+        effort: 1,
+        effortLabel: 'Stufe 1 / 6'
+      },
+      {
+        rank: '02',
+        name: 'Throw-Up (Hollow / 2-Color)',
+        sub: 'Direkt · Bubble & Fill-In',
+        desc: 'Kompakte, meist runde oder kantige Buchstaben aus schneller Outline — entweder pur als Hollow oder mit schnellem Fill-In und Schatten. Gebaut für klaren Wiedererkennungswert auf den ersten Blick.',
+        effort: 2,
+        effortLabel: 'Stufe 2 / 6'
+      },
+      {
+        rank: '03',
+        name: 'Straight Letter / Blockbuster',
+        sub: 'Sauber · Typografie & 3D',
+        desc: 'Klar lesbare, sauber konstruierte Buchstaben mit solidem 3D-Block, Highlights und Second Outline. Ideal, um Balkenstruktur, Proportionen und saubere Linien richtig sicher draufzuhaben.',
+        effort: 3,
+        effortLabel: 'Stufe 3 / 6'
+      },
+      {
+        rank: '04',
+        name: 'Piece (Masterpiece) & Semi-Wildstyle',
+        sub: 'Ausgearbeitet · Farbe & Stil',
+        desc: 'Mehrfarbiges Bild mit eigenem Style, Fades, Effekten, 3D-Tiefe und Background. Hier stecken spürbar Zeit, Vorbereitung und handwerkliche Liebe zum Detail drin.',
+        effort: 4,
+        effortLabel: 'Stufe 4 / 6'
+      },
+      {
+        rank: '05',
+        name: 'Wildstyle & 3D-Style',
+        sub: 'Komplex · Verschachtelung & Raum',
+        desc: 'Ineinander verwobene Buchstaben, Pfeile, Connections oder plastische 3D-Konstruktionen mit Licht und Schatten — die volle kreative Spielwiese für komplexe Style-Experimente.',
+        effort: 5,
+        effortLabel: 'Stufe 5 / 6'
+      },
+      {
+        rank: '06',
+        name: 'Character, Mural & Concept Wall',
+        sub: 'Kollaboration · Gesamtbild',
+        desc: 'Wenn mehrere Artist*innen oder eine Crew Styles, Characters und durchgehenden Hintergrund zu einer großen gemeinsamen Wand verschmelzen — Teamwork und Gesamtwirkung pur.',
+        effort: 6,
+        effortLabel: 'Stufe 6 / 6'
+      }
+    ];
+
+    bodyHtml = `
+      <div class="guide-card" style="border:1px solid var(--border-strong);box-shadow:var(--shadow-sm)">
+        <span class="guide-chapter-num">01 // PIECE-HIERARCHIE — GEWACHSENER RESPEKT AN DER WAND</span>
+        <h3>Vom Tag bis zur Concept Wall — kein Regelbuch von oben, sondern Szene-Konsens</h3>
+        <p>
+          In der Graffiti-Kultur gibt es eine ziemlich klare, über Jahrzehnte gewachsene Stufenfolge der Formen. Es geht dabei nicht darum, Leute einzuteilen — sondern darum, die Zeit, Mühe und Arbeit der anderen an geteilten Wänden und Halls of Fame fair zu respektieren.
+        </p>
+      </div>
+
+      <div class="hierarchy-ladder">
+        ${levels
+          .map(
+            (lvl) => `
+          <div class="hierarchy-step">
+            <div class="hierarchy-rank">${lvl.rank}</div>
+            <div>
+              <div class="hierarchy-name">${lvl.name}</div>
+              <div class="hierarchy-sub">${lvl.sub}</div>
+            </div>
+            <div class="hierarchy-desc">${lvl.desc}</div>
+            <div class="hierarchy-effort">
+              <div class="effort-bars" aria-label="${lvl.effort} von 6">
+                ${Array.from({ length: 6 }, (_, i) => `<span class="effort-bar${i < lvl.effort ? ' filled' : ''}"></span>`).join('')}
+              </div>
+              <span>${lvl.effortLabel}</span>
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+
+      <div class="guide-grid">
+        <article class="guide-card">
+          <span class="guide-chapter-num">02 // GOING-OVER & FAIRNESS AN DER WAND</span>
+          <h3>Wann und wie übermalt man an einer legalen Wand?</h3>
+          <ul>
+            <li><strong>Gleicher oder höherer Einsatz:</strong> Die einfachste Faustregel unter Writer*innen: Kein schnelles Tag oder halbes Throw-Up über ein ausgearbeitetes Piece oder Mural setzen. Wenn du eine Fläche neu malst, geh sauber und vollständig drüber — mit vergleichbarem oder höherem Einsatz.</li>
+            <li><strong>Frische Bilder & Gedenk-Pieces stehen lassen:</strong> Was gerade erst frisch gemalt wurde, R.I.P.-Tributes und echte lokale Klassiker verdienen Zeit an der Wand.</li>
+            <li><strong>Kein Crossen:</strong> Fremde Bilder einfach durchstreichen bringt niemandem etwas — wenn ein Spot geteilt wird, dann mit Respekt voreinander.</li>
+          </ul>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">03 // MITEINANDER IN DER STADT & SZENE</span>
+          <h3>Auf Augenhöhe — für die Szene und alle um uns herum</h3>
+          <ul>
+            <li><strong>Unbeteiligte in Ruhe lassen:</strong> Wohnhäuser von Privatleuten, kleine Läden aus der Nachbarschaft, Autos, Gedenkstätten und Gotteshäuser bleiben raus — starke Kunst gewinnt Respekt, statt Unbeteiligten Ärger zu machen.</li>
+            <li><strong>Dosen wieder mitnehmen = Hall behalten:</strong> Leere Cans, Caps und Tüten nach der Session einpacken. Klingt simpel, ist aber der Hauptgrund, warum Städte legale Wände offen halten statt sie dichtzumachen.</li>
+            <li><strong>Newcomer auf Augenhöhe mitnehmen:</strong> Jede*r stand mal mit der ersten Dose und wackeliger Linie vor der Wand. Ehrliche Tipps teilen statt von oben herab urteilen bringt alle weiter.</li>
+          </ul>
+        </article>
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="guide-disclaimer-box" role="note">
+        <strong>Wichtiger Hinweis — Keine Rechtsberatung & ohne Garantie</strong>
+        <p>
+          Die folgenden Informationen dienen ausschließlich der <strong>allgemeinen Aufklärung und groben rechtlichen Einordnung</strong> (Schwerpunkt: Deutschland).
+          Sie stellen <strong>keine Rechtsberatung</strong> im Sinne des Rechtsdienstleistungsgesetzes (RDG) dar, ersetzen keine individuelle anwaltliche Beratung und erfolgen <strong>ohne Gewähr</strong> auf Vollständigkeit, Richtigkeit oder Aktualität.
+          Bei konkreten rechtlichen Fragen oder laufenden Verfahren wende dich bitte immer an eine Fachanwältin / einen Fachanwalt.
+        </p>
+      </div>
+
+      <div class="guide-grid">
+        <article class="guide-card">
+          <span class="guide-chapter-num">01 // DER LEGALE WEG</span>
+          <h3>Wann ist Sprühen rechtlich erlaubt?</h3>
+          <ul>
+            <li><strong>Offizielle Halls of Fame / freigegebene Flächen:</strong> Von Gemeinden, Vereinen oder Eigentümer*innen ausdrücklich zum freien Bemalen freigegeben (immer aktuelle Schilder & Grenzen der Fläche prüfen!).</li>
+            <li><strong>Schriftliche Einwilligung:</strong> Bei privaten oder gewerblichen Wänden die Erlaubnis der Eigentümer*innen vorher schriftlich festhalten.</li>
+            <li><strong>Eigene Träger & Workshops:</strong> Leinwände, Holzplatten, legale Kulturprojekte und kommunale Jugendkunst-Angebote.</li>
+          </ul>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">02 // STRAFRECHT (STGB — GROBE EINORDNUNG)</span>
+          <h3>Welche Straftatbestände bei unerlaubtem Sprühen greifen können</h3>
+          <ul>
+            <li><strong>§ 303 Abs. 2 StGB (Sachbeschädigung):</strong> Bereits das <em>nicht nur unerhebliche und nicht nur vorübergehende</em> Verändern des äußeren Erscheinungsbilds einer fremden Sache ohne Erlaubnis ist strafbar — auch ohne Beschädigung der Substanz (selbst bei Kreide-/abwaschbarer Farbe möglich). <strong>Strafrahmen:</strong> Geldstrafe oder Freiheitsstrafe bis zu <strong>2 Jahren</strong>.</li>
+            <li><strong>§ 304 StGB (Gemeinschädliche Sachbeschädigung):</strong> Gilt u. a. für <strong>Züge, S-/U-Bahnen, Busse</strong>, Brücken, Denkmäler, öffentliche Gebäude und Anlagen des öffentlichen Nutzens. <strong>Strafrahmen:</strong> Geldstrafe oder Freiheitsstrafe bis zu <strong>3 Jahren</strong>.</li>
+            <li><strong>§ 123 StGB (Hausfriedensbruch):</strong> Unerlaubtes Betreten umfriedeter Grundstücke (z. B. Bahnhofs-Abstellanlagen, Depots, Baustellen). <strong>Strafrahmen:</strong> Geldstrafe oder Freiheitsstrafe bis zu <strong>1 Jahr</strong>.</li>
+            <li><strong>Versuch & Beihilfe:</strong> Auch der bloße Versuch (§ 303 Abs. 3 StGB) sowie Unterstützung (z. B. „Schmiere stehen“) sind strafbar.</li>
+          </ul>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">03 // ZIVILRECHT — OFT DIE HÄRTERE FOLGE</span>
+          <h3>Schadensersatz, 30 Jahre Schulden & Insolvenz-Falle</h3>
+          <ul>
+            <li><strong>Voller Schadensersatz (§ 823 BGB):</strong> Eigentümer*innen und Verkehrsbetriebe verlangen regelmäßig sämtliche Reinigungs-, Neulackierungs-, Gutachter-, Anwalts- und Zugausfallkosten zurück. Bei Zügen oder Naturstein-Fassaden entstehen schnell <strong>mehrere tausend bis zehntausende Euro</strong> Forderung.</li>
+            <li><strong>30 Jahre vollstreckbar (§ 197 BGB):</strong> Ein rechtskräftiger Schadensersatz-Titel bleibt bis zu <strong>30 Jahre</strong> lang samt Zinsen vollstreckbar (Lohn-/Kontopfändung) — auch wenn die Tat im Jugendalter geschah (§ 828 BGB).</li>
+            <li><strong>Keine Befreiung durch Privatinsolvenz (§ 302 InsO):</strong> Forderungen aus einer <em>vorsätzlich begangenen unerlaubten Handlung</em> sind in der Regel von der Restschuldbefreiung ausgenommen.</li>
+          </ul>
+        </article>
+
+        <article class="guide-card">
+          <span class="guide-chapter-num">04 // LEBENSGEFAHR, JUGENDSTRAFRECHT & FOTO-RECHT</span>
+          <h3>Sicherheit, Führungszeugnis & Urheberrecht</h3>
+          <ul>
+            <li><strong>Akute Lebensgefahr an Gleisen (§ 315 StGB / EBO):</strong> Moderne Züge sind kaum hörbar und haben lange Bremswege. Stromschienen (z. B. S-/U-Bahn) und Oberleitungen (<strong>15.000 V</strong>) sind tödlich — Lichtbögen können schon bei Annäherung ohne Berührung überspringen!</li>
+            <li><strong>Jugendstrafrecht (JGG) & Führungszeugnis (§ 32 BZRG):</strong> Bei Jugendlichen/Heranwachsenden stehen Erziehungsmaßregeln (Sozialstunden, Auflagen) im Vordergrund, bei Wiederholung drohen Arrest oder Jugendstrafe; zivilrechtliche Schadensersatzforderungen bleiben trotzdem voll bestehen. Mehrfache oder höhere Verurteilungen (&gt; 90 Tagessätze) landen im Führungszeugnis.</li>
+            <li><strong>Fotografieren & Hochladen:</strong> Panoramafreiheit (§ 59 UrhG) gilt nur für bleibende Werke von öffentlichen Wegen aus ohne Hilfsmittel; keine erkennbaren Personen oder Kennzeichen (§ 22 KUG / DSGVO).</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="legal-matrix-wrap">
+        <table class="legal-matrix">
+          <thead>
+            <tr>
+              <th>Situation</th>
+              <th>Strafrecht (grobe Einordnung)</th>
+              <th>Zivilrecht & Kostenrisiko</th>
+              <th>Sicherheit & Bewertung</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Legale Hall of Fame / genehmigte Wand</strong></td>
+              <td><strong>Kein Straftatbestand</strong> (bei Einhaltung der Flächen- & Ortsregeln).</td>
+              <td>Keine Schadensersatzforderungen.</td>
+              <td>Sicherer Raum für künstlerische Entwicklung & Austausch.</td>
+            </tr>
+            <tr>
+              <td><strong>Fremde Wand / Hausfassade ohne Erlaubnis</strong></td>
+              <td>§ 303 Abs. 2 StGB (bis 2 J. Freiheitsstrafe oder Geldstrafe); ggf. § 123 StGB.</td>
+              <td>Reinigungs-/Maler-/Anwaltskosten (§ 823 BGB), oft 500 € bis 10.000+ €, bis zu 30 J. vollstreckbar.</td>
+              <td>Trifft häufig Privatpersonen oder kleine Läden; hohes finanzielles Langzeitrisiko.</td>
+            </tr>
+            <tr>
+              <td><strong>Züge, S-/U-Bahnen, Brücken, Depots</strong></td>
+              <td>§ 304 StGB (bis 3 J.), § 123 StGB (Hausfriedensbruch), ggf. § 315 StGB (Bahnverkehr).</td>
+              <td>Sehr hohe Reinigungs- & Betriebsausfallkosten (oft mehrere Tausend bis Zehntausende Euro), kaum insolvenzfähig (§ 302 InsO).</td>
+              <td><strong>Akute Lebensgefahr</strong> durch Züge, Stromschienen & 15 kV Oberleitungen!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  container.innerHTML = `
+    <div class="guide-hero">
+      <span class="guide-eyebrow">SPRAYMAP // LEITFADEN & KOMPASS</span>
+      <h1>Manifest, Graffiti-Kodex & Rechts-Einordnung</h1>
+      <p>
+        Wofür diese Plattform steht, wie die klassische Hierarchie der Pieces funktioniert und welche straf- und zivilrechtlichen Konsequenzen Künstler*innen kennen sollten — offen, transparent und ohne Beschönigung.
+      </p>
+    </div>
+
+    <div class="profile-tabs" role="tablist" aria-label="Leitfaden-Kapitel">
+      <button type="button" class="btn-chip${tab === 'manifest' ? ' active' : ''}" data-guide-tab="manifest">01 // Manifest & Werte</button>
+      <button type="button" class="btn-chip${tab === 'graffiti' ? ' active' : ''}" data-guide-tab="graffiti">02 // Graffiti-Leitfaden & Hierarchie</button>
+      <button type="button" class="btn-chip${tab === 'legal' ? ' active' : ''}" data-guide-tab="legal">03 // Rechts-Leitfaden (Einordnung)</button>
+    </div>
+
+    ${bodyHtml}
+
+    <div class="inline-legal-footer">
+      <button type="button" data-open-legal="privacy">Datenschutz</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="terms">AGB</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" data-open-legal="disclaimer">Disclaimer</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" class="legal-report-link" data-open-legal="report">Inhalt melden</button>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-guide-tab]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.guideTab = btn.dataset.guideTab;
+      renderGuideView();
+    })
+  );
+}
+
+// ==================== SUBMIT: LOKALEN SHOP ODER HALL OF FAME EINREICHEN (MIT & OHNE KONTO) ====================
+function openStoreSubmissionModal(initialKind = 'STORE') {
+  let activeKind = String(initialKind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+  const mapCenter = state.map && !state.useFallbackMap ? state.map.getCenter() : null;
+
+  function renderSubmitForm() {
+    const isHof = activeKind === 'HOF';
+    byId('confirmTitle').textContent = 'Submit — Shop oder Hall of Fame';
+    const body = byId('confirmBody');
+    body.innerHTML = `
+      <div class="target-toggle" style="margin-bottom:12px">
+        <button type="button" class="target-toggle-btn${!isHof ? ' active' : ''}" data-sub-kind="STORE">Lokaler Shop</button>
+        <button type="button" class="target-toggle-btn${isHof ? ' active' : ''}" data-sub-kind="HOF">Hall of Fame (legal)</button>
+      </div>
+      <p class="muted" style="margin-bottom:12px;font-size:12.5px">
+        ${
+          isHof
+            ? 'Fehlt eine legale Graffiti-Wand / Hall of Fame auf der Karte? Reiche sie hier ein (auch ohne Konto) — wir prüfen die Freigabe und schalten sie live.'
+            : 'Fehlt ein lokaler Graffiti- oder Kunstladen auf der Karte (oder betreibst du selbst einen)? Reiche ihn hier ein (auch ohne Konto) — wir prüfen und ergänzen ihn.'
+        }
+      </p>
+      <form id="storeSubmitForm" style="display:flex;flex-direction:column;gap:10px">
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">${isHof ? 'Name der Hall of Fame *' : 'Shop-Name *'}</label>
+            <input type="text" id="stSubName" class="input-dark" placeholder="${isHof ? 'z. B. Hall of Fame Nordbahnhof' : 'z. B. Farbwerk Street-Art'}" maxlength="90" required />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Stadt *</label>
+            <input type="text" id="stSubCity" class="input-dark" placeholder="z. B. Stuttgart" maxlength="60" required />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">${isHof ? 'Adresse / genaue Lage *' : 'Vollständige Adresse (Straße, Nr., PLZ) *'}</label>
+          <input type="text" id="stSubAddress" class="input-dark" placeholder="${isHof ? 'z. B. Mittnachtstraße / Unterführung' : 'z. B. Rotebühlstraße 42, 70178 Stuttgart'}" maxlength="160" required />
+        </div>
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">${isHof ? 'Wand-Art / Länge (optional)' : 'Öffnungszeiten (optional)'}</label>
+            <input type="text" id="stSubHours" class="input-dark" placeholder="${isHof ? 'z. B. Betonwand, ca. 120 m, überdacht' : 'z. B. Mo–Fr 11–19 · Sa 11–17'}" maxlength="120" />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">${isHof ? 'Hinweise / Besonderheiten (optional)' : 'Sortiment / Marken (Komma-getrennt)'}</label>
+            <input type="text" id="stSubBrands" class="input-dark" placeholder="${isHof ? 'z. B. frei zugänglich, Schilder beachten' : 'Montana, Molotow, Loop, Caps'}" maxlength="180" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="mini-label">Kurzbeschreibung (optional)</label>
+          <textarea id="stSubDesc" class="input-dark" rows="2" maxlength="500" placeholder="${isHof ? 'Zugang, Beleuchtung, Besonderheiten der Wand…' : 'Was zeichnet den Laden vor Ort aus?'}"></textarea>
+        </div>
+        <div class="coord-row">
+          <div class="form-field">
+            <label class="mini-label">Breitengrad / Lat (optional)</label>
+            <input type="number" step="any" id="stSubLat" class="input-dark" placeholder="z. B. 48.7758" />
+          </div>
+          <div class="form-field">
+            <label class="mini-label">Längengrad / Lng (optional)</label>
+            <input type="number" step="any" id="stSubLng" class="input-dark" placeholder="z. B. 9.1829" />
+          </div>
+        </div>
+        ${
+          mapCenter
+            ? `<div><button type="button" class="btn btn-sm btn-ghost" id="stSubUseMapCenterBtn">Aktuelle Kartenmitte übernehmen (${mapCenter.lat.toFixed(4)}, ${mapCenter.lng.toFixed(4)})</button></div>`
+            : ''
+        }
+        <div class="form-field">
+          <label class="mini-label">${isHof ? 'Quelle / Link / Kontakt zur Prüfung (nur Admins, optional)' : 'Website / Instagram / Kontakt zur Prüfung (nur Admins, optional)'}</label>
+          <input type="text" id="stSubContact" class="input-dark" placeholder="${isHof ? 'z. B. Link zur Stadt-Info oder Verein' : 'z. B. @meinshop oder Website-URL'}" maxlength="160" />
+        </div>
+        <div class="legal-check-group">
+          <label class="inline-check legal-check">
+            <input type="checkbox" id="stSubPhysicalCheck" required />
+            <span>${
+              isHof
+                ? 'Ich bestätige nach meinem Kenntnisstand, dass es sich um eine <strong>offiziell freigegebene / legale Hall of Fame</strong> handelt. *'
+                : 'Ich bestätige, dass es sich um ein <strong>reales, lokales Ladengeschäft vor Ort</strong> handelt (kein reiner Online-Shop). *'
+            }</span>
+          </label>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+          <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Abbrechen</button>
+          <button type="submit" class="btn btn-primary" id="stSubSubmitBtn">Zur Prüfung einreichen</button>
+        </div>
+      </form>
+    `;
+
+    body.querySelectorAll('[data-sub-kind]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        activeKind = btn.dataset.subKind;
+        renderSubmitForm();
+      })
+    );
+    body.querySelector('[data-close-modal]')?.addEventListener('click', () => byId('confirmModal').classList.add('hidden'));
+    byId('stSubUseMapCenterBtn')?.addEventListener('click', () => {
+      if (!mapCenter) return;
+      byId('stSubLat').value = mapCenter.lat.toFixed(5);
+      byId('stSubLng').value = mapCenter.lng.toFixed(5);
+    });
+    byId('storeSubmitForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = byId('stSubSubmitBtn');
+      btn.disabled = true;
+      btn.textContent = 'Wird eingereicht…';
+      try {
+        await api('/api/place-submissions', {
+          method: 'POST',
+          body: JSON.stringify({
+            kind: activeKind,
+            name: byId('stSubName').value.trim(),
+            city: byId('stSubCity').value.trim(),
+            address: byId('stSubAddress').value.trim(),
+            hours: byId('stSubHours').value.trim(),
+            brands: byId('stSubBrands').value.trim(),
+            description: byId('stSubDesc').value.trim(),
+            lat: byId('stSubLat').value.trim(),
+            lng: byId('stSubLng').value.trim(),
+            contact_info: byId('stSubContact').value.trim(),
+            is_physical_store_confirmed: !isHof ? byId('stSubPhysicalCheck').checked : false,
+            is_legal_hall_confirmed: isHof ? byId('stSubPhysicalCheck').checked : false
+          })
+        });
+        byId('confirmModal').classList.add('hidden');
+        if (isModeratorUser()) loadAdminOverview(true);
+        toast(isHof ? 'Danke! Deine Hall of Fame wurde zur Prüfung eingereicht.' : 'Danke! Dein Shop-Vorschlag wurde zur Prüfung eingereicht.');
+      } catch (err) {
+        toast(err.message, true);
+        btn.disabled = false;
+        btn.textContent = 'Zur Prüfung einreichen';
+      }
+    });
+  }
+
+  renderSubmitForm();
+  byId('confirmModal').classList.remove('hidden');
+  setTimeout(() => byId('stSubName')?.focus(), 40);
+}
+
 // ==================== ADMIN MANAGEMENT CENTER (ADMIN / MODERATOR) ====================
 async function loadAdminOverview(silent = false) {
   if (!isModeratorUser()) return;
@@ -6018,7 +7246,8 @@ async function loadAdminOverview(silent = false) {
   try {
     const data = await api('/api/admin/overview');
     state.admin.data = data;
-    state.moderationOpenCount = Number(data.stats?.open_reports || 0);
+    state.moderationOpenCount =
+      Number(data.stats?.open_reports || 0) + Number(data.stats?.pending_store_submissions || 0);
     renderTopbar();
   } catch (err) {
     toast(`Admin-Daten konnten nicht geladen werden: ${err.message}`, true);
@@ -6229,10 +7458,11 @@ function renderAdminView() {
                             <button type="button" class="mention-link" style="color:var(--text);font-weight:600" data-open-profile="${esc(u.id)}">@${esc(u.username)}</button>
                             <span class="role-badge ${esc(u.role)}">${esc(u.role)}</span>
                             <span class="${u.is_suspended ? 'status-pill-suspended' : 'status-pill-active'}">${u.is_suspended ? 'GESPERRT' : 'AKTIV'}</span>
+                            <span class="trust-badge ${u.chat_revoked ? 'revoked' : u.chat_trusted ? 'verified' : 'pending'}">${u.chat_revoked ? 'CHAT GESPERRT' : u.chat_trusted ? (u.chat_trust_reason === 'INVITED' ? 'E2EE EINGELADEN' : 'E2EE FREI') : 'E2EE NEU'}</span>
                             ${isSelf ? `<span class="subtle-meta">(Du)</span>` : ''}
                           </div>
                           <div class="subtle-meta">
-                            ${u.artwork_count} Uploads · ${u.comment_count} Kommentare · ${u.times_reported}× gemeldet · Registriert: ${formatDateDE(u.created_at)}${u.terms_version ? ` · AGB ${esc(u.terms_version)}` : ''}
+                            ${u.artwork_count} Uploads · ${u.comment_count} Kommentare · ${u.times_reported}× gemeldet · Beigetreten: ${formatDateDE(u.created_at)}${u.chat_invited_by_username ? ` · Eingeladen von @${esc(u.chat_invited_by_username)}` : ''}${u.terms_version ? ` · AGB ${esc(u.terms_version)}` : ''}
                           </div>
                           ${u.is_suspended && u.suspension_reason ? `<div class="subtle-meta" style="color:var(--red)">Sperrgrund: ${esc(u.suspension_reason)}</div>` : ''}
                         </div>
@@ -6246,6 +7476,9 @@ function renderAdminView() {
                                 <option value="MODERATOR"${u.role === 'MODERATOR' ? ' selected' : ''}>MODERATOR</option>
                                 <option value="ADMIN"${u.role === 'ADMIN' ? ' selected' : ''}>ADMIN</option>
                               </select>
+                              <button type="button" class="btn btn-sm ${u.chat_trusted ? 'btn-ghost' : 'btn-primary'}" data-adm-user-chat-trust="${esc(u.id)}" data-next-trust="${u.chat_trusted ? '0' : '1'}">
+                                ${u.chat_trusted ? 'Chat sperren' : 'Chat freischalten'}
+                              </button>
                               <button type="button" class="btn btn-sm ${u.is_suspended ? 'btn-primary' : 'btn-ghost'}" data-adm-user-suspend="${esc(u.id)}">
                                 ${u.is_suspended ? 'Entsperren' : 'Sperren'}
                               </button>
@@ -6306,6 +7539,72 @@ function renderAdminView() {
         }
       </div>
     `;
+  } else if (state.admin.tab === 'stores') {
+    const allSubs = data?.store_submissions || [];
+    const filtered = allSubs.filter((s) => {
+      if (!q) return true;
+      return (
+        String(s.name).toLowerCase().includes(q) ||
+        String(s.city).toLowerCase().includes(q) ||
+        String(s.address).toLowerCase().includes(q) ||
+        String(s.kind || 'STORE').toLowerCase().includes(q) ||
+        String(s.status).toLowerCase().includes(q)
+      );
+    });
+    tabBodyHtml = `
+      <div class="admin-toolbar">
+        <div class="muted">${filtered.length} Einreichungen (${stats.pending_store_submissions || 0} offen) · ${stats.total_stores || state.stores.length} Shops · ${stats.total_halls || state.halls.length} Halls live</div>
+        <input type="search" id="adminSearchInput" class="input-dark" placeholder="Name, Stadt, Shop, Hall suchen…" value="${esc(state.admin.query)}" />
+      </div>
+      <div class="admin-list">
+        ${
+          filtered.length === 0
+            ? `<div class="muted" style="padding:18px;text-align:center">Noch keine Shop- oder Hall-Einreichungen vorhanden.</div>`
+            : filtered
+                .map((s) => {
+                  const isPending = s.status === 'PENDING';
+                  const isHof = String(s.kind || 'STORE').toUpperCase() === 'HOF';
+                  const pillCls = s.status === 'APPROVED' ? 'status-pill-active' : s.status === 'REJECTED' ? 'status-pill-suspended' : 'mod-status-pill';
+                  return `
+                    <div class="admin-row">
+                      <div class="admin-row-main">
+                        <div class="admin-row-info">
+                          <div class="admin-row-title">
+                            <span class="${isHof ? 'hof-tag-pill' : 'role-badge'}">${isHof ? 'HALL OF FAME' : 'SHOP'}</span>
+                            <span>${esc(s.name)}</span>
+                            <span class="role-badge">${esc(s.city)}</span>
+                            <span class="${pillCls}">${esc(s.status)}</span>
+                          </div>
+                          <div style="font-size:13px">${esc(s.address)}</div>
+                          <div class="subtle-meta">
+                            ${s.hours ? `${esc(s.hours)} · ` : ''}${Array.isArray(s.brands) && s.brands.length ? `${esc(s.brands.join(', '))} · ` : ''}Eingereicht: ${formatDateDE(s.created_at)} (${s.submitter_username ? '@' + esc(s.submitter_username) : 'Gast'})
+                          </div>
+                          ${s.description ? `<div class="muted" style="font-size:12.5px">„${esc(s.description)}“</div>` : ''}
+                          ${s.contact_info ? `<div class="subtle-meta">Prüf-Kontakt / Quelle: <strong>${esc(s.contact_info)}</strong></div>` : ''}
+                          ${s.review_note ? `<div class="subtle-meta">Notiz: ${esc(s.review_note)}</div>` : ''}
+                        </div>
+                      </div>
+                      <div class="admin-row-actions">
+                        ${
+                          isPending
+                            ? `
+                              <div class="admin-store-coords">
+                                <input type="number" step="any" class="input-dark" id="admStLat_${esc(s.id)}" value="${s.lat !== null && s.lat !== undefined ? esc(String(s.lat)) : ''}" placeholder="Lat (z. B. 48.77)" aria-label="Breitengrad" />
+                                <input type="number" step="any" class="input-dark" id="admStLng_${esc(s.id)}" value="${s.lng !== null && s.lng !== undefined ? esc(String(s.lng)) : ''}" placeholder="Lng (z. B. 9.18)" aria-label="Längengrad" />
+                              </div>
+                              <button type="button" class="btn btn-sm btn-primary" data-adm-store-act="APPROVE" data-adm-store-id="${esc(s.id)}">Auf Karte übernehmen</button>
+                              <button type="button" class="btn btn-sm btn-danger" data-adm-store-act="REJECT" data-adm-store-id="${esc(s.id)}">Ablehnen</button>
+                            `
+                            : `<span class="subtle-meta">${s.status === 'APPROVED' ? 'Live auf der Karte' : 'Abgelehnt'}</span>`
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    `;
   } else {
     tabBodyHtml = `
       <div class="safety-grid">
@@ -6362,6 +7661,10 @@ function renderAdminView() {
         <span class="admin-kpi-val">${stats.total_comments}</span>
         <span class="admin-kpi-label">Kommentare</span>
       </div>
+      <div class="admin-kpi-card${(stats.pending_store_submissions || 0) > 0 ? ' warn' : ''}">
+        <span class="admin-kpi-val">${stats.pending_store_submissions || 0}</span>
+        <span class="admin-kpi-label">Offene Submits</span>
+      </div>
       <div class="admin-kpi-card">
         <span class="admin-kpi-val">${stats.total_spots}</span>
         <span class="admin-kpi-label">Kartierte Spots</span>
@@ -6370,6 +7673,7 @@ function renderAdminView() {
 
     <div class="profile-tabs">
       <button type="button" class="btn-chip${state.admin.tab === 'reports' ? ' active' : ''}" data-admin-tab="reports">Meldungen (${stats.open_reports})</button>
+      <button type="button" class="btn-chip${state.admin.tab === 'stores' ? ' active' : ''}" data-admin-tab="stores">Submit (${stats.pending_store_submissions || 0})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'artworks' ? ' active' : ''}" data-admin-tab="artworks">Uploads (${stats.total_artworks})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'users' ? ' active' : ''}" data-admin-tab="users">Nutzer (${stats.total_users})</button>
       <button type="button" class="btn-chip${state.admin.tab === 'comments' ? ' active' : ''}" data-admin-tab="comments">Kommentare (${stats.total_comments})</button>
@@ -6492,6 +7796,21 @@ function renderAdminView() {
       } catch (err) { toast(err.message, true); loadAdminOverview(true); }
     })
   );
+  container.querySelectorAll('[data-adm-user-chat-trust]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const uid = btn.dataset.admUserChatTrust;
+      const enable = btn.dataset.nextTrust === '1';
+      try {
+        const res = await api(`/api/admin/users/${encodeURIComponent(uid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ chat_trusted: enable })
+        });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast(enable ? 'E2EE-Chat für dieses Konto freigeschaltet.' : 'E2EE-Chat für dieses Konto gesperrt.');
+      } catch (err) { toast(err.message, true); }
+    })
+  );
   container.querySelectorAll('[data-adm-user-suspend]').forEach((btn) =>
     btn.addEventListener('click', () => {
       const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserSuspend);
@@ -6508,6 +7827,36 @@ function renderAdminView() {
     btn.addEventListener('click', () => {
       const u = (data?.users || []).find((x) => x.id === btn.dataset.admUserDel);
       if (u) openAdminDeleteUserModal(u);
+    })
+  );
+
+  // Store submission review
+  container.querySelectorAll('[data-adm-store-act]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const subId = btn.dataset.admStoreId;
+      const decision = btn.dataset.admStoreAct;
+      const lat = byId(`admStLat_${subId}`)?.value.trim() || '';
+      const lng = byId(`admStLng_${subId}`)?.value.trim() || '';
+      try {
+        const res = await api(`/api/admin/store-submissions/${encodeURIComponent(subId)}/review`, {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            lat,
+            lng,
+            review_note: decision === 'APPROVE' ? 'Geprüft und auf der Karte freigeschaltet' : 'Nach Prüfung nicht aufgenommen'
+          })
+        });
+        applyBootstrap(res.state);
+        await loadAdminOverview(true);
+        toast(
+          decision === 'APPROVE'
+            ? res.hall
+              ? 'Hall of Fame freigegeben & live auf der Karte sichtbar!'
+              : 'Shop freigegeben & live auf der Karte sichtbar!'
+            : 'Vorschlag abgelehnt.'
+        );
+      } catch (err) { toast(err.message, true); }
     })
   );
 
@@ -6965,6 +8314,14 @@ function bindStaticEvents() {
     }
   });
 
+  byId('mapStyleFilter')?.addEventListener('change', (e) => {
+    state.mapFilters.style = e.target.value;
+    renderMapFilters();
+    updateTransitMapLayers();
+    renderMapPins();
+    renderMapSpotStrip();
+    updateMapHintPill();
+  });
   byId('mapStatusFilter').addEventListener('change', (e) => {
     state.mapFilters.status = e.target.value;
     renderMapFilters();
@@ -6972,6 +8329,11 @@ function bindStaticEvents() {
   });
   byId('toggleHistoryOnlyCheck').addEventListener('change', (e) => {
     state.mapFilters.historyOnly = e.target.checked;
+    renderMapFilters();
+    renderMapPins();
+  });
+  byId('toggleHallsBtn')?.addEventListener('click', () => {
+    state.mapFilters.showHalls = !state.mapFilters.showHalls;
     renderMapFilters();
     renderMapPins();
   });
@@ -7018,6 +8380,21 @@ function bindStaticEvents() {
       }
       return;
     }
+    const storeSubmitTrigger = e.target.closest('[data-open-store-submit]');
+    if (storeSubmitTrigger) {
+      e.preventDefault();
+      byId('mapFilterPopover')?.classList.add('hidden');
+      const kind = storeSubmitTrigger.dataset.openStoreSubmit === 'HOF' ? 'HOF' : 'STORE';
+      openStoreSubmissionModal(kind);
+      return;
+    }
+    const guideTrigger = e.target.closest('[data-open-guide]');
+    if (guideTrigger) {
+      e.preventDefault();
+      document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+      openGuideView(guideTrigger.dataset.openGuide || 'manifest');
+      return;
+    }
     const legalTrigger = e.target.closest('[data-open-legal]');
     if (legalTrigger) {
       e.preventDefault();
@@ -7047,7 +8424,7 @@ function bindStaticEvents() {
       }
     }
     const v = params.get('view');
-    switchView(['map', 'explore', 'messages', 'profile', 'admin'].includes(v) ? v : 'map', { skipHistory: true });
+    switchView(['map', 'explore', 'messages', 'profile', 'guide', 'admin'].includes(v) ? v : 'map', { skipHistory: true });
   });
 
   // Auth, Consent Gate & Legal triggers
@@ -7135,6 +8512,7 @@ function bindStaticEvents() {
           username: byId('regUsername').value.trim(),
           password: rawPw,
           bio: byId('regBio').value.trim(),
+          invite_code: byId('regInviteCode')?.value.trim() || '',
           avatar_color: byId('regAvatarColor').value,
           terms_accepted: byId('regTermsCheck').checked,
           min_age_confirmed: byId('regMinAgeCheck').checked,
@@ -7152,7 +8530,13 @@ function bindStaticEvents() {
       byId('authModal').classList.add('hidden');
       state.profileUserId = res.user.id;
       applyBootstrap(res.state);
-      toast(`Anonymes Konto @${res.user.username} inkl. 🔒 E2EE erstellt.`);
+      if (res.invite_applied) {
+        toast(`Konto @${res.user.username} erstellt & E2EE-Chat per Einladung freigeschaltet!`);
+      } else if (res.invite_error) {
+        toast(`Konto @${res.user.username} erstellt (Hinweis zum Einladungscode: ${res.invite_error})`, true);
+      } else {
+        toast(`Anonymes Konto @${res.user.username} erstellt.`);
+      }
     } catch (err) {
       toast(err.message, true);
     } finally {

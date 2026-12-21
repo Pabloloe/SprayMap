@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>SPRAYMAP — Street-Art Karte & Archiv</title>
   <link rel="stylesheet" href="/vendor/maplibre-gl/maplibre-gl.css" />
-  <link rel="stylesheet" href="/styles.css?v=20" />
+  <link rel="stylesheet" href="/styles.css?v=26" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -25,7 +25,7 @@
           <input
             type="search"
             id="globalSearchInput"
-            placeholder="Suchen: Orte, Linien, Shops, @Nutzer…"
+            placeholder="Orte, Halls, Shops, Linien, @Nutzer…"
             autocomplete="off"
           />
           <button type="button" class="icon-close mobile-search-close" id="mobileSearchCloseBtn" aria-label="Suche schließen">✕</button>
@@ -43,14 +43,19 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
           <span>Entdecken</span>
         </button>
-        <button class="nav-btn" data-view="messages">
+        <button class="nav-btn" id="desktopChatNavBtn" data-view="messages">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Chats</span>
+          <span class="nav-label-chat">Chats</span>
+          <svg class="chat-lock-icon hidden" id="desktopChatLockBadge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-label="Chat gesperrt"><rect x="3" y="11" width="18" height="11" rx="1"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           <span class="nav-badge hidden" id="unreadBadge">0</span>
         </button>
         <button class="nav-btn" data-view="profile">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           <span>Profil</span>
+        </button>
+        <button class="nav-btn" data-view="guide">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>Leitfaden</span>
         </button>
         <button class="nav-btn hidden" id="desktopAdminNavBtn" data-view="admin">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -78,7 +83,11 @@
           <div class="switcher-menu hidden" id="userSwitcherMenu"></div>
         </div>
 
-        <button class="icon-btn" id="openLegalBtn" title="Datenschutz, AGB & Meldestelle" aria-label="Datenschutz, AGB und Meldestelle">
+        <button class="icon-btn mobile-only-btn" id="mobileGuideBtn" data-open-guide="manifest" title="Leitfaden, Graffiti-Kodex & Rechts-Einordnung" aria-label="Leitfaden öffnen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        </button>
+
+        <button class="icon-btn mobile-only-btn" id="openLegalBtn" title="Datenschutz, AGB & Meldestelle" aria-label="Datenschutz, AGB und Meldestelle">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         </button>
 
@@ -120,6 +129,10 @@
                 <button type="button" class="btn btn-ghost" id="acceptMapSessionBtn">Nur für diese Sitzung</button>
               </div>
               <div class="map-consent-links">
+                <button type="button" class="text-link" data-open-guide="manifest">Leitfaden & Werte</button>
+                <span>·</span>
+                <button type="button" class="text-link" data-open-guide="legal">Rechts-Einordnung</button>
+                <span>·</span>
                 <button type="button" class="text-link" data-open-legal="privacy">Datenschutzerklärung</button>
                 <span>·</span>
                 <button type="button" class="text-link" data-open-legal="terms">AGB & Regeln</button>
@@ -195,8 +208,14 @@
                 </optgroup>
               </select>
 
-              <button class="btn-chip active" id="toggleStoresBtn" title="Graffiti-Shops ein-/ausblenden (ab Zoom 11.5)">
-                Shops
+              <button class="btn-chip active" id="toggleHallsBtn" title="Legale Halls of Fame ein-/ausblenden">
+                <span class="layer-dot hof"></span>
+                <span>Halls</span>
+              </button>
+
+              <button class="btn-chip active" id="toggleStoresBtn" title="Lokale Graffiti-Shops ein-/ausblenden">
+                <span class="layer-dot shop"></span>
+                <span>Shops</span>
               </button>
 
               <div class="map-popover-wrap" id="mapFilterPopoverWrap">
@@ -205,6 +224,12 @@
                   <span>Filter</span>
                 </button>
                 <div class="map-popover hidden" id="mapFilterPopover">
+                  <div class="form-field">
+                    <label class="mini-label">Style</label>
+                    <select id="mapStyleFilter" class="input-dark">
+                      <option value="ALL">Alle Styles</option>
+                    </select>
+                  </div>
                   <div class="form-field">
                     <label class="mini-label">Status</label>
                     <select id="mapStatusFilter" class="input-dark">
@@ -221,6 +246,8 @@
                     <input type="checkbox" id="toggleHistoryOnlyCheck" />
                     <span>Nur Wände mit Historie</span>
                   </label>
+                  <div class="switcher-divider"></div>
+                  <button type="button" class="btn btn-sm btn-ghost" data-open-store-submit="1" style="width:100%">+ Submit (Shop / Hall)</button>
                 </div>
               </div>
             </div>
@@ -328,6 +355,10 @@
             </div>
             <div class="artwork-grid" id="exploreGrid"></div>
             <div class="inline-legal-footer">
+              <button type="button" data-open-guide="manifest">Leitfaden</button>
+              <span>·</span>
+              <button type="button" data-open-store-submit="1">Submit</button>
+              <span>·</span>
               <button type="button" data-open-legal="privacy">Datenschutz</button>
               <span>·</span>
               <button type="button" data-open-legal="terms">AGB</button>
@@ -364,7 +395,12 @@
         <div class="profile-container" id="profileContainer"></div>
       </section>
 
-      <!-- ==================== VIEW 5: ADMIN CENTER (NUR ADMIN / MODERATOR) ==================== -->
+      <!-- ==================== VIEW 5: LEITFADEN (MANIFEST, GRAFFITI-KODEX & RECHTS-EINORDNUNG) ==================== -->
+      <section class="view" id="view-guide">
+        <div class="guide-container" id="guideContainer"></div>
+      </section>
+
+      <!-- ==================== VIEW 6: ADMIN CENTER (NUR ADMIN / MODERATOR) ==================== -->
       <section class="view" id="view-admin">
         <div class="admin-container" id="adminContainer"></div>
       </section>
@@ -385,9 +421,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" width="20" height="20"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </span>
       </button>
-      <button class="tab-item" data-view="messages">
+      <button class="tab-item" id="mobileChatTabBtn" data-view="messages">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <span>Chats</span>
+        <span class="nav-label-chat">Chats</span>
+        <svg class="mobile-chat-lock-icon hidden" id="mobileChatLockBadge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-label="Chat gesperrt"><rect x="3" y="11" width="18" height="11" rx="1"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         <span class="nav-badge mobile-badge hidden" id="mobileUnreadBadge">0</span>
       </button>
       <button class="tab-item" data-view="profile">
@@ -740,6 +777,10 @@
             <input type="text" id="regBio" class="input-dark" placeholder="z. B. Fotografiert Wände & Züge" maxlength="240" />
           </div>
           <div class="form-field">
+            <label class="mini-label">Einladungscode für E2EE-Chat (optional)</label>
+            <input type="text" id="regInviteCode" class="input-dark" placeholder="z. B. SM-7K9P-2X4M (schaltet E2EE-Chat sofort frei)" maxlength="24" autocomplete="off" />
+          </div>
+          <div class="form-field">
             <label class="mini-label">Avatar-Farbe</label>
             <div class="color-swatches" id="regAvatarSwatches"></div>
             <input type="hidden" id="regAvatarColor" value="#30a46c" />
@@ -765,8 +806,10 @@
     </div>
   </div>
 
-  <!-- ==================== ALWAYS-VISIBLE LEGAL & DSA REPORT BAR (USERS & NON-USERS) ==================== -->
-  <footer class="legal-corner-bar" aria-label="Rechtliches und Meldestelle">
+  <!-- ==================== ALWAYS-VISIBLE LEGAL & SUBMIT BAR ==================== -->
+  <footer class="legal-corner-bar" aria-label="Submit, Rechtliches und Meldestelle">
+    <button type="button" class="legal-submit-link" data-open-store-submit="1" title="Fehlenden lokalen Shop oder legale Hall of Fame einreichen">Submit</button>
+    <span aria-hidden="true">·</span>
     <button type="button" data-open-legal="privacy">Datenschutz</button>
     <span aria-hidden="true">·</span>
     <button type="button" data-open-legal="terms">AGB</button>
@@ -798,7 +841,7 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <script src="/vendor/maplibre-gl/maplibre-gl.js"></script>
-  <script src="/e2ee.js?v=20"></script>
-  <script src="/app.js?v=20"></script>
+  <script src="/e2ee.js?v=26"></script>
+  <script src="/app.js?v=26"></script>
 </body>
 </html>

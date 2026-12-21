@@ -195,7 +195,107 @@ export function distanceMeters(lat1, lng1, lat2, lng2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function sanitizePublicUser(u, { includeRole = false } = {}) {
+export const CHAT_TRUST_CONFIG = {
+  MIN_ACCOUNT_AGE_DAYS: 14,
+  MIN_INTERACTION_POINTS: 5,
+  MAX_INVITES_PER_USER: 3,
+  INVITE_TTL_DAYS: 30
+};
+
+export function generateInviteCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let raw = '';
+  for (let i = 0; i < 8; i++) raw += alphabet[bytes[i] % alphabet.length];
+  return `SM-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+export function normalizeInviteCode(raw) {
+  const cleaned = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (!cleaned || cleaned.length > 24) return '';
+  return cleaned;
+}
+
+export function evaluateChatTrust(user, stats = {}) {
+  const cfg = CHAT_TRUST_CONFIG;
+  if (!user) {
+    return {
+      trusted: false,
+      reason: 'GUEST',
+      revoked: false,
+      invited_by: null,
+      account_age_days: 0,
+      min_age_days: cfg.MIN_ACCOUNT_AGE_DAYS,
+      public_uploads: 0,
+      comments: 0,
+      ratings: 0,
+      followers: 0,
+      interaction_points: 0,
+      min_points: cfg.MIN_INTERACTION_POINTS,
+      meets_activity_min: false,
+      invites_used: 0,
+      invites_max: 0,
+      invites_remaining: 0
+    };
+  }
+
+  const createdMs = user.created_at ? Date.parse(user.created_at) : Date.now();
+  const accountAgeDays = Number.isFinite(createdMs) ? Math.max(0, Math.floor((Date.now() - createdMs) / 86400000)) : 0;
+  const publicUploads = Number(stats.public_uploads || 0);
+  const comments = Number(stats.comments || 0);
+  const ratings = Number(stats.ratings || 0);
+  const followers = Number(stats.followers || 0);
+  const invitesUsed = Number(stats.invites_used || 0);
+
+  // Anonyme Uploads zählen bewusst NICHT; nur öffentliche Beiträge & echte Community-Interaktionen!
+  const interactionPoints = publicUploads * 3 + comments * 1 + ratings * 1 + followers * 1;
+  const meetsActivityMin = publicUploads >= 1 || comments >= 3;
+  const isStaff = user.role === 'ADMIN' || user.role === 'MODERATOR';
+  const revoked = Boolean(user.is_suspended || user.chat_revoked);
+  const invited = Boolean(user.chat_verified_at || user.chat_invited_by);
+
+  let trusted = false;
+  let reason = 'NEW_ACCOUNT';
+
+  if (revoked) {
+    trusted = false;
+    reason = 'REVOKED';
+  } else if (isStaff) {
+    trusted = true;
+    reason = 'STAFF';
+  } else if (invited) {
+    trusted = true;
+    reason = 'INVITED';
+  } else if (accountAgeDays >= cfg.MIN_ACCOUNT_AGE_DAYS && interactionPoints >= cfg.MIN_INTERACTION_POINTS && meetsActivityMin) {
+    trusted = true;
+    reason = 'ESTABLISHED';
+  }
+
+  const invitesMax = isStaff ? 999 : trusted ? cfg.MAX_INVITES_PER_USER : 0;
+  const invitesRemaining = isStaff ? 999 : Math.max(0, invitesMax - invitesUsed);
+
+  return {
+    trusted,
+    reason,
+    revoked,
+    revoked_reason: user.chat_revoked_reason || '',
+    invited_by: user.chat_invited_by || null,
+    account_age_days: accountAgeDays,
+    min_age_days: cfg.MIN_ACCOUNT_AGE_DAYS,
+    public_uploads: publicUploads,
+    comments,
+    ratings,
+    followers,
+    interaction_points: interactionPoints,
+    min_points: cfg.MIN_INTERACTION_POINTS,
+    meets_activity_min: meetsActivityMin,
+    invites_used: invitesUsed,
+    invites_max: invitesMax,
+    invites_remaining: invitesRemaining
+  };
+}
+
+export function sanitizePublicUser(u, { includeRole = false, chatTrust = null } = {}) {
   if (!u) return null;
   const out = {
     id: u.id,
@@ -206,17 +306,20 @@ export function sanitizePublicUser(u, { includeRole = false } = {}) {
     avatar_initials: u.avatar_initials || makeInitials(u.username),
     allow_dms: u.allow_dms || 'ALL',
     public_key: u.public_key || null,
+    chat_trusted: chatTrust ? Boolean(chatTrust.trusted) : Boolean(u.chat_trusted),
+    chat_trust_reason: chatTrust ? chatTrust.reason : (u.chat_trust_reason || 'NEW_ACCOUNT'),
     created_at: typeof u.created_at === 'string' ? u.created_at.slice(0, 10) : new Date(u.created_at).toISOString().slice(0, 10)
   };
   if (includeRole) out.role = u.role || 'USER';
   return out;
 }
 
-export function sanitizeOwnUser(u) {
+export function sanitizeOwnUser(u, { chatTrust = null } = {}) {
   if (!u) return null;
   return {
-    ...sanitizePublicUser(u, { includeRole: true }),
-    encrypted_private_key: u.encrypted_private_key || null
+    ...sanitizePublicUser(u, { includeRole: true, chatTrust }),
+    encrypted_private_key: u.encrypted_private_key || null,
+    chat_trust: chatTrust || null
   };
 }
 

@@ -6,8 +6,13 @@
  * - Explizite Spaltenlisten statt `SELECT *` zur Egress-Minimierung.
  */
 import { neon, Pool } from '@neondatabase/serverless';
+import { VERIFIED_HALLS } from '../halls-data.mjs';
 import {
+  CHAT_TRUST_CONFIG,
   distanceMeters,
+  evaluateChatTrust,
+  generateInviteCode,
+  normalizeInviteCode,
   randomId,
   sanitizeOwnUser,
   sanitizePublicUser
@@ -158,11 +163,90 @@ export class PostgresStore {
       `SELECT id, username, username_lower, password_hash, bio,
               avatar_color, avatar_text, avatar_initials, role, allow_dms,
               public_key, encrypted_private_key,
-              is_suspended, suspension_reason, suspended_at, created_at
+              is_suspended, suspension_reason, suspended_at,
+              chat_invited_by, chat_verified_at, COALESCE(chat_revoked, FALSE) AS chat_revoked,
+              COALESCE(chat_revoked_reason, '') AS chat_revoked_reason, created_at
        FROM users WHERE id = $1 LIMIT 1`,
       [id]
     );
     return rows[0] || null;
+  }
+
+  async getUserChatTrust(userId) {
+    const user = await this.getUserById(userId);
+    if (!user) return evaluateChatTrust(null);
+    const [pubAwRows, cmtRows, ratRows, folRows, invRows, directRows] = await Promise.all([
+      this.q(`SELECT COUNT(*)::int AS cnt FROM artworks WHERE uploader_id = $1 AND COALESCE(anonymous_upload, FALSE) = FALSE`, [userId]),
+      this.q(`SELECT COUNT(*)::int AS cnt FROM comments WHERE user_id = $1`, [userId]),
+      this.q(`SELECT COUNT(*)::int AS cnt FROM ratings WHERE user_id = $1`, [userId]),
+      this.q(`SELECT COUNT(*)::int AS cnt FROM user_follows WHERE following_id = $1`, [userId]),
+      this.q(`SELECT COUNT(*)::int AS cnt FROM chat_invites WHERE created_by = $1 AND (used_by IS NOT NULL OR expires_at > NOW())`, [userId]).catch(() => [{ cnt: 0 }]),
+      this.q(`SELECT COUNT(*)::int AS cnt FROM users u WHERE u.chat_invited_by = $1 AND NOT EXISTS (SELECT 1 FROM chat_invites ci WHERE ci.used_by = u.id)`, [userId]).catch(() => [{ cnt: 0 }])
+    ]);
+    return evaluateChatTrust(user, {
+      public_uploads: Number(pubAwRows[0]?.cnt || 0),
+      comments: Number(cmtRows[0]?.cnt || 0),
+      ratings: Number(ratRows[0]?.cnt || 0),
+      followers: Number(folRows[0]?.cnt || 0),
+      invites_used: Number(invRows[0]?.cnt || 0) + Number(directRows[0]?.cnt || 0)
+    });
+  }
+
+  async createChatInvite(creatorId, { isStaff = false } = {}) {
+    const trust = await this.getUserChatTrust(creatorId);
+    if (!trust.trusted && !isStaff) {
+      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können Chat-Einladungen erstellen.'), { statusCode: 403 });
+    }
+    if (!isStaff && trust.invites_remaining <= 0) {
+      throw Object.assign(new Error(`Limit von ${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER} aktiven Einladungen erreicht.`), { statusCode: 400 });
+    }
+    const code = generateInviteCode();
+    const expiresAt = new Date(Date.now() + CHAT_TRUST_CONFIG.INVITE_TTL_DAYS * 86400000).toISOString();
+    const [row] = await this.q(
+      `INSERT INTO chat_invites (code, created_by, expires_at) VALUES ($1, $2, $3::timestamptz) RETURNING code, created_by, used_by, created_at, used_at, expires_at`,
+      [code, creatorId, expiresAt]
+    );
+    return { ...row, created_at: toIsoTs(row.created_at), used_at: toIsoTs(row.used_at), expires_at: toIsoTs(row.expires_at) };
+  }
+
+  async redeemChatInvite(userId, rawCode) {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) throw Object.assign(new Error('Ungültiger Einladungscode.'), { statusCode: 400 });
+    const user = await this.getUserById(userId);
+    if (!user) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    if (user.chat_revoked || user.is_suspended) {
+      throw Object.assign(new Error('Dein Chat-Zugang wurde administrativ gesperrt.'), { statusCode: 403 });
+    }
+    const rows = await this.q(`SELECT code, created_by, used_by, expires_at FROM chat_invites WHERE code = $1 LIMIT 1`, [code]);
+    const inv = rows[0];
+    if (!inv) throw Object.assign(new Error('Einladungscode nicht gefunden.'), { statusCode: 404 });
+    if (inv.used_by) throw Object.assign(new Error('Dieser Einladungscode wurde bereits eingelöst.'), { statusCode: 409 });
+    if (new Date(inv.expires_at).getTime() <= Date.now()) throw Object.assign(new Error('Dieser Einladungscode ist abgelaufen.'), { statusCode: 410 });
+    if (inv.created_by === userId) throw Object.assign(new Error('Du kannst deinen eigenen Einladungscode nicht einlösen.'), { statusCode: 400 });
+    await this.q(`UPDATE chat_invites SET used_by = $2, used_at = NOW() WHERE code = $1 AND used_by IS NULL`, [code, userId]);
+    await this.q(`UPDATE users SET chat_invited_by = $2, chat_verified_at = NOW() WHERE id = $1`, [userId, inv.created_by]);
+    return { invite: inv, trust: await this.getUserChatTrust(userId) };
+  }
+
+  async vouchUserForChat(actorId, targetUserId, { isStaff = false } = {}) {
+    if (actorId === targetUserId) throw Object.assign(new Error('Du kannst dich nicht selbst einladen.'), { statusCode: 400 });
+    const actorTrust = await this.getUserChatTrust(actorId);
+    if (!actorTrust.trusted && !isStaff) {
+      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können andere für den E2EE-Chat einladen.'), { statusCode: 403 });
+    }
+    if (!isStaff && actorTrust.invites_remaining <= 0) {
+      throw Object.assign(new Error(`Einladungslimit (${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER}) ausgeschöpft.`), { statusCode: 400 });
+    }
+    const target = await this.getUserById(targetUserId);
+    if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    if (target.chat_revoked && !isStaff) {
+      throw Object.assign(new Error('Dieser Account wurde von der Moderation für den Chat gesperrt.'), { statusCode: 403 });
+    }
+    await this.q(
+      `UPDATE users SET chat_revoked = FALSE, chat_revoked_reason = '', chat_invited_by = COALESCE(chat_invited_by, $2), chat_verified_at = COALESCE(chat_verified_at, NOW()) WHERE id = $1`,
+      [targetUserId, actorId]
+    );
+    return { ok: true, already_trusted: false, trust: await this.getUserChatTrust(targetUserId) };
   }
 
   async createUser({
@@ -283,7 +367,7 @@ export class PostgresStore {
   async getBootstrapState(viewerId = null) {
     const [usersRows, artistsRows, spotsRows, transitRows, storesRows, artworksRows, ratingsRows, commentsRows, followsRows, currentUserRow] =
       await Promise.all([
-        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, public_key, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
+        this.q(`SELECT id, username, bio, avatar_color, avatar_text, avatar_initials, role, allow_dms, public_key, chat_invited_by, chat_verified_at, COALESCE(chat_revoked, FALSE) AS chat_revoked, COALESCE(chat_revoked_reason, '') AS chat_revoked_reason, created_at FROM users WHERE COALESCE(is_suspended, FALSE) = FALSE ORDER BY created_at DESC LIMIT 500`),
         this.q(`SELECT id, name, crew, linked_user_id, bio FROM artists ORDER BY name ASC`),
         this.q(`SELECT id, lat, lng, address_label, district, description, created_at FROM spots ORDER BY created_at DESC LIMIT 1000`),
         this.q(`SELECT id, city, code, name, operator, color, description, stations, coordinates FROM transit_lines LIMIT 300`),
@@ -295,7 +379,8 @@ export class PostgresStore {
         viewerId ? this.getUserById(viewerId) : Promise.resolve(null)
       ]);
 
-    const currentUser = sanitizeOwnUser(currentUserRow);
+    const currentTrust = currentUserRow ? await this.getUserChatTrust(currentUserRow.id) : null;
+    const currentUser = sanitizeOwnUser(currentUserRow, { chatTrust: currentTrust });
 
     let conversations = [];
     let messages = [];
@@ -303,6 +388,7 @@ export class PostgresStore {
     let reports = [];
     let savedArtworks = [];
     let mutedConversationIds = [];
+    let myChatInvites = [];
     let moderationOpenCount = 0;
     let safety = { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
 
@@ -317,7 +403,8 @@ export class PostgresStore {
         blocksInRows,
         mutesRows,
         myReportsRows,
-        modOpenRows
+        modOpenRows,
+        myInvitesRows
       ] = await Promise.all([
         this.q(
           `SELECT cp.conversation_id, cp.user_id, cp.is_muted, COALESCE(cp.role, 'MEMBER') AS role,
@@ -362,10 +449,32 @@ export class PostgresStore {
            FROM reports WHERE reporter_id = $1 ORDER BY created_at DESC LIMIT 50`,
           [currentUser.id]
         ),
-        isMod ? this.q(`SELECT COUNT(*)::int AS cnt FROM reports WHERE status = 'OPEN'`) : Promise.resolve([{ cnt: 0 }])
+        isMod
+          ? this.q(
+              `SELECT ((SELECT COUNT(*)::int FROM reports WHERE status = 'OPEN') + COALESCE((SELECT COUNT(*)::int FROM store_submissions WHERE status = 'PENDING'), 0)) AS cnt`
+            ).catch(() => this.q(`SELECT COUNT(*)::int AS cnt FROM reports WHERE status = 'OPEN'`))
+          : Promise.resolve([{ cnt: 0 }]),
+        this.q(
+          `SELECT ci.code, ci.created_by, ci.used_by, ci.created_at, ci.used_at, ci.expires_at, u.username AS used_by_username
+           FROM chat_invites ci
+           LEFT JOIN users u ON u.id = ci.used_by
+           WHERE ci.created_by = $1
+           ORDER BY ci.created_at DESC
+           LIMIT 30`,
+          [currentUser.id]
+        ).catch(() => [])
       ]);
 
       moderationOpenCount = Number(modOpenRows[0]?.cnt || 0);
+      myChatInvites = myInvitesRows.map((inv) => ({
+        code: inv.code,
+        created_by: inv.created_by,
+        used_by: inv.used_by || null,
+        used_by_username: inv.used_by_username || null,
+        created_at: toIsoTs(inv.created_at),
+        used_at: toIsoTs(inv.used_at),
+        expires_at: toIsoTs(inv.expires_at)
+      }));
 
       safety = {
         blocked_ids: blocksOutRows.map((r) => r.blocked_id),
@@ -477,9 +586,37 @@ export class PostgresStore {
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
 
     const viewerIsMod = Boolean(currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN'));
+    const pubUploadsByUser = new Map();
+    for (const a of artworksRows) {
+      if (a.uploader_id && !a.anonymous_upload) {
+        pubUploadsByUser.set(a.uploader_id, (pubUploadsByUser.get(a.uploader_id) || 0) + 1);
+      }
+    }
+    const commentsByUser = new Map();
+    for (const c of commentsRows) {
+      if (c.user_id) commentsByUser.set(c.user_id, (commentsByUser.get(c.user_id) || 0) + 1);
+    }
+    const ratingsByUser = new Map();
+    for (const r of ratingsRows) {
+      if (r.user_id) ratingsByUser.set(r.user_id, (ratingsByUser.get(r.user_id) || 0) + 1);
+    }
+    const followersByUser = new Map();
+    for (const f of followsRows) {
+      if (f.following_id) followersByUser.set(f.following_id, (followersByUser.get(f.following_id) || 0) + 1);
+    }
+
     return {
       currentUser,
-      users: usersRows.map((u) => sanitizePublicUser(u, { includeRole: viewerIsMod })),
+      users: usersRows.map((u) => {
+        const trust = evaluateChatTrust(u, {
+          public_uploads: pubUploadsByUser.get(u.id) || 0,
+          comments: commentsByUser.get(u.id) || 0,
+          ratings: ratingsByUser.get(u.id) || 0,
+          followers: followersByUser.get(u.id) || 0,
+          invites_used: 0
+        });
+        return sanitizePublicUser(u, { includeRole: viewerIsMod, chatTrust: trust });
+      }),
       artists: artistsRows,
       spots: spotsRows.map((s) => ({
         id: s.id,
@@ -512,6 +649,26 @@ export class PostgresStore {
         brands: Array.isArray(st.brands) ? st.brands : [],
         description: st.description || ''
       })),
+      halls: await (async () => {
+        const dbHalls = await this.q(
+          `SELECT id, name, city, address, lat, lng, surface, rules, description FROM halls ORDER BY created_at ASC`
+        ).catch(() => []);
+        const baseIds = new Set(VERIFIED_HALLS.map((h) => h.id));
+        const extra = dbHalls
+          .filter((h) => h && h.id && !baseIds.has(h.id))
+          .map((h) => ({
+            id: h.id,
+            name: h.name,
+            city: h.city,
+            address: h.address,
+            lat: Number(h.lat),
+            lng: Number(h.lng),
+            surface: h.surface || '',
+            rules: h.rules || '',
+            description: h.description || ''
+          }));
+        return [...structuredClone(VERIFIED_HALLS), ...extra];
+      })(),
       artworks,
       ratings: ratingsRows.map((r) => ({
         user_id: r.user_id,
@@ -542,6 +699,7 @@ export class PostgresStore {
           created_at: toIsoTs(f.created_at)
         })),
       muted_conversation_ids: mutedConversationIds,
+      my_chat_invites: myChatInvites,
       moderation_open_count: moderationOpenCount,
       safety,
       facets: { styles, surfaces, statuses }
@@ -624,6 +782,19 @@ export class PostgresStore {
       )
       .slice(0, 5);
 
+    const halls = (state.halls || [])
+      .filter(
+        (h) =>
+          h.name.toLowerCase().includes(term) ||
+          h.city.toLowerCase().includes(term) ||
+          h.address.toLowerCase().includes(term) ||
+          (h.surface || '').toLowerCase().includes(term) ||
+          'hall'.includes(term) ||
+          'hof'.includes(term) ||
+          'legal'.includes(term)
+      )
+      .slice(0, 5);
+
     const categories = [];
     for (const artist of state.artists) {
       if (artist.name.toLowerCase().includes(term) || (artist.crew && artist.crew.toLowerCase().includes(term))) {
@@ -675,7 +846,7 @@ export class PostgresStore {
       })
       .slice(0, 8);
 
-    return { query: term, users, lines, stores, categories: categories.slice(0, 8), artworks };
+    return { query: term, users, lines, stores, halls, categories: categories.slice(0, 8), artworks };
   }
 
   async createArtwork(userId, input) {
@@ -1620,7 +1791,7 @@ export class PostgresStore {
   }
 
   async getAdminOverview() {
-    const [statsRows, usersRows, artworksRows, commentsRows, reports] = await Promise.all([
+    const [statsRows, usersRows, artworksRows, commentsRows, reports, storeSubsRows, extraHallsRows] = await Promise.all([
       this.q(`
         SELECT
           (SELECT COUNT(*)::int FROM users) AS total_users,
@@ -1630,17 +1801,26 @@ export class PostgresStore {
           (SELECT COUNT(*)::int FROM comments) AS total_comments,
           (SELECT COUNT(*)::int FROM messages) AS total_messages,
           (SELECT COUNT(*)::int FROM reports WHERE status = 'OPEN') AS open_reports,
-          (SELECT COUNT(*)::int FROM reports) AS total_reports
+          (SELECT COUNT(*)::int FROM reports) AS total_reports,
+          (SELECT COUNT(*)::int FROM stores) AS total_stores
       `),
       this.q(`
         SELECT u.id, u.username, u.bio, u.avatar_color, u.avatar_text, u.avatar_initials,
                u.role, u.allow_dms, COALESCE(u.is_suspended, FALSE) AS is_suspended,
                COALESCE(u.suspension_reason, '') AS suspension_reason, u.suspended_at,
+               u.chat_invited_by, u.chat_verified_at,
+               COALESCE(u.chat_revoked, FALSE) AS chat_revoked,
+               COALESCE(u.chat_revoked_reason, '') AS chat_revoked_reason,
+               inv.username AS chat_invited_by_username,
                u.terms_version, u.terms_accepted_at, u.created_at,
                (SELECT COUNT(*)::int FROM artworks a WHERE a.uploader_id = u.id) AS artwork_count,
+               (SELECT COUNT(*)::int FROM artworks a WHERE a.uploader_id = u.id AND COALESCE(a.anonymous_upload, FALSE) = FALSE) AS public_upload_count,
                (SELECT COUNT(*)::int FROM comments c WHERE c.user_id = u.id) AS comment_count,
+               (SELECT COUNT(*)::int FROM ratings rt WHERE rt.user_id = u.id) AS rating_count,
+               (SELECT COUNT(*)::int FROM user_follows uf WHERE uf.following_id = u.id) AS follower_count,
                (SELECT COUNT(*)::int FROM reports r WHERE r.reported_user_id = u.id) AS times_reported
         FROM users u
+        LEFT JOIN users inv ON inv.id = u.chat_invited_by
         ORDER BY u.created_at DESC
         LIMIT 500
       `),
@@ -1670,39 +1850,79 @@ export class PostgresStore {
         ORDER BY c.created_at DESC
         LIMIT 300
       `),
-      this.listModerationReports()
+      this.listModerationReports(),
+      this.q(
+        `SELECT ss.*, u.username AS submitter_username
+         FROM store_submissions ss
+         LEFT JOIN users u ON u.id = ss.submitted_by
+         ORDER BY CASE WHEN ss.status = 'PENDING' THEN 0 ELSE 1 END, ss.created_at DESC
+         LIMIT 200`
+      ).catch(() => []),
+      this.q(`SELECT id FROM halls`).catch(() => [])
     ]);
 
+    const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
+    const totalHalls = VERIFIED_HALLS.length + extraHallsRows.filter((h) => h && !baseHallIds.has(h.id)).length;
+    const storeSubs = storeSubsRows.map((s) => ({
+      ...s,
+      kind: String(s.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE',
+      lat: s.lat !== null && s.lat !== undefined ? Number(s.lat) : null,
+      lng: s.lng !== null && s.lng !== undefined ? Number(s.lng) : null,
+      brands: Array.isArray(s.brands) ? s.brands : [],
+      created_at: toIsoTs(s.created_at),
+      reviewed_at: toIsoTs(s.reviewed_at)
+    }));
+
+    const baseStats = statsRows[0] || {
+      total_users: 0,
+      suspended_users: 0,
+      total_artworks: 0,
+      total_spots: 0,
+      total_comments: 0,
+      total_messages: 0,
+      open_reports: 0,
+      total_reports: 0,
+      total_stores: 0
+    };
+
     return {
-      stats: statsRows[0] || {
-        total_users: 0,
-        suspended_users: 0,
-        total_artworks: 0,
-        total_spots: 0,
-        total_comments: 0,
-        total_messages: 0,
-        open_reports: 0,
-        total_reports: 0
+      stats: {
+        ...baseStats,
+        pending_store_submissions: storeSubs.filter((s) => s.status === 'PENDING').length,
+        total_halls: totalHalls
       },
-      users: usersRows.map((u) => ({
-        id: u.id,
-        username: u.username,
-        bio: u.bio || '',
-        avatar_color: u.avatar_color,
-        avatar_text: u.avatar_text,
-        avatar_initials: u.avatar_initials,
-        role: u.role,
-        allow_dms: u.allow_dms,
-        is_suspended: Boolean(u.is_suspended),
-        suspension_reason: u.suspension_reason || '',
-        suspended_at: toIsoTs(u.suspended_at),
-        terms_version: u.terms_version || '',
-        terms_accepted_at: toIsoTs(u.terms_accepted_at),
-        created_at: toIsoTs(u.created_at),
-        artwork_count: Number(u.artwork_count || 0),
-        comment_count: Number(u.comment_count || 0),
-        times_reported: Number(u.times_reported || 0)
-      })),
+      users: usersRows.map((u) => {
+        const trust = evaluateChatTrust(u, {
+          public_uploads: Number(u.public_upload_count || 0),
+          comments: Number(u.comment_count || 0),
+          ratings: Number(u.rating_count || 0),
+          followers: Number(u.follower_count || 0),
+          invites_used: 0
+        });
+        return {
+          id: u.id,
+          username: u.username,
+          bio: u.bio || '',
+          avatar_color: u.avatar_color,
+          avatar_text: u.avatar_text,
+          avatar_initials: u.avatar_initials,
+          role: u.role,
+          allow_dms: u.allow_dms,
+          is_suspended: Boolean(u.is_suspended),
+          suspension_reason: u.suspension_reason || '',
+          suspended_at: toIsoTs(u.suspended_at),
+          chat_trusted: trust.trusted,
+          chat_trust_reason: trust.reason,
+          chat_revoked: Boolean(u.chat_revoked),
+          chat_invited_by_username: u.chat_invited_by_username || null,
+          terms_version: u.terms_version || '',
+          terms_accepted_at: toIsoTs(u.terms_accepted_at),
+          created_at: toIsoTs(u.created_at),
+          artwork_count: Number(u.artwork_count || 0),
+          comment_count: Number(u.comment_count || 0),
+          times_reported: Number(u.times_reported || 0)
+        };
+      }),
       artworks: artworksRows.map((a) => ({
         id: a.id,
         title: a.title,
@@ -1741,11 +1961,114 @@ export class PostgresStore {
         content: c.content,
         created_at: toIsoTs(c.created_at)
       })),
-      reports
+      reports,
+      store_submissions: storeSubs
     };
   }
 
-  async adminUpdateUser(targetUserId, { role, isSuspended, suspensionReason }) {
+  async createStoreSubmission(submitterId, input) {
+    const kind = String(input.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    const id = randomId(kind === 'HOF' ? 'hofsub' : 'stsub');
+    const [row] = await this.q(
+      `INSERT INTO store_submissions (id, kind, name, city, address, lat, lng, hours, brands, description, contact_info, submitted_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING *`,
+      [
+        id,
+        kind,
+        input.name,
+        input.city,
+        input.address,
+        Number.isFinite(input.lat) ? input.lat : null,
+        Number.isFinite(input.lng) ? input.lng : null,
+        input.hours || '',
+        Array.isArray(input.brands) ? input.brands : [],
+        input.description || '',
+        input.contactInfo || '',
+        submitterId || null
+      ]
+    );
+    return { ...row, created_at: toIsoTs(row.created_at) };
+  }
+
+  async reviewStoreSubmission(reviewerId, submissionId, { decision, lat, lng, reviewNote = '' }) {
+    const rows = await this.q(`SELECT * FROM store_submissions WHERE id = $1 LIMIT 1`, [submissionId]);
+    const sub = rows[0];
+    if (!sub) throw Object.assign(new Error('Vorschlag nicht gefunden.'), { statusCode: 404 });
+    if (sub.status !== 'PENDING') {
+      throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+    }
+    const kind = String(sub.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    let createdStore = null;
+    let createdHall = null;
+    if (decision === 'APPROVE') {
+      const finalLat = Number.isFinite(lat) ? lat : Number(sub.lat);
+      const finalLng = Number.isFinite(lng) ? lng : Number(sub.lng);
+      if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
+        throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten erforderlich.'), { statusCode: 400 });
+      }
+      if (kind === 'HOF') {
+        const hallId = randomId('hof');
+        const rulesText =
+          (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
+          'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.';
+        const [hl] = await this.q(
+          `INSERT INTO halls (id, name, city, address, lat, lng, surface, rules, description)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING *`,
+          [
+            hallId,
+            sub.name,
+            sub.city,
+            sub.address,
+            finalLat,
+            finalLng,
+            sub.hours || 'Freigegebene Wandfläche',
+            rulesText,
+            sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
+          ]
+        );
+        createdHall = hl;
+        await this.q(
+          `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_hall_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
+          [submissionId, finalLat, finalLng, reviewNote || '', hallId, reviewerId]
+        );
+      } else {
+        const storeId = randomId('store');
+        const brands = Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'];
+        const [st] = await this.q(
+          `INSERT INTO stores (id, name, city, address, lat, lng, hours, brands, description)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING *`,
+          [
+            storeId,
+            sub.name,
+            sub.city,
+            sub.address,
+            finalLat,
+            finalLng,
+            sub.hours || 'Öffnungszeiten vor Ort erfragen',
+            brands,
+            sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
+          ]
+        );
+        createdStore = st;
+        await this.q(
+          `UPDATE store_submissions SET status = 'APPROVED', lat = $2, lng = $3, review_note = $4, approved_store_id = $5, reviewed_by = $6, reviewed_at = NOW() WHERE id = $1`,
+          [submissionId, finalLat, finalLng, reviewNote || '', storeId, reviewerId]
+        );
+      }
+    } else {
+      await this.q(
+        `UPDATE store_submissions SET status = 'REJECTED', review_note = $2, reviewed_by = $3, reviewed_at = NOW() WHERE id = $1`,
+        [submissionId, reviewNote || '', reviewerId]
+      );
+    }
+    const [updated] = await this.q(`SELECT * FROM store_submissions WHERE id = $1 LIMIT 1`, [submissionId]);
+    return { submission: updated, store: createdStore, hall: createdHall };
+  }
+
+  async adminUpdateUser(targetUserId, { role, isSuspended, suspensionReason, chatTrusted, actorId = null }) {
     const target = await this.getUserById(targetUserId);
     if (!target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
 
@@ -1768,6 +2091,20 @@ export class PostgresStore {
        RETURNING id, username, role, is_suspended, suspension_reason, suspended_at`,
       [targetUserId, nextRole, nextSuspended, nextReason]
     );
+
+    if (chatTrusted !== undefined) {
+      if (chatTrusted) {
+        await this.q(
+          `UPDATE users SET chat_revoked = FALSE, chat_revoked_reason = '', chat_verified_at = COALESCE(chat_verified_at, NOW()), chat_invited_by = COALESCE(chat_invited_by, $2) WHERE id = $1`,
+          [targetUserId, actorId]
+        );
+      } else {
+        await this.q(
+          `UPDATE users SET chat_revoked = TRUE, chat_revoked_reason = 'Durch Moderation gesperrt' WHERE id = $1`,
+          [targetUserId]
+        );
+      }
+    }
 
     if (nextSuspended) {
       await this.q(`DELETE FROM sessions WHERE user_id = $1`, [targetUserId]);

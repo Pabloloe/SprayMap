@@ -3,6 +3,7 @@
  * Karte, alle 46 ÖPNV-Netze & alle 14 Graffiti-Shops funktionieren sofort — Schreibaktionen geben 503 mit klarer Anleitung.
  */
 import { VERIFIED_STORES } from '../stores-data.mjs';
+import { VERIFIED_HALLS } from '../halls-data.mjs';
 
 function dbMissingError() {
   return Object.assign(
@@ -30,6 +31,7 @@ export class UnconfiguredStore {
       spots: [],
       transit_lines: [],
       stores: structuredClone(VERIFIED_STORES),
+      halls: structuredClone(VERIFIED_HALLS),
       artworks: [],
       ratings: [],
       comments: [],
@@ -62,7 +64,17 @@ export class UnconfiguredStore {
         'shop'.includes(term) ||
         'store'.includes(term)
     ).slice(0, 5);
-    return { query: term, users: [], lines: [], stores, categories: [], artworks: [] };
+    const halls = VERIFIED_HALLS.filter(
+      (h) =>
+        h.name.toLowerCase().includes(term) ||
+        h.city.toLowerCase().includes(term) ||
+        h.address.toLowerCase().includes(term) ||
+        (h.surface || '').toLowerCase().includes(term) ||
+        'hall'.includes(term) ||
+        'hof'.includes(term) ||
+        'legal'.includes(term)
+    ).slice(0, 5);
+    return { query: term, users: [], lines: [], stores, halls, categories: [], artworks: [] };
   }
 
   async createArtwork() { throw dbMissingError(); }
@@ -90,4 +102,10 @@ export class UnconfiguredStore {
   async adminUpdateUser() { throw dbMissingError(); }
   async adminDeleteUserUploads() { throw dbMissingError(); }
   async adminSetArtworkStatus() { throw dbMissingError(); }
+  async getUserChatTrust() { return { trusted: false, reason: 'GUEST' }; }
+  async createChatInvite() { throw dbMissingError(); }
+  async redeemChatInvite() { throw dbMissingError(); }
+  async vouchUserForChat() { throw dbMissingError(); }
+  async createStoreSubmission() { throw dbMissingError(); }
+  async reviewStoreSubmission() { throw dbMissingError(); }
 }

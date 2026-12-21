@@ -69,6 +69,25 @@ function requireAdmin(user) {
   return me;
 }
 
+async function requireChatTrust(store, user) {
+  const me = requireAuth(user);
+  if (typeof store?.getUserChatTrust !== 'function') return me;
+  const trust = await store.getUserChatTrust(me.id);
+  if (trust && trust.trusted) return me;
+  if (trust && trust.revoked) {
+    throw Object.assign(
+      new Error('Dein E2EE-Chat-Zugang wurde administrativ gesperrt.'),
+      { statusCode: 403 }
+    );
+  }
+  throw Object.assign(
+    new Error(
+      `Der E2EE-Chat ist zum Schutz vor Missbrauch für neue Konten gesperrt. Freischaltung ab ${trust?.min_age_days || 14} Tagen Mitgliedschaft + ${trust?.min_points || 5} Community-Punkten (akt. ${trust?.account_age_days || 0} Tage, ${trust?.interaction_points || 0} Punkte) oder direkt per Einladung.`
+    ),
+    { statusCode: 403 }
+  );
+}
+
 async function readJson(req, maxBytes = 64 * 1024) {
   const cl = Number(req.headers.get('content-length') || 0);
   if (cl > maxBytes) {
@@ -245,13 +264,25 @@ export async function handleApiRequest(req, context = null) {
         encryptedPrivateKey: pubCheck.value ? vaultCheck.value : null
       });
 
+      let inviteApplied = false;
+      let inviteError = null;
+      const rawInvite = sanitizeText(body.invite_code, 32);
+      if (rawInvite && typeof store.redeemChatInvite === 'function') {
+        try {
+          await store.redeemChatInvite(created.id, rawInvite);
+          inviteApplied = true;
+        } catch (invErr) {
+          inviteError = invErr.message || 'Einladungscode ungültig.';
+        }
+      }
+
       const rawToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
       await store.createSession(created.id, hashSessionToken(rawToken), expiresAt);
 
       const state = await store.getBootstrapState(created.id);
       return jsonResponse(
-        { user: sanitizeOwnUser(created), state },
+        { user: state.currentUser || sanitizeOwnUser(created), invite_applied: inviteApplied, invite_error: inviteError, state },
         201,
         { 'Set-Cookie': buildSetSessionCookie(rawToken, req) }
       );
@@ -642,9 +673,42 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ...res, state });
     }
 
+    // ==================== E2EE CHAT TRUST & INVITES ====================
+    if (method === 'POST' && pathname === '/api/chat-invites') {
+      const me = await requireChatTrust(store, authUser);
+      if (!(await enforceRateLimit(store, `inv-create:${me.id}`, 10, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Einladungen in kurzer Zeit.' }, 429);
+      }
+      const invite = await store.createChatInvite(me.id, { isStaff: isModerator(me) });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, invite, state }, 201);
+    }
+
+    if (method === 'POST' && pathname === '/api/chat-invites/redeem') {
+      const me = requireAuth(authUser);
+      if (!(await enforceRateLimit(store, `inv-redeem:${me.id}`, 10, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Versuche. Bitte kurz warten.' }, 429);
+      }
+      const body = await readJson(req);
+      const res = await store.redeemChatInvite(me.id, body.code);
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ok: true, ...res, state }, 200);
+    }
+
+    const vouchMatch = pathname.match(/^\/api\/users\/([^/]+)\/vouch-chat$/);
+    if (method === 'POST' && vouchMatch) {
+      const me = await requireChatTrust(store, authUser);
+      if (!(await enforceRateLimit(store, `inv-vouch:${me.id}`, 15, 15 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Einladungen in kurzer Zeit.' }, 429);
+      }
+      const res = await store.vouchUserForChat(me.id, vouchMatch[1], { isStaff: isModerator(me) });
+      const state = await store.getBootstrapState(me.id);
+      return jsonResponse({ ...res, state }, 200);
+    }
+
     // ==================== DIRECT MESSAGES & GROUP CHATS (E2EE) ====================
     if (method === 'POST' && pathname === '/api/conversations/direct') {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       const body = await readJson(req);
       const recipientId = body.recipient_id ? String(body.recipient_id) : '';
       const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
@@ -655,7 +719,7 @@ export async function handleApiRequest(req, context = null) {
     }
 
     if (method === 'POST' && pathname === '/api/messages') {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       if (!(await enforceRateLimit(store, `dm:${me.id}`, 40, 5 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Nachrichten in kurzer Zeit.' }, 429);
       }
@@ -701,7 +765,7 @@ export async function handleApiRequest(req, context = null) {
     }
 
     if (method === 'POST' && pathname === '/api/conversations/group') {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       if (!(await enforceRateLimit(store, `grp:${me.id}`, 12, 10 * 60 * 1000))) {
         return jsonResponse({ error: 'Zu viele Gruppen in kurzer Zeit erstellt.' }, 429);
       }
@@ -728,7 +792,7 @@ export async function handleApiRequest(req, context = null) {
 
     const convKeysMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/keys$/);
     if (method === 'POST' && convKeysMatch) {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       const body = await readJson(req);
       const envCheck = validateKeyEnvelopesMap(body.key_envelopes);
       if (!envCheck.ok || !envCheck.value) {
@@ -776,7 +840,7 @@ export async function handleApiRequest(req, context = null) {
 
     const convMembersMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/members$/);
     if (method === 'POST' && convMembersMatch) {
-      const me = requireAuth(authUser);
+      const me = await requireChatTrust(store, authUser);
       const body = await readJson(req);
       const userIds = Array.isArray(body.user_ids)
         ? body.user_ids.map(String)
@@ -960,6 +1024,81 @@ export async function handleApiRequest(req, context = null) {
       return jsonResponse({ ok: true, state });
     }
 
+    // ==================== SUBMIT: LOKALE SHOPS & HALLS OF FAME VORSCHLAGEN (MIT & OHNE KONTO) ====================
+    if (method === 'POST' && (pathname === '/api/store-submissions' || pathname === '/api/place-submissions')) {
+      const rateKey = authUser ? `stsub:${authUser.id}` : `stsub:ip:${ip}`;
+      if (!(await enforceRateLimit(store, rateKey, 5, 30 * 60 * 1000))) {
+        return jsonResponse({ error: 'Zu viele Einreichungen in kurzer Zeit. Bitte kurz warten.' }, 429);
+      }
+      const body = await readJson(req);
+      const kind = String(body.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+      if (kind === 'HOF') {
+        if (body.is_legal_hall_confirmed !== true && body.is_physical_store_confirmed !== true) {
+          return jsonResponse({ error: 'Bitte bestätige, dass es sich nach deinem Kenntnisstand um eine legal freigegebene Hall of Fame handelt.' }, 400);
+        }
+      } else if (body.is_physical_store_confirmed !== true) {
+        return jsonResponse({ error: 'Bitte bestätige, dass es sich um ein reales, lokales Ladengeschäft vor Ort handelt (kein reiner Online-Shop).' }, 400);
+      }
+      const name = sanitizeText(body.name, 90);
+      const city = sanitizeText(body.city, 60);
+      const address = sanitizeText(body.address, 160);
+      if (name.length < 2 || city.length < 2 || address.length < 5) {
+        return jsonResponse({ error: 'Bitte gib Name, Stadt und Adresse / genaue Lage an.' }, 400);
+      }
+      const hours = sanitizeText(body.hours || body.surface, 120);
+      const description = sanitizeText(body.description, 500);
+      const contactInfo = sanitizeText(body.contact_info, 160);
+      const rawBrands = Array.isArray(body.brands) ? body.brands : String(body.brands || body.rules || '').split(',');
+      const brands = [...new Set(rawBrands.map((b) => sanitizeText(b, 60)).filter(Boolean))].slice(0, 12);
+
+      let lat = null;
+      let lng = null;
+      if (body.lat !== undefined && body.lat !== null && body.lat !== '' && body.lng !== undefined && body.lng !== null && body.lng !== '') {
+        const pLat = Number(body.lat);
+        const pLng = Number(body.lng);
+        if (!Number.isFinite(pLat) || !Number.isFinite(pLng) || pLat < -90 || pLat > 90 || pLng < -180 || pLng > 180) {
+          return jsonResponse({ error: 'Ungültige Koordinaten angegeben.' }, 400);
+        }
+        lat = pLat;
+        lng = pLng;
+      }
+
+      const safetyCheck = checkContentSafety(name, city, address, hours, description, brands.join(' '));
+      if (!safetyCheck.ok) return jsonResponse({ error: safetyCheck.error }, 400);
+
+      const submission = await store.createStoreSubmission(authUser ? authUser.id : null, {
+        kind,
+        name,
+        city,
+        address,
+        lat,
+        lng,
+        hours,
+        brands,
+        description,
+        contactInfo
+      });
+      return jsonResponse({ ok: true, submission }, 201);
+    }
+
+    const adminStoreSubMatch = pathname.match(/^\/api\/admin\/store-submissions\/([^/]+)\/review$/);
+    if (method === 'POST' && adminStoreSubMatch) {
+      const mod = requireModerator(authUser);
+      const body = await readJson(req);
+      const decision = String(body.decision || '').toUpperCase() === 'APPROVE' ? 'APPROVE' : 'REJECT';
+      const lat = body.lat !== undefined && body.lat !== null && body.lat !== '' ? Number(body.lat) : undefined;
+      const lng = body.lng !== undefined && body.lng !== null && body.lng !== '' ? Number(body.lng) : undefined;
+      const reviewNote = sanitizeText(body.review_note, 300);
+      const result = await store.reviewStoreSubmission(mod.id, adminStoreSubMatch[1], {
+        decision,
+        lat: Number.isFinite(lat) ? lat : undefined,
+        lng: Number.isFinite(lng) ? lng : undefined,
+        reviewNote
+      });
+      const state = await store.getBootstrapState(mod.id);
+      return jsonResponse({ ok: true, ...result, state }, 200);
+    }
+
     // ==================== FULL ADMIN MANAGEMENT CONSOLE (/api/admin/*) ====================
     if (method === 'GET' && pathname === '/api/admin/overview') {
       requireModerator(authUser);
@@ -990,7 +1129,14 @@ export async function handleApiRequest(req, context = null) {
         : undefined;
       const isSuspended = body.is_suspended !== undefined ? Boolean(body.is_suspended) : undefined;
       const suspensionReason = body.suspension_reason !== undefined ? sanitizeText(body.suspension_reason, 240) : undefined;
-      const updated = await store.adminUpdateUser(targetId, { role, isSuspended, suspensionReason });
+      const chatTrusted = body.chat_trusted !== undefined ? Boolean(body.chat_trusted) : undefined;
+      const updated = await store.adminUpdateUser(targetId, {
+        role,
+        isSuspended,
+        suspensionReason,
+        chatTrusted,
+        actorId: admin.id
+      });
       const state = await store.getBootstrapState(admin.id);
       return jsonResponse({ ok: true, user: updated, state });
     }

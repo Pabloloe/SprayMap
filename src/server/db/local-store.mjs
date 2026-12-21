@@ -6,8 +6,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { VERIFIED_STORES } from '../stores-data.mjs';
+import { VERIFIED_HALLS } from '../halls-data.mjs';
 import {
+  CHAT_TRUST_CONFIG,
   distanceMeters,
+  evaluateChatTrust,
+  generateInviteCode,
+  normalizeInviteCode,
   randomId,
   sanitizeOwnUser,
   sanitizePublicUser
@@ -22,6 +27,7 @@ function createCleanLocalData() {
     spots: [],
     transit_lines: [],
     stores: structuredClone(VERIFIED_STORES),
+    halls: structuredClone(VERIFIED_HALLS),
     artworks: [],
     ratings: [],
     comments: [],
@@ -34,7 +40,9 @@ function createCleanLocalData() {
     user_blocks: [],
     user_mutes: [],
     user_follows: [],
-    reports: []
+    reports: [],
+    chat_invites: [],
+    store_submissions: []
   };
 }
 
@@ -60,8 +68,20 @@ export class LocalFileStore {
       if (fs.existsSync(this.dbPath)) {
         const parsed = JSON.parse(fs.readFileSync(this.dbPath, 'utf8'));
         if (parsed && parsed.schema_version === 2 && Array.isArray(parsed.users)) {
-          // Ensure verified stores are always up to date
-          parsed.stores = structuredClone(VERIFIED_STORES);
+          // Seed-Shops aktuell halten + freigegebene Community-Shops dauerhaft bewahren
+          const baseIds = new Set(VERIFIED_STORES.map((s) => s.id));
+          const customStores = Array.isArray(parsed.stores)
+            ? parsed.stores.filter((s) => s && s.id && !baseIds.has(s.id))
+            : [];
+          parsed.stores = [...structuredClone(VERIFIED_STORES), ...customStores];
+          const baseHallIds = new Set(VERIFIED_HALLS.map((h) => h.id));
+          const customHalls = Array.isArray(parsed.halls)
+            ? parsed.halls.filter(
+                (h) => h && h.id && !baseHallIds.has(h.id) && (h.is_custom === true || /^hof_[0-9a-f]{12}$/.test(h.id))
+              )
+            : [];
+          parsed.halls = [...structuredClone(VERIFIED_HALLS), ...customHalls];
+          parsed.store_submissions = Array.isArray(parsed.store_submissions) ? parsed.store_submissions : [];
           return parsed;
         }
       }
@@ -167,6 +187,10 @@ export class LocalFileStore {
       suspended_at: null,
       terms_accepted_at: new Date().toISOString(),
       terms_version: termsVersion,
+      chat_invited_by: null,
+      chat_verified_at: null,
+      chat_revoked: false,
+      chat_revoked_reason: '',
       created_at: new Date().toISOString()
     };
     this.data.users.unshift(user);
@@ -263,9 +287,128 @@ export class LocalFileStore {
     };
   }
 
+  evaluateUserChatTrustSync(user) {
+    if (!user) return evaluateChatTrust(null);
+    const uid = user.id;
+    const publicUploads = this.data.artworks.filter((a) => a.uploader_id === uid && !a.anonymous_upload).length;
+    const comments = this.data.comments.filter((c) => c.user_id === uid).length;
+    const ratings = this.data.ratings.filter((r) => r.user_id === uid).length;
+    const followers = (this.data.user_follows || []).filter((f) => f.following_id === uid).length;
+    const nowMs = Date.now();
+    const invites = this.data.chat_invites || [];
+    const activeCodeCount = invites.filter(
+      (inv) => inv.created_by === uid && (inv.used_by || Date.parse(inv.expires_at) > nowMs)
+    ).length;
+    const directVouchCount = this.data.users.filter(
+      (other) => other.id !== uid && other.chat_invited_by === uid && !invites.some((inv) => inv.used_by === other.id)
+    ).length;
+    return evaluateChatTrust(user, {
+      public_uploads: publicUploads,
+      comments,
+      ratings,
+      followers,
+      invites_used: activeCodeCount + directVouchCount
+    });
+  }
+
+  async getUserChatTrust(userId) {
+    const u = this.data.users.find((x) => x.id === userId) || null;
+    return this.evaluateUserChatTrustSync(u);
+  }
+
+  async createChatInvite(creatorId, { isStaff = false } = {}) {
+    const creator = this.data.users.find((x) => x.id === creatorId);
+    if (!creator) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    const trust = this.evaluateUserChatTrustSync(creator);
+    if (!trust.trusted && !isStaff) {
+      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können Chat-Einladungen erstellen.'), { statusCode: 403 });
+    }
+    if (!isStaff && trust.invites_remaining <= 0) {
+      throw Object.assign(
+        new Error(`Du hast dein Limit von ${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER} aktiven Einladungen erreicht.`),
+        { statusCode: 400 }
+      );
+    }
+    this.data.chat_invites = this.data.chat_invites || [];
+    let code = generateInviteCode();
+    while (this.data.chat_invites.some((i) => i.code === code)) code = generateInviteCode();
+    const now = new Date();
+    const exp = new Date(now.getTime() + CHAT_TRUST_CONFIG.INVITE_TTL_DAYS * 86400000);
+    const invite = {
+      code,
+      created_by: creatorId,
+      used_by: null,
+      created_at: now.toISOString(),
+      used_at: null,
+      expires_at: exp.toISOString()
+    };
+    this.data.chat_invites.unshift(invite);
+    this.save();
+    return invite;
+  }
+
+  async redeemChatInvite(userId, rawCode) {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) throw Object.assign(new Error('Ungültiger Einladungscode.'), { statusCode: 400 });
+    const user = this.data.users.find((x) => x.id === userId);
+    if (!user) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    if (user.chat_revoked || user.is_suspended) {
+      throw Object.assign(new Error('Dein Chat-Zugang wurde administrativ gesperrt und kann nicht per Code freigeschaltet werden.'), { statusCode: 403 });
+    }
+    this.data.chat_invites = this.data.chat_invites || [];
+    const inv = this.data.chat_invites.find((i) => i.code === code);
+    if (!inv) throw Object.assign(new Error('Einladungscode nicht gefunden.'), { statusCode: 404 });
+    if (inv.used_by) throw Object.assign(new Error('Dieser Einladungscode wurde bereits eingelöst.'), { statusCode: 409 });
+    if (Date.parse(inv.expires_at) <= Date.now()) {
+      throw Object.assign(new Error('Dieser Einladungscode ist abgelaufen.'), { statusCode: 410 });
+    }
+    if (inv.created_by === userId) {
+      throw Object.assign(new Error('Du kannst deinen eigenen Einladungscode nicht einlösen.'), { statusCode: 400 });
+    }
+    inv.used_by = userId;
+    inv.used_at = new Date().toISOString();
+    user.chat_invited_by = inv.created_by;
+    user.chat_verified_at = new Date().toISOString();
+    this.save();
+    return { invite: inv, trust: this.evaluateUserChatTrustSync(user) };
+  }
+
+  async vouchUserForChat(actorId, targetUserId, { isStaff = false } = {}) {
+    if (actorId === targetUserId) {
+      throw Object.assign(new Error('Du kannst dich nicht selbst einladen.'), { statusCode: 400 });
+    }
+    const actor = this.data.users.find((x) => x.id === actorId);
+    const target = this.data.users.find((x) => x.id === targetUserId);
+    if (!actor || !target) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
+    const actorTrust = this.evaluateUserChatTrustSync(actor);
+    if (!actorTrust.trusted && !isStaff) {
+      throw Object.assign(new Error('Nur vertrauenswürdige Mitglieder können andere für den E2EE-Chat einladen.'), { statusCode: 403 });
+    }
+    if (!isStaff && actorTrust.invites_remaining <= 0) {
+      throw Object.assign(
+        new Error(`Du hast dein Einladungslimit (${CHAT_TRUST_CONFIG.MAX_INVITES_PER_USER}) bereits ausgeschöpft.`),
+        { statusCode: 400 }
+      );
+    }
+    if (target.chat_revoked && !isStaff) {
+      throw Object.assign(new Error('Dieser Account wurde von der Moderation für den Chat gesperrt.'), { statusCode: 403 });
+    }
+    const targetTrust = this.evaluateUserChatTrustSync(target);
+    if (targetTrust.trusted && !target.chat_revoked) {
+      return { ok: true, already_trusted: true, trust: targetTrust };
+    }
+    target.chat_revoked = false;
+    target.chat_revoked_reason = '';
+    target.chat_invited_by = actorId;
+    target.chat_verified_at = new Date().toISOString();
+    this.save();
+    return { ok: true, already_trusted: false, trust: this.evaluateUserChatTrustSync(target) };
+  }
+
   async getBootstrapState(viewerId = null) {
     const rawCurrent = viewerId ? this.data.users.find((u) => u.id === viewerId) || null : null;
-    const currentUser = sanitizeOwnUser(rawCurrent);
+    const currentTrust = rawCurrent ? this.evaluateUserChatTrustSync(rawCurrent) : null;
+    const currentUser = sanitizeOwnUser(rawCurrent, { chatTrust: currentTrust });
 
     let safety = { blocked_ids: [], blocked_by_ids: [], muted_ids: [] };
     let conversations = [];
@@ -343,13 +486,27 @@ export class LocalFileStore {
     const statuses = ['ACTIVE', 'ROLLING', 'OVERPAINTED', 'BUFFED', 'FADED', 'REMOVED'];
 
     const viewerIsMod = Boolean(currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN'));
+    const myChatInvites = currentUser
+      ? (this.data.chat_invites || [])
+          .filter((inv) => inv.created_by === currentUser.id)
+          .map((inv) => {
+            const usedUser = inv.used_by ? this.data.users.find((u) => u.id === inv.used_by) : null;
+            return {
+              ...inv,
+              used_by_username: usedUser ? usedUser.username : null
+            };
+          })
+      : [];
     return {
       currentUser,
-      users: this.data.users.filter((u) => !u.is_suspended).map((u) => sanitizePublicUser(u, { includeRole: viewerIsMod })),
+      users: this.data.users
+        .filter((u) => !u.is_suspended)
+        .map((u) => sanitizePublicUser(u, { includeRole: viewerIsMod, chatTrust: this.evaluateUserChatTrustSync(u) })),
       artists: this.data.artists,
       spots: this.data.spots,
       transit_lines: this.data.transit_lines,
       stores: this.data.stores,
+      halls: this.data.halls || structuredClone(VERIFIED_HALLS),
       artworks,
       ratings: this.data.ratings,
       comments: this.data.comments.filter((c) => !blockedSet.has(c.user_id)),
@@ -360,9 +517,11 @@ export class LocalFileStore {
       saved_artworks: savedArtworks,
       follows: (this.data.user_follows || []).filter((f) => !blockedSet.has(f.follower_id) && !blockedSet.has(f.following_id)),
       muted_conversation_ids: mutedConversationIds,
+      my_chat_invites: myChatInvites,
       moderation_open_count:
         currentUser && (currentUser.role === 'MODERATOR' || currentUser.role === 'ADMIN')
-          ? this.data.reports.filter((r) => r.status === 'OPEN').length
+          ? this.data.reports.filter((r) => r.status === 'OPEN').length +
+            (this.data.store_submissions || []).filter((s) => s.status === 'PENDING').length
           : 0,
       safety,
       facets: { styles, surfaces, statuses }
@@ -425,6 +584,20 @@ export class LocalFileStore {
       )
       .slice(0, 5);
 
+    const halls = (state.halls || [])
+      .filter(
+        (h) =>
+          h.name.toLowerCase().includes(term) ||
+          h.city.toLowerCase().includes(term) ||
+          h.address.toLowerCase().includes(term) ||
+          (h.surface || '').toLowerCase().includes(term) ||
+          (h.description || '').toLowerCase().includes(term) ||
+          'hall'.includes(term) ||
+          'hof'.includes(term) ||
+          'legal'.includes(term)
+      )
+      .slice(0, 5);
+
     const categories = [];
     for (const artist of state.artists) {
       if (artist.name.toLowerCase().includes(term) || (artist.crew && artist.crew.toLowerCase().includes(term))) {
@@ -476,7 +649,7 @@ export class LocalFileStore {
       })
       .slice(0, 8);
 
-    return { query: term, users, lines, stores, categories: categories.slice(0, 8), artworks };
+    return { query: term, users, lines, stores, halls, categories: categories.slice(0, 8), artworks };
   }
 
   async createArtwork(userId, input) {
@@ -1245,8 +1418,107 @@ export class LocalFileStore {
     return { report: rep, deletedMediaUrls };
   }
 
+  async createStoreSubmission(submitterId, input) {
+    this.data.store_submissions = this.data.store_submissions || [];
+    const kind = String(input.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    const sub = {
+      id: randomId(kind === 'HOF' ? 'hofsub' : 'stsub'),
+      kind,
+      name: input.name,
+      city: input.city,
+      address: input.address,
+      lat: Number.isFinite(input.lat) ? input.lat : null,
+      lng: Number.isFinite(input.lng) ? input.lng : null,
+      hours: input.hours || '',
+      brands: Array.isArray(input.brands) ? input.brands : [],
+      description: input.description || '',
+      contact_info: input.contactInfo || '',
+      submitted_by: submitterId || null,
+      status: 'PENDING',
+      review_note: '',
+      approved_store_id: null,
+      approved_hall_id: null,
+      reviewed_by: null,
+      reviewed_at: null,
+      created_at: new Date().toISOString()
+    };
+    this.data.store_submissions.unshift(sub);
+    this.save();
+    return sub;
+  }
+
+  async reviewStoreSubmission(reviewerId, submissionId, { decision, lat, lng, reviewNote = '' }) {
+    this.data.store_submissions = this.data.store_submissions || [];
+    this.data.halls = this.data.halls || structuredClone(VERIFIED_HALLS);
+    const sub = this.data.store_submissions.find((s) => s.id === submissionId);
+    if (!sub) throw Object.assign(new Error('Vorschlag nicht gefunden.'), { statusCode: 404 });
+    if (sub.status !== 'PENDING') {
+      throw Object.assign(new Error('Dieser Vorschlag wurde bereits bearbeitet.'), { statusCode: 409 });
+    }
+
+    const kind = String(sub.kind || 'STORE').toUpperCase() === 'HOF' ? 'HOF' : 'STORE';
+    let createdStore = null;
+    let createdHall = null;
+    if (decision === 'APPROVE') {
+      const finalLat = Number.isFinite(lat) ? lat : sub.lat;
+      const finalLng = Number.isFinite(lng) ? lng : sub.lng;
+      if (!Number.isFinite(finalLat) || !Number.isFinite(finalLng) || finalLat < -90 || finalLat > 90 || finalLng < -180 || finalLng > 180) {
+        throw Object.assign(new Error('Zum Freigeben auf der Karte sind gültige Koordinaten (Breitengrad & Längengrad) erforderlich.'), { statusCode: 400 });
+      }
+      sub.lat = finalLat;
+      sub.lng = finalLng;
+      if (kind === 'HOF') {
+        createdHall = {
+          id: randomId('hof'),
+          is_custom: true,
+          name: sub.name,
+          city: sub.city,
+          address: sub.address,
+          lat: finalLat,
+          lng: finalLng,
+          surface: sub.hours || 'Freigegebene Wandfläche',
+          rules:
+            (Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands.join(' · ') + ' — ' : '') +
+            'Bitte immer aktuelle Beschilderung & Wandgrenzen vor Ort prüfen und leere Dosen mitnehmen.',
+          description: sub.description || 'Von der Community eingereichte und geprüfte legale Hall of Fame.'
+        };
+        this.data.halls.push(createdHall);
+        sub.approved_hall_id = createdHall.id;
+      } else {
+        createdStore = {
+          id: randomId('store'),
+          name: sub.name,
+          city: sub.city,
+          address: sub.address,
+          lat: finalLat,
+          lng: finalLng,
+          hours: sub.hours || 'Öffnungszeiten vor Ort erfragen',
+          brands: Array.isArray(sub.brands) && sub.brands.length > 0 ? sub.brands : ['Lokaler Graffiti- & Kunstbedarf'],
+          description: sub.description || 'Von der Community eingereichter und geprüfter lokaler Shop.'
+        };
+        this.data.stores.push(createdStore);
+        sub.approved_store_id = createdStore.id;
+      }
+      sub.status = 'APPROVED';
+    } else {
+      sub.status = 'REJECTED';
+    }
+    sub.review_note = reviewNote || '';
+    sub.reviewed_by = reviewerId;
+    sub.reviewed_at = new Date().toISOString();
+    this.save();
+    return { submission: sub, store: createdStore, hall: createdHall };
+  }
+
   async getAdminOverview() {
     const reports = await this.listModerationReports();
+    const storeSubs = (this.data.store_submissions || []).map((s) => {
+      const u = s.submitted_by ? this.data.users.find((x) => x.id === s.submitted_by) : null;
+      return {
+        ...s,
+        submitter_username: u ? u.username : null
+      };
+    });
     return {
       stats: {
         total_users: this.data.users.length,
@@ -1256,27 +1528,38 @@ export class LocalFileStore {
         total_comments: this.data.comments.length,
         total_messages: this.data.messages.length,
         open_reports: this.data.reports.filter((r) => r.status === 'OPEN').length,
-        total_reports: this.data.reports.length
+        total_reports: this.data.reports.length,
+        pending_store_submissions: storeSubs.filter((s) => s.status === 'PENDING').length,
+        total_stores: this.data.stores.length,
+        total_halls: (this.data.halls || []).length
       },
-      users: this.data.users.map((u) => ({
-        id: u.id,
-        username: u.username,
-        bio: u.bio || '',
-        avatar_color: u.avatar_color,
-        avatar_text: u.avatar_text,
-        avatar_initials: u.avatar_initials,
-        role: u.role,
-        allow_dms: u.allow_dms,
-        is_suspended: Boolean(u.is_suspended),
-        suspension_reason: u.suspension_reason || '',
-        suspended_at: u.suspended_at || null,
-        terms_version: u.terms_version || '',
-        terms_accepted_at: u.terms_accepted_at || null,
-        created_at: u.created_at,
-        artwork_count: this.data.artworks.filter((a) => a.uploader_id === u.id).length,
-        comment_count: this.data.comments.filter((c) => c.user_id === u.id).length,
-        times_reported: this.data.reports.filter((r) => r.reported_user_id === u.id).length
-      })),
+      users: this.data.users.map((u) => {
+        const trust = this.evaluateUserChatTrustSync(u);
+        const inviter = u.chat_invited_by ? this.data.users.find((x) => x.id === u.chat_invited_by) : null;
+        return {
+          id: u.id,
+          username: u.username,
+          bio: u.bio || '',
+          avatar_color: u.avatar_color,
+          avatar_text: u.avatar_text,
+          avatar_initials: u.avatar_initials,
+          role: u.role,
+          allow_dms: u.allow_dms,
+          is_suspended: Boolean(u.is_suspended),
+          suspension_reason: u.suspension_reason || '',
+          suspended_at: u.suspended_at || null,
+          chat_trusted: trust.trusted,
+          chat_trust_reason: trust.reason,
+          chat_revoked: Boolean(u.chat_revoked),
+          chat_invited_by_username: inviter ? inviter.username : null,
+          terms_version: u.terms_version || '',
+          terms_accepted_at: u.terms_accepted_at || null,
+          created_at: u.created_at,
+          artwork_count: this.data.artworks.filter((a) => a.uploader_id === u.id).length,
+          comment_count: this.data.comments.filter((c) => c.user_id === u.id).length,
+          times_reported: this.data.reports.filter((r) => r.reported_user_id === u.id).length
+        };
+      }),
       artworks: this.data.artworks.map((a) => {
         const up = a.uploader_id ? this.data.users.find((u) => u.id === a.uploader_id) : null;
         const ar = a.artist_id ? this.data.artists.find((x) => x.id === a.artist_id) : null;
@@ -1306,11 +1589,12 @@ export class LocalFileStore {
           created_at: c.created_at
         };
       }),
-      reports
+      reports,
+      store_submissions: storeSubs
     };
   }
 
-  async adminUpdateUser(targetUserId, { role, isSuspended, suspensionReason }) {
+  async adminUpdateUser(targetUserId, { role, isSuspended, suspensionReason, chatTrusted, actorId = null }) {
     const u = this.data.users.find((x) => x.id === targetUserId);
     if (!u) throw Object.assign(new Error('Nutzer nicht gefunden.'), { statusCode: 404 });
     if (role && ['USER', 'MODERATOR', 'ADMIN'].includes(role)) u.role = role;
@@ -1321,6 +1605,17 @@ export class LocalFileStore {
     }
     if (suspensionReason !== undefined && u.is_suspended) {
       u.suspension_reason = String(suspensionReason);
+    }
+    if (chatTrusted !== undefined) {
+      if (chatTrusted) {
+        u.chat_revoked = false;
+        u.chat_revoked_reason = '';
+        u.chat_verified_at = u.chat_verified_at || new Date().toISOString();
+        if (!u.chat_invited_by && actorId) u.chat_invited_by = actorId;
+      } else {
+        u.chat_revoked = true;
+        u.chat_revoked_reason = 'Durch Moderation gesperrt';
+      }
     }
     if (u.is_suspended) {
       this.data.sessions = this.data.sessions.filter((s) => s.user_id !== targetUserId);
